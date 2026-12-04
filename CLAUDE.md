@@ -11,7 +11,7 @@
 - **バージョン**: v2.6.8 (2026年5月29日)
 - **実装率**: 99%
 - **主要言語**: Python (Flask), JavaScript, HTML/CSS
-- **メインファイル**: [start.py](start.py) (4,363行)
+- **メインファイル**: [start.py](start.py) (10,074行 — 2026-12-04のPhase 0調査で確認。旧「4,363行」は陳腐化していた)
 
 ## 重要な全体ルール
 
@@ -30,7 +30,7 @@
 | `kelp_drying_map.html`・PWA・UI | `frontend-map` | `C:\Users\ichry\.codex-worktrees\rishiri_konbu_weather_tool\frontend-map` |
 | `line_integration.py`・LINE 通知・Webhook | `line-ops` | `C:\Users\ichry\.codex-worktrees\rishiri_konbu_weather_tool\line-ops` |
 | 予報精度検証・AMeDAS 分析 | `research-archive` | `C:\Users\ichry\.codex-worktrees\rishiri_konbu_weather_tool\research-archive` |
-| Google Sheets 連携・n8n | `accuracy-analysis` | `C:\Users\ichry\.codex-worktrees\rishiri_konbu_weather_tool\accuracy-analysis` |
+| Google Sheets 連携（`rishiri_sheets_sync.py` + GitHub Actions。n8nは置き換え済み） | `accuracy-analysis` | `C:\Users\ichry\.codex-worktrees\rishiri_konbu_weather_tool\accuracy-analysis` |
 | LP・チラシ・QR コード・ユーザー案内 | `marketing` | `C:\Users\ichry\.codex-worktrees\rishiri_konbu_weather_tool\marketing` |
 | 上記を横断する変更 | デスクトップ完全 WT | `C:\Users\ichry\Desktop\rishiri_konbu_weather_tool` |
 
@@ -80,8 +80,8 @@
 ### コアシステム
 
 ```
-start.py (4,363行)
-├── Flask アプリケーション (13 API エンドポイント)
+start.py (10,074行)
+├── Flask アプリケーション (68 API エンドポイント)
 ├── 4ファイル同期システム (CSV/KML/JS/Records)
 ├── 実測データ基準予報アルゴリズム
 └── 地形補正システム
@@ -490,7 +490,7 @@ _compute_score_field   ─┘
 - 乾燥記録の登録不可（干場ではないため）
 - 予報データは通常通り取得可能
 
-## API エンドポイント（13個）
+## API エンドポイント（68個 — 2026-12-04のPhase 0調査で`@app.route`を数え直した実数。以下の表は代表的なもののみで全網羅ではない。詳細は[docs/phase0_inventory_and_design.md](docs/phase0_inventory_and_design.md)参照）
 
 | カテゴリ | エンドポイント | 説明 |
 |---------|--------------|------|
@@ -725,7 +725,7 @@ LINE通知登録時に各ユーザーが干場に呼び名をつけられる。
 
 ### コーディング規約
 
-- start.pyが4,500行を超えたらモジュール分割を検討（現在4,363行）
+- start.pyが4,500行を超えたらモジュール分割を検討（**現在10,074行 — すでに大幅に超過済み。[docs/phase0_inventory_and_design.md](docs/phase0_inventory_and_design.md)のフェーズ0分離設計を参照**）
 - kelp_drying_map.htmlが7,000行を超えたらJS分離を検討（現在約7,100行 — **要注意: すでに超過。次回大型機能追加時にJS分離を実施すること**）
 - 新規APIエンドポイントは必ずREADME.mdとsystem_specification.mdを更新
 - すべての時刻はJST（日本標準時）で統一
@@ -773,7 +773,7 @@ LINE通知登録時に各ユーザーが干場に呼び名をつけられる。
 
 - メインUI: [kelp_drying_map.html](kelp_drying_map.html)
 - ダッシュボード: [dashboard.html](dashboard.html)
-- モバイル版: [mobile_forecast_interface.html](mobile_forecast_interface.html)
+- モバイル版: `/mobile` ルートは `kelp_drying_map.html`（メインUIと同一、`drying_map()` を呼ぶだけ）を配信する。`mobile_forecast_interface.html` は334地点を使わない旧モック画面で、配信されておらず現在は `archive/deprecated/` に移動済み
 
 ## トラブルシューティング
 
