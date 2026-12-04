@@ -1,0 +1,19 @@
+# Dependencies for the research/analysis scripts under archive/ only.
+#
+# Nothing in start.py, line_integration.py, wsgi.py, jobs/*, or the pytest
+# suite under tests/ imports any of these (re-verified by grep before this
+# file was split out of requirements.txt — see
+# docs/phase0_inventory_and_design.md §0 and §4.4). They are NOT installed
+# by the production build (Procfile / render.yaml / Dockerfile / railway.toml
+# all install only requirements.txt).
+#
+# Install this file only when running an archive/ script locally, e.g.:
+#   pip install -r requirements.txt -r requirements-research.txt
+geopy==2.4.0
+xarray==2024.1.1
+netCDF4==1.6.5
+cdsapi==0.6.1
+joblib==1.3.2
+scikit-learn==1.4.0
+openai==1.12.0
+psutil==5.9.8
