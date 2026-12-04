@@ -111,6 +111,10 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_shadow_compare == true }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+      UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+      OPEN_METEO_BASE_URL: ${{ vars.OPEN_METEO_BASE_URL }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
