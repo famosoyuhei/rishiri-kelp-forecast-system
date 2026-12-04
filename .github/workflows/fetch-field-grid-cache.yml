@@ -11,7 +11,17 @@ on:
     # 60-minute freshness window (start.py's _FIELD_CACHE_TTL /
     # open_meteo_prefetch.py's FIELD_GRID_FRESH_MAX_AGE_MINUTES).
     - cron: "*/45 * * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      run_shadow_compare:
+        description: >-
+          Also run jobs/shadow_compare_field_grid.py (one-off validation:
+          compares this workflow's computed fields against the live Render
+          /api/analysis/field response). Leave off for routine runs -- this
+          makes extra live requests to the production URL purely to compare,
+          so it isn't part of the regular ~20-45 minute cycle.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -50,3 +60,72 @@ jobs:
 
       - name: Prefetch island-distribution grid
         run: python jobs/fetch_field_grid_cache.py
+
+  compute:
+    # Phase 0 design doc §4.2 Step 2: compute the derived fields (score/wind/
+    # humidity/temperature/solar/precipitation) from this run's prefetched
+    # raw data and write them into start.py's existing field-cache key space,
+    # so Render's /api/analysis/field becomes a pure cache read for the
+    # (type, day, hour) combinations the frontend actually requests. See
+    # jobs/compute_field_grid.py's module docstring for why this needs the
+    # full requirements.txt (it imports start.py directly) rather than the
+    # prefetch job's minimal `requests`-only footprint, and for why it makes
+    # zero new Open-Meteo API calls regardless of prefetch cache state.
+    needs: prefetch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+      UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+      OPEN_METEO_BASE_URL: ${{ vars.OPEN_METEO_BASE_URL }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Verify required secrets
+        shell: bash
+        run: |
+          if [ -z "$UPSTASH_REDIS_REST_URL" ] || [ -z "$UPSTASH_REDIS_REST_TOKEN" ]; then
+            echo "Required Upstash GitHub secrets are not configured." >&2
+            exit 1
+          fi
+
+      - name: Compute island-distribution grid fields
+        run: python jobs/compute_field_grid.py
+
+  shadow_compare:
+    # One-off validation only -- see jobs/shadow_compare_field_grid.py's
+    # module docstring. Only runs on a manual workflow_dispatch with
+    # run_shadow_compare=true, never on the recurring schedule/cron-job.org
+    # trigger, since it makes a handful of live requests to the production
+    # Render URL purely for comparison.
+    needs: compute
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_shadow_compare == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+      UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+      OPEN_METEO_BASE_URL: ${{ vars.OPEN_METEO_BASE_URL }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Shadow-compare against live Render
+        run: python jobs/shadow_compare_field_grid.py
