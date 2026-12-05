@@ -95,6 +95,26 @@ _NUMERIC_FIELDS = (
 )
 _EXACT_FIELDS = ("suitability", "fog_risk_summary", "sst_fog_risk")
 
+# Conservative, DELIBERATELY SMALL tolerances (code-review finding,
+# 2026-12-05): a possible cause existing (elevation-source difference,
+# prefetch-vs-live time skew) is not evidence it explains a GIVEN
+# deviation's actual size -- that was this script's original bug, which
+# made every comparison with any deviation auto-"explained" and the
+# unexplained-deviation gate in main() unreachable. These numbers have no
+# measured correlation data behind them yet (none exists until this script
+# is actually run against production); they are a conservative starting
+# point only, meant to flag anything beyond a small, plausible wobble as
+# unexplained by default. A field not listed here always falls through to
+# unexplained for ANY nonzero deviation. Tune these once real deviation
+# data exists (see this PR's shadow-comparison section).
+_PLAUSIBLY_EXPLAINED_TOLERANCE = {
+    "drying_score": 10,
+    "wind_speed": 2.0,
+    "precipitation": 2.0,
+    "avg_solar_radiation": 100.0,
+    "foehn_bonus": 5,
+}
+
 
 def log_event(**fields) -> None:
     safe = {k: v for k, v in fields.items() if v is not None}
@@ -115,6 +135,30 @@ def _fetch_live(lat: float, lon: float, name: str) -> dict | None:
     except Exception as e:
         log_event(event="live_fetch_error", spot=name, error=str(e)[:200])
         return None
+
+
+def _classify_possible_causes(numeric_deviations: dict, exact_mismatches: list,
+                               elevation_source_may_differ: bool) -> list:
+    """Only attribute a deviation to the known candidate causes (time skew,
+    elevation-source difference) when EVERY deviating field's magnitude is
+    within _PLAUSIBLY_EXPLAINED_TOLERANCE -- a field not in that table, or
+    exceeding its tolerance, keeps this comparison unexplained regardless
+    of whether a candidate cause exists in principle. Any categorical
+    (exact-field) mismatch is ALWAYS left unexplained: elevation/time-skew
+    differences are not expected to flip a category outright, so a flip is
+    worth a human look, not an automatic pass."""
+    if exact_mismatches:
+        return []
+    if not numeric_deviations:
+        return []
+    for field, deviation in numeric_deviations.items():
+        tolerance = _PLAUSIBLY_EXPLAINED_TOLERANCE.get(field)
+        if tolerance is None or deviation > tolerance:
+            return []
+    causes = ["prefetch_vs_live_time_skew"]
+    if elevation_source_may_differ:
+        causes.append("elevation_source_difference")
+    return causes
 
 
 def _compare_day(ours: dict, theirs: dict) -> dict:
@@ -194,10 +238,10 @@ def main(argv=None) -> int:
                 spot=name, day=day,
                 elapsed_ms=elapsed_ms,
                 all_spots_forecast_age_minutes=all_spots_meta.get("age_minutes"),
-                possible_causes=(
-                    ["prefetch_vs_live_time_skew"]
-                    + (["elevation_source_difference"] if elevation_source_may_differ else [])
-                ) if (comparison["numeric_deviations"] or comparison["exact_mismatches"]) else [],
+                possible_causes=_classify_possible_causes(
+                    comparison["numeric_deviations"], comparison["exact_mismatches"],
+                    elevation_source_may_differ,
+                ),
             )
             log_event(event="comparison", **comparison)
             results.append(comparison)

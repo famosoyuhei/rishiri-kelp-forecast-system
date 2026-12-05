@@ -91,14 +91,29 @@ class _FakeResponse:
 
 
 @pytest.fixture
-def mocked_live_path(monkeypatch):
+def mocked_live_path(monkeypatch, tmp_path):
     """Mocks every live-network call on get_forecast()'s default (non-
     prefetch-bundle) code path to return fixed data, and forces
     _enhanced_prefetch_enabled() off so that path is actually taken (it is
     already off by default via OPEN_METEO_ENHANCED_PREFETCH_ENABLED, but
     this makes the test's assumption explicit rather than relying on an
-    env var nobody set)."""
+    env var nobody set).
+
+    Code-review finding (2026-12-05): get_forecast() unconditionally calls
+    _save_forecast_history() at the end of its live path (start.py L1679),
+    which writes BOTH a local file under FORECAST_HISTORY_DIR/<spot_name>/
+    and a `forecast:hist:{spot_name}:{date}` Redis key -- real 予報履歴
+    persistence this PR's hard constraints say must never be touched. This
+    fixture must redirect both before calling the real get_forecast(), the
+    same isolation tests/test_accuracy_sheets_api.py already uses for the
+    same function, or running this test writes synthetic August forecast
+    data into the real forecast_history/H_1631_1434/ directory on disk (and,
+    if real Upstash credentials happen to be in the environment, into real
+    production Redis keys)."""
     monkeypatch.setattr(start, "_enhanced_prefetch_enabled", lambda name: False)
+    monkeypatch.setattr(start, "FORECAST_HISTORY_DIR", str(tmp_path / "forecast_history"))
+    monkeypatch.setattr(start, "_obs_redis_get", lambda key: None)
+    monkeypatch.setattr(start, "_obs_redis_set", lambda key, value: True)
 
     point_data = _make_fixed_point_data(seed=0)
     summit_hourly = _make_fixed_summit_hourly(seed=0)
@@ -132,6 +147,24 @@ def _forecast_days_payload(result: dict) -> list[dict]:
     forecasts[] -- drying_score, daily_summary breakdown, stage_analysis,
     local_risk_adjustments, solunar, etc. -- must match exactly."""
     return result["forecasts"]
+
+
+def test_calling_real_get_forecast_does_not_touch_real_forecast_history_dir(mocked_live_path):
+    """Regression guard for the isolation fixed above: calling the real
+    get_forecast() through this fixture must never create anything under
+    the repository's actual forecast_history/ directory."""
+    import start as start_module
+
+    real_dir = Path(start_module.__file__).resolve().parent / "forecast_history" / TEST_NAME
+    before = set(real_dir.glob("*.json")) if real_dir.exists() else set()
+
+    with start.app.test_request_context(
+        "/api/forecast", query_string={"lat": str(TEST_LAT), "lon": str(TEST_LON), "name": TEST_NAME}
+    ):
+        start.get_forecast()
+
+    after = set(real_dir.glob("*.json")) if real_dir.exists() else set()
+    assert after == before, f"get_forecast() wrote into the real forecast_history dir: {after - before}"
 
 
 def test_compute_spot_forecasts_matches_live_get_forecast(mocked_live_path):

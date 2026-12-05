@@ -33,6 +33,8 @@ sys.path.insert(0, str(ROOT))
 import pytest  # noqa: E402
 
 import jobs.compute_forecast as cf  # noqa: E402
+import open_meteo_prefetch as omp  # noqa: E402
+import start  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -80,10 +82,58 @@ def test_shadow_redis_set_accepts_a_real_shadow_key(monkeypatch):
 def test_shadow_key_never_collides_with_production_prefix():
     """start.py's production key prefix and this job's shadow prefix must
     never be the same string, or SHADOW_KEY_PREFIX stops meaning anything."""
-    import start
     assert cf.SHADOW_KEY_PREFIX != start._FC_KEY_PREFIX
     assert not cf.SHADOW_KEY_PREFIX.startswith(start._FC_KEY_PREFIX)
     assert not start._FC_KEY_PREFIX.startswith(cf.SHADOW_KEY_PREFIX)
+
+
+# ---------------------------------------------------------------------------
+# Elevation passthrough (code-review finding, 2026-12-05): compute_spot_forecasts()
+# must pass its precomputed _approximate_elevation_no_network() value into
+# calculate_enhanced_drying_score(elevation=...), or that function falls
+# through to a LIVE get_elevation() Open-Meteo call per spot/day --
+# defeating this job's "2 Open-Meteo calls per run, regardless of spot
+# count" design and risking network timeouts on a fresh Actions runner
+# (empty _elevation_cache). The equivalence test alone can't catch this:
+# it mocks start.get_elevation() to the same approximated value on both
+# sides, which makes a missing passthrough invisible there.
+# ---------------------------------------------------------------------------
+
+def test_compute_spot_forecasts_never_calls_live_get_elevation(monkeypatch):
+    def _fail_if_called(lat, lon, source=None):
+        raise AssertionError(
+            "start.get_elevation() was called -- compute_spot_forecasts() must "
+            "pass its precomputed elevation into calculate_enhanced_drying_score() "
+            "instead of leaving it to default to a live API call"
+        )
+
+    monkeypatch.setattr(start, "get_elevation", _fail_if_called)
+
+    hourly_vars = omp._split_vars(omp.ENHANCED_HOURLY_VARS)
+    daily_vars = omp._split_vars(omp.ENHANCED_DAILY_VARS)
+    n_hours = 24 * 7
+    daily = {"time": [f"2026-08-{d + 1:02d}" for d in range(7)]}
+    for var in daily_vars:
+        daily[var] = [10.0 + d for d in range(7)]
+    daily["precipitation_sum"] = [0.0] * 7
+    hourly = {"time": [f"2026-08-{(h // 24) + 1:02d}T{h % 24:02d}:00" for h in range(n_hours)]}
+    for var in hourly_vars:
+        hourly[var] = [5.0 + (h % 11) * 0.3 for h in range(n_hours)]
+    point_data = {"daily": daily, "hourly": hourly}
+    summit_hourly = {
+        "time": hourly["time"],
+        "temperature_2m": [15.0 + (h % 13) * 0.2 for h in range(n_hours)],
+    }
+
+    # Spot deliberately well above the elevation score bonus's >100m
+    # threshold (start.py's calculate_enhanced_drying_score()), so a bug
+    # that dropped elevation entirely (rather than just mis-wiring it)
+    # wouldn't accidentally produce a passing score by falling back to the
+    # same bonus tier.
+    spot = {"name": "H_TEST_ELEV", "lat": 45.1900, "lon": 141.2300}
+    result = cf.compute_spot_forecasts(spot, point_data, summit_hourly, [None] * 7)
+
+    assert result["forecasts"][0]["daily_summary"]["drying_score"] is not None
 
 
 # ---------------------------------------------------------------------------

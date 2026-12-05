@@ -371,6 +371,7 @@ def compute_spot_forecasts(spot: dict, point_data: dict, summit_hourly: dict | N
         score = start.calculate_enhanced_drying_score(
             temp_max, humidity, wind_speed, precipitation, lat, lon,
             avg_solar_radiation=avg_solar_for_score, pop_max=pop_max,
+            elevation=elevation,
         )
 
         stage_analysis = start.calculate_stage_based_drying_assessment(hourly_data, i)
