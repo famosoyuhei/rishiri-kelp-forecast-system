@@ -58,9 +58,6 @@ jobs:
             exit 1
           fi
 
-      - name: THROWAWAY DIAGNOSTIC - redis target fingerprint (2026-12-05 audit)
-        run: python jobs/_diag_redis_target.py
-
       - name: Prefetch island-distribution grid
         run: python jobs/fetch_field_grid_cache.py
 

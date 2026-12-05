@@ -64,8 +64,5 @@ jobs:
             exit 1
           fi
 
-      - name: THROWAWAY DIAGNOSTIC - redis target fingerprint (2026-12-05 audit)
-        run: python jobs/_diag_redis_target.py
-
       - name: Run Redis key-space maintenance
         run: python jobs/db_maintenance.py
