@@ -75,16 +75,61 @@ or the prefetch entry is missing/stale enough to count as a outright miss:
       {'error': ...}`` -- rather than silently falling back to the network.
     - ``start.get_sea_surface_temperature`` (used only by
       ``_compute_score_field()``'s fog-risk input, via ``_get_field_sst()``)
-      is replaced to always return ``[None] * 7``. There is no existing
-      Actions prefetch for the grid's SST input (jobs/fetch_field_grid_cache.py
-      only prefetches the Forecast API variables, not Marine API SST), so
-      this field's fog-risk term is always 'unknown' in this job's computed
-      output -- the exact same degraded-but-safe shape
+      is replaced to read jobs/fetch_field_grid_cache.py's single-point
+      island-center SST prefetch from Redis (2026-12-05 follow-up; see
+      ``_sst_from_prefetch()`` below) instead of making a live Marine API
+      call. Before this, there was no Actions prefetch for the grid's SST
+      input at all, so this field's fog-risk term was always 'unknown' in
+      this job's computed output -- a known, reported gap relative to a live
+      Render computation (see the Step 2 PR description's shadow-comparison
+      results). It still degrades to ``[None] * 7`` -- the exact same shape
       ``get_sea_surface_temperature()`` itself already falls back to on any
-      non-rate-limit exception, and ``assess_sst_fog_risk(None, ...)``
-      already handles it by design. This is a known, reported limitation of
-      this job's output relative to a live Render computation (see the
-      companion PR description's shadow-comparison results), not a bug.
+      non-rate-limit exception -- whenever no fresh/stale-but-usable SST
+      prefetch entry exists yet; ``assess_sst_fog_risk(None, ...)`` already
+      handles that shape by design.
+
+Freshness/staleness propagation (2026-12-05 bandwidth/correctness follow-up,
+item 2)
+--------------------------------------------------------------------------
+``get_analysis_field()`` (start.py) decides whether a cached derived entry is
+"fresh" (served immediately, no live recompute attempt) purely by comparing
+its own ``generated_at`` field against a 60-minute window
+(``_FIELD_CACHE_TTL``) -- it never looks at how old the *raw* Open-Meteo data
+behind that entry actually is. Before this fix, ``main()`` stamped
+``generated_at`` with this run's own wall-clock time for every one of the
+182 entries it writes, regardless of how old the raw
+jobs/fetch_field_grid_cache.py prefetch snapshot it computed from actually
+was. ``open_meteo_prefetch.load_field_grid_prefetch()`` happily returns a
+*stale* snapshot (``FIELD_GRID_FRESH_MAX_AGE_MINUTES`` < age <=
+``FIELD_GRID_STALE_MAX_AGE_MINUTES``, i.e. up to 12h old, ``meta['stale'] ==
+True``) as ordinary, non-None data -- so every ``_compute_*_field()`` call
+would still succeed normally on day(s)-old input, and this job would
+cheerfully stamp that result "fresh as of right now" and write it into the
+exact Redis key space Render reads. If jobs/fetch_field_grid_cache.py's own
+prefetch step then kept failing softly for hours (its documented, intentional
+behavior for a transient network error/429/invalid body -- see that module's
+docstring), this job would keep re-publishing the SAME stale underlying
+forecast as "fresh" on every run, and Render's live-recompute fallback would
+never get a chance to run either, since ``get_analysis_field()`` never saw a
+cache entry old enough to distrust.
+
+Fix: before computing anything, check the raw field_grid prefetch's own
+freshness via ``load_field_grid_prefetch()``'s ``meta['stale']`` (one extra
+Redis read of the same key compute_and_cache_all() would otherwise read
+piecemeal up to 13 times over its run -- see jobs/fetch_field_grid_cache.py's
+sibling bandwidth-reduction work for the broader fix to that duplication). If
+the raw snapshot is stale, skip writing anything at all this run -- this is
+the minimal fix that needs no start.py reader-side change: whatever derived
+entry a *previous* run wrote from a genuinely fresh raw snapshot stays in
+place with its own correct (older) ``generated_at``, so
+``get_analysis_field()``'s existing freshness check correctly ages it out on
+its own and falls through to a live-fallback attempt / stale-serving, exactly
+as it would if this job didn't exist. A hard miss (no raw snapshot at all, or
+one past its own 12h ceiling) needs no separate handling here: every
+``_compute_*_field()`` call already raises through the
+``_no_live_open_meteo_multi`` monkeypatch in that case, so nothing gets
+written and the existing "if not written: return 1" check at the end of
+``main()`` already reports it.
 """
 from __future__ import annotations
 
@@ -109,6 +154,18 @@ os.environ["FIELD_PREFETCH_DAYS"] = ",".join(str(d) for d in range(7))
 
 import start  # noqa: E402  (must follow the env vars set above)
 
+import open_meteo_prefetch as _omp  # noqa: E402
+from open_meteo_prefetch import (  # noqa: E402
+    ISLAND_CENTER_LAT,
+    ISLAND_CENTER_LON,
+    MARINE_FRESH_MAX_AGE_MINUTES,
+    MARINE_STALE_MAX_AGE_MINUTES,
+    field_grid_request,
+    load_prefetch,
+    marine_forecast_request,
+)
+from open_meteo_prefetch import load_field_grid_prefetch as _real_load_field_grid_prefetch  # noqa: E402
+
 
 def _no_live_open_meteo_multi(lats, lons, hourly_vars):
     raise RuntimeError(
@@ -117,12 +174,76 @@ def _no_live_open_meteo_multi(lats, lons, hourly_vars):
     )
 
 
-def _no_live_sst(lat, lon, source=None):
-    return [None] * 7
+# 2026-12-05 bandwidth follow-up, item 3a (the single largest contributor to
+# that incident -- see module docstring). field_grid_request() always builds
+# the one, fixed, deterministic 49-point grid request, so the raw ~660KB
+# JSON blob it fetches never changes within a single run of this job -- but
+# every one of this job's ~182 _compute_*_field() calls was independently
+# re-fetching it fresh from Upstash (start.py's _fetch_field_grid_data() does
+# `from open_meteo_prefetch import load_field_grid_prefetch` *inside its own
+# function body*, re-resolved on every single call, not once at module load).
+# Measured: ~182 x ~660KB =~ 118MB of Redis egress per compute run before this
+# fix. Memoized here for the lifetime of this one process/run only -- nothing
+# needs to survive past it, so a plain in-memory dict is enough. This name
+# intentionally shadows the plain import above (and is also installed onto
+# open_meteo_prefetch.load_field_grid_prefetch itself below) so that BOTH this
+# module's own freshness-gate check in main() (item 2) and start.py's
+# per-field-type re-imports converge on the same single real fetch.
+_field_grid_prefetch_cache: dict = {}
+
+
+def load_field_grid_prefetch(req, **kwargs):
+    cache_key = (req.redis_key, tuple(sorted(kwargs.items())))
+    if cache_key not in _field_grid_prefetch_cache:
+        _field_grid_prefetch_cache[cache_key] = _real_load_field_grid_prefetch(req, **kwargs)
+    return _field_grid_prefetch_cache[cache_key]
+
+
+_omp.load_field_grid_prefetch = load_field_grid_prefetch
+
+
+# jobs/fetch_field_grid_cache.py prefetches this one island-center point
+# (ISLAND_CENTER_LAT/LON -- same point start.py's _compute_score_field() uses
+# for its one live Marine API call per run). Built once since it never varies.
+_SST_REQ = marine_forecast_request(ISLAND_CENTER_LAT, ISLAND_CENTER_LON)
+
+
+def _sst_from_prefetch(lat, lon, source=None):
+    """
+    Replaces this job's previous ``[None] * 7`` monkeypatch (2026-12-05 SST
+    prefetch follow-up). Reads jobs/fetch_field_grid_cache.py's island-center
+    SST prefetch from Redis via ``open_meteo_prefetch.load_prefetch()`` --
+    the same freshness/staleness windows (``MARINE_FRESH_MAX_AGE_MINUTES`` /
+    ``MARINE_STALE_MAX_AGE_MINUTES``) the live ``get_sea_surface_temperature()``
+    Marine API call is paired with -- instead of making a live call.
+
+    ``lat``/``lon`` are accepted only to match
+    ``get_sea_surface_temperature()``'s signature exactly (this function
+    replaces it via monkeypatch): ``_get_field_sst()`` in start.py always
+    calls it with the single island-center point, so they're ignored here;
+    the prefetch request built above is keyed to that same point.
+
+    Degrades to ``[None] * 7`` -- the exact same shape
+    ``get_sea_surface_temperature()`` itself already falls back to -- when no
+    fresh/stale-but-usable prefetch entry exists yet (e.g. before the first
+    successful SST prefetch run, or once the prefetch has lapsed past its
+    stale-fallback TTL). ``assess_sst_fog_risk(None, ...)`` already handles
+    that shape by design.
+    """
+    data, meta = load_prefetch(
+        _SST_REQ,
+        fresh_max_age_minutes=MARINE_FRESH_MAX_AGE_MINUTES,
+        stale_max_age_minutes=MARINE_STALE_MAX_AGE_MINUTES,
+    )
+    if data is None:
+        log_event(event="sst_prefetch_miss", reason=meta.get("reason"))
+        return [None] * 7
+    hourly_sst = data.get("hourly", {}).get("sea_surface_temperature", [])
+    return start._reduce_hourly_sst_to_daily(hourly_sst)
 
 
 start._fetch_open_meteo_multi = _no_live_open_meteo_multi
-start.get_sea_surface_temperature = _no_live_sst
+start.get_sea_surface_temperature = _sst_from_prefetch
 
 _DISPATCH = {
     "wind": start._compute_wind_field,
@@ -216,6 +337,23 @@ def compute_and_cache_all(generated_at) -> list[dict]:
 
 
 def main(argv=None) -> int:
+    # 2026-12-05 freshness-bug fix (item 2 -- see module docstring): if the
+    # raw field_grid prefetch behind every one of this run's 182 derived
+    # entries is itself stale (usable per load_field_grid_prefetch()'s own
+    # 12h ceiling, but past its 60min "fresh" window), computing and
+    # writing anyway would stamp day(s)-old underlying data with *this
+    # run's* wall-clock time, making get_analysis_field() treat it as fresh
+    # forever. Skip the whole run instead -- the previous (fresh) write, if
+    # any, stays in place with its own correct, older generated_at.
+    _, source_meta = load_field_grid_prefetch(field_grid_request())
+    if source_meta.get("stale"):
+        log_event(
+            event="source_prefetch_stale_skip_write",
+            reason=source_meta.get("reason"),
+            age_minutes=source_meta.get("age_minutes"),
+        )
+        return 0
+
     generated_at = start.datetime.now(start.JST)
     t_start = time.perf_counter()
     results = compute_and_cache_all(generated_at)

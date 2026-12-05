@@ -58,6 +58,18 @@ SUMMIT_HOURLY_VARS = "temperature_2m"
 SUMMIT_LAT = 45.1786
 SUMMIT_LON = 141.2419
 
+# Island-center reference point for the island-distribution grid's SST
+# (fog-risk) input -- mirrors start.py's _compute_score_field() local
+# _ISLAND_LAT/_ISLAND_LON (same values, 利尻島地理中心; SST's island-wide
+# spatial variation is small enough that one point represents all 49 grid
+# points -- see that function's own comment). Defined here, not in start.py,
+# for the same reason as SUMMIT_LAT/SUMMIT_LON: so start.py and the
+# GitHub-Actions-only jobs/fetch_field_grid_cache.py SST prefetch (added
+# 2026-12-05) can never drift apart (start.py imports this constant rather
+# than keeping its own copy).
+ISLAND_CENTER_LAT = 45.1821
+ISLAND_CENTER_LON = 141.2421
+
 
 def build_rishiri_grid() -> list[dict]:
     """利尻島の島内分布グリッドを生成。
