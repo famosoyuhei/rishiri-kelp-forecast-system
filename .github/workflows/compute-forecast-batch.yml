@@ -1,0 +1,143 @@
+name: Batch-Compute Forecast (Shadow Mode)
+
+# Phase 1 Step 3 (docs/phase0_inventory_and_design.md's migration-step
+# table): batch-computes get_forecast()'s equivalent for all 334 real
+# spots x 7 days and writes results to a SHADOW-ONLY Redis namespace for
+# comparison -- never to start.py's production _fc_redis_* keys, and
+# get_forecast() itself is never called or modified. See
+# jobs/compute_forecast.py's module docstring for the full scope and the
+# documented input-equivalence gaps.
+#
+# Scope note (same as Step 2's compute-field-grid workflow): this is
+# "new job + shadow comparison only". Switching Render's /api/forecast to
+# read from this job's output is Step 3b, a separate future change --
+# this workflow does not touch start.py's live request path, Render env
+# vars, or cron-job.org's existing schedules for any OTHER workflow.
+#
+# Frequency: this workflow's own GitHub `schedule` below is a *backup*
+# fallback only (every 6h = 4x/day, matching the Step 3 PR's bandwidth
+# table "4 runs/day" row) -- `schedule` has a known history of missed/
+# delayed firings in this repo (see fetch-field-grid-cache.yml's own
+# comment). The PR body proposes cron-job.org as the primary trigger,
+# calling this workflow's workflow_dispatch endpoint a few times a day
+# timed around the 16:00/01:30 JST LINE notification runs -- actually
+# configuring that cron-job.org job is Yuhei's manual task (documented as
+# steps in the PR, not done here).
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      run_shadow_compare:
+        description: >-
+          Also run jobs/shadow_compare_forecast.py (one-off validation:
+          compares a small sample of this workflow's computed forecasts
+          against the live Render /api/forecast response). Leave off for
+          routine runs -- this makes extra live requests to the production
+          URL purely to compare.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forecast-batch
+  cancel-in-progress: false
+
+jobs:
+  prefetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+      UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+      OPEN_METEO_BASE_URL: ${{ vars.OPEN_METEO_BASE_URL }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install minimal dependencies
+        run: python -m pip install --disable-pip-version-check requests==2.31.0
+
+      - name: Verify required secrets
+        shell: bash
+        run: |
+          if [ -z "$UPSTASH_REDIS_REST_URL" ] || [ -z "$UPSTASH_REDIS_REST_TOKEN" ]; then
+            echo "Required Upstash GitHub secrets are not configured." >&2
+            exit 1
+          fi
+
+      - name: Prefetch all-spots forecast + summit raw data
+        run: python jobs/fetch_all_spots_forecast_cache.py
+
+  compute:
+    # Reads this run's prefetched raw data, computes get_forecast()'s
+    # equivalent for all 334 spots x 7 days by calling the same pure
+    # functions get_forecast() calls, and writes TRIMMED per-spot results
+    # (hourly_details dropped -- see compute_forecast.py's
+    # _trim_for_shadow()) to the shadow:forecast:v1: namespace only. Zero
+    # new Open-Meteo API calls regardless of prefetch cache state.
+    needs: prefetch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+      UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+      OPEN_METEO_BASE_URL: ${{ vars.OPEN_METEO_BASE_URL }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Verify required secrets
+        shell: bash
+        run: |
+          if [ -z "$UPSTASH_REDIS_REST_URL" ] || [ -z "$UPSTASH_REDIS_REST_TOKEN" ]; then
+            echo "Required Upstash GitHub secrets are not configured." >&2
+            exit 1
+          fi
+
+      - name: Compute batch forecast (shadow write)
+        run: python jobs/compute_forecast.py
+
+  shadow_compare:
+    # One-off validation only -- see jobs/shadow_compare_forecast.py's
+    # module docstring. Only runs on a manual workflow_dispatch with
+    # run_shadow_compare=true, never on the recurring schedule/cron-job.org
+    # trigger, since it makes a handful of live requests to the production
+    # Render URL purely for comparison.
+    needs: compute
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_shadow_compare == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+      UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+      OPEN_METEO_BASE_URL: ${{ vars.OPEN_METEO_BASE_URL }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Shadow-compare sample spots against live Render
+        run: python jobs/shadow_compare_forecast.py

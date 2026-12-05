@@ -756,3 +756,119 @@ def load_field_grid_prefetch(req: PrefetchRequest, *, allow_stale: bool = True,
         allow_stale=allow_stale, now=now, requests_module=requests_module,
         fresh_max_age_minutes=fresh_max_age_minutes, stale_max_age_minutes=stale_max_age_minutes,
     )
+
+
+# ---------------------------------------------------------------------------
+# All-spots enhanced-forecast prefetch (Phase 1 Step 3, 2026-12-05) — ONE
+# multi-location Forecast API call covering every real hoshiba/special spot
+# (334 points from hoshiba_spots.csv), same shape and variable list as
+# enhanced_forecast_request()'s single-spot version and as start.py's
+# get_forecast() raw query (ENHANCED_HOURLY_VARS/ENHANCED_DAILY_VARS,
+# forecast_days=7, no `models` param). Mirrors field_grid_request()'s
+# comma-separated multi-location trick -- same reasoning (49 points -> 1
+# call), just a larger point set (334 vs 49) and WITH a `daily` section
+# (get_forecast() uses both daily and hourly data, unlike the field grid's
+# hourly-only computation).
+#
+# This is read by jobs/compute_forecast.py (Step 3's shadow-mode batch job),
+# never by start.py/get_forecast() itself -- Step 3 is "job + shadow compare
+# only" (see that job's module docstring); wiring Render's live path to this
+# prefetch is Step 3b's job, not this one.
+ALL_SPOTS_FORECAST_FRESH_MAX_AGE_MINUTES = FRESH_MAX_AGE_MINUTES    # 6h, same as enhanced_forecast
+ALL_SPOTS_FORECAST_STALE_MAX_AGE_MINUTES = STALE_MAX_AGE_MINUTES    # 12h, same as enhanced_forecast
+
+
+def all_spots_forecast_request(spots: list[dict], base_url: str | None = None) -> PrefetchRequest:
+    """
+    `spots` is a list of {"name"/"lat"/"lon", ...} dicts in a FIXED, caller-
+    determined order (jobs/compute_forecast.py passes hoshiba_spots.csv's
+    row order) -- the multi-location response array's order mirrors the
+    request's latitude/longitude order exactly (same assumption start.py's
+    _fetch_open_meteo_multi() and field_grid_request() already make), so
+    the caller must zip the response back against the SAME `spots` list,
+    in the SAME order, used to build this request.
+
+    No `elevation` param (unlike enhanced_forecast_request()'s single-spot
+    version) -- Open-Meteo's multi-location endpoint does not accept a
+    comma-separated `elevation` list the way it does latitude/longitude
+    (confirmed against field_grid_request(), which also omits it), so every
+    point gets Open-Meteo's own DEM-based elevation lookup server-side
+    rather than this codebase's explicit value. This is a deliberate,
+    documented input-equivalence gap vs. the live per-spot request (which
+    passes get_elevation()'s value) -- see jobs/compute_forecast.py's
+    module docstring and the Step 3 PR's input-inventory table.
+    """
+    lats = [float(s["lat"]) for s in spots]
+    lons = [float(s["lon"]) for s in spots]
+    endpoint = (base_url or os.environ.get("OPEN_METEO_BASE_URL") or f"{om_host('api')}/v1/forecast").rstrip("/")
+    params = {
+        "latitude": ",".join(f"{lat:.5f}" for lat in lats),
+        "longitude": ",".join(f"{lon:.5f}" for lon in lons),
+        "daily": ENHANCED_DAILY_VARS,
+        "hourly": ENHANCED_HOURLY_VARS,
+        "timezone": LINE_TIMEZONE,
+        "forecast_days": str(LINE_FORECAST_DAYS),
+    }
+    # Fixed-but-large point set: identity carries a hash of the ordered
+    # (lat, lon) list (not just a count, unlike field_grid_request()'s fixed
+    # grid) so that a hoshiba_spots.csv change (spot added/removed/moved)
+    # correctly invalidates this cache entry instead of silently serving a
+    # stale spot-to-index mapping.
+    identity_payload = {
+        "api_type": "all_spots_forecast",
+        "points": [[round(lat, 5), round(lon, 5)] for lat, lon in zip(lats, lons)],
+        "hourly": _split_vars(params["hourly"]),
+        "daily": _split_vars(params["daily"]),
+        "timezone": params["timezone"],
+        "forecast_days": params["forecast_days"],
+    }
+    identity = _hash_obj(identity_payload)
+    fingerprint = _hash_obj({"endpoint": endpoint, "identity": identity_payload})
+    return PrefetchRequest(
+        api_type="all_spots_forecast",
+        lat=lats[0] if lats else 0.0,
+        lon=lons[0] if lons else 0.0,
+        endpoint=endpoint,
+        params=params,
+        identity=identity,
+        fingerprint=fingerprint,
+        redis_key=f"{KEY_PREFIX}:all_spots_forecast:{identity}",
+    )
+
+
+def validate_all_spots_forecast_response(data, *, expected_points: int,
+                                         hourly_vars: str = ENHANCED_HOURLY_VARS,
+                                         daily_vars: str = ENHANCED_DAILY_VARS) -> tuple[bool, str]:
+    """
+    Structural validation for all_spots_forecast_request()'s multi-location
+    response -- a JSON array of `expected_points` per-location objects, each
+    with BOTH `daily` and `hourly` sections (unlike
+    validate_field_grid_response(), which validates hourly-only points).
+    """
+    if not isinstance(data, list):
+        return False, "not_json_array"
+    if len(data) != expected_points:
+        return False, "point_count_mismatch"
+    for i, point in enumerate(data):
+        ok, reason = validate_forecast_response(point, daily_vars=daily_vars, hourly_vars=hourly_vars)
+        if not ok:
+            return False, f"point_{i}:{reason}"
+    return True, "ok"
+
+
+def load_all_spots_forecast_prefetch(req: PrefetchRequest, *, expected_points: int,
+                                     allow_stale: bool = True, now: datetime | None = None,
+                                     requests_module=requests,
+                                     fresh_max_age_minutes: int = ALL_SPOTS_FORECAST_FRESH_MAX_AGE_MINUTES,
+                                     stale_max_age_minutes: int = ALL_SPOTS_FORECAST_STALE_MAX_AGE_MINUTES
+                                     ) -> tuple[list | None, dict]:
+    """Same freshness/staleness semantics as load_field_grid_prefetch(), for
+    all_spots_forecast_request()'s larger, daily+hourly point array."""
+    return _load_prefetch_generic(
+        req,
+        validate_data_fn=lambda data: validate_all_spots_forecast_response(
+            data, expected_points=expected_points
+        ),
+        allow_stale=allow_stale, now=now, requests_module=requests_module,
+        fresh_max_age_minutes=fresh_max_age_minutes, stale_max_age_minutes=stale_max_age_minutes,
+    )
