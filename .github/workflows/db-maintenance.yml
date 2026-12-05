@@ -1,0 +1,68 @@
+name: Redis Key-Space Maintenance
+
+# jobs/db_maintenance.py: inventories every key in the rishiri-line Upstash
+# Redis instance, classifies each one (protected / legacy-dead / known-cache
+# / unknown), and only ever deletes keys in the single confirmed-dead
+# legacy pattern (the pre-2026-08-05 'fc:*' field-cache prefix -- see that
+# job's module docstring). records/feedback/accuracy/forecast-history data
+# is never touched, under any input to this workflow.
+#
+# The scheduled run is ALWAYS dry-run (DB_MAINTENANCE_APPLY unset) -- only a
+# manual workflow_dispatch with confirm_apply=true can actually delete
+# anything, mirroring archive-nowcast.yml's confirm_delete convention.
+on:
+  schedule:
+    # Weekly, dry-run only -- this is pure observability (what's in Redis
+    # right now, is anything growing unexpectedly), not a space emergency.
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      confirm_apply:
+        description: >-
+          Actually delete the confirmed-dead legacy 'fc:*' keys (true) or
+          only report what would be deleted (false). Leave false to inspect
+          the dry-run summary first.
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-maintenance
+  cancel-in-progress: false
+
+jobs:
+  maintain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+      UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+      DB_MAINTENANCE_APPLY: ${{ github.event_name == 'workflow_dispatch' && inputs.confirm_apply == 'true' && 'true' || '' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install minimal dependencies
+        run: python -m pip install --disable-pip-version-check requests==2.31.0
+
+      - name: Verify required secrets
+        shell: bash
+        run: |
+          if [ -z "$UPSTASH_REDIS_REST_URL" ] || [ -z "$UPSTASH_REDIS_REST_TOKEN" ]; then
+            echo "Required Upstash GitHub secrets are not configured." >&2
+            exit 1
+          fi
+
+      - name: Run Redis key-space maintenance
+        run: python jobs/db_maintenance.py

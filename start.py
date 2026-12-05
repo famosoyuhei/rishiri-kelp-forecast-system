@@ -32,6 +32,8 @@ from open_meteo_guard import (
     om_host,
 )
 from open_meteo_prefetch import (
+    ISLAND_CENTER_LAT,
+    ISLAND_CENTER_LON,
     SUMMIT_LAT,
     SUMMIT_LON,
     build_rishiri_grid,
@@ -5601,7 +5603,7 @@ def _compute_score_field(day: int) -> dict:
     # ─── 島共通 SST（Marine API は 1 回だけ取得）──────────────────────────────
     # 利尻島は直径約20km。SST の島内空間変動は小さいため、
     # 島中心1点で代表し全48格子点に共通適用する。
-    _ISLAND_LAT,  _ISLAND_LON  = 45.1821, 141.2421   # 利尻島地理中心
+    _ISLAND_LAT,  _ISLAND_LON  = ISLAND_CENTER_LAT, ISLAND_CENTER_LON   # 利尻島地理中心
     try:
         _sst_field = _get_field_sst('score', day, _ISLAND_LAT, _ISLAND_LON)
     except (OpenMeteoRateLimitError, OpenMeteoCircuitOpenError) as e:
