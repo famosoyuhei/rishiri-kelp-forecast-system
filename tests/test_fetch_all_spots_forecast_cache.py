@@ -29,6 +29,14 @@ These tests cover:
     redis_key (never a per-chunk key), and contains every spot exactly once
     in original order.
 
+2026-12-07 follow-up: added tests for the 429 (rate_limited) retry fix (see
+jobs/fetch_all_spots_forecast_cache.py's "RATE-LIMIT RETRY FIX" module
+docstring section) -- a chunk/summit fetch that gets 429 now retries the
+SAME request up to RATE_LIMIT_MAX_ATTEMPTS times, sleeping the response's
+Retry-After seconds (default/cap applied), before falling back to the
+pre-fix behavior if every attempt is exhausted. These tests mock
+`time.sleep` so they never actually wait.
+
 Run from project root:
     python -m pytest tests/test_fetch_all_spots_forecast_cache.py -v
 """
@@ -80,6 +88,15 @@ class _FakeResponse:
         if isinstance(self._json_data, Exception):
             raise self._json_data
         return self._json_data
+
+
+def _capture_log_events(monkeypatch) -> list[dict]:
+    """Replaces f.log_event with a version that records each call's fields
+    instead of printing, so a test can assert on which events were logged
+    (e.g. `rate_limited_retry`, `success`) without parsing stdout."""
+    events: list[dict] = []
+    monkeypatch.setattr(f, "log_event", lambda **fields: events.append(fields))
+    return events
 
 
 # ---------------------------------------------------------------------------
@@ -300,3 +317,211 @@ def test_prefetch_merged_data_preserves_spot_order_across_chunk_boundaries(monke
     for i, point in enumerate(merged):
         # daily temperature_2m_max was set to 1.0 + seed + d; at d=0 it's 1.0 + seed.
         assert point["daily"]["temperature_2m_max"][0] == 1.0 + i
+
+
+# ---------------------------------------------------------------------------
+# 429 (rate_limited) retry fix (2026-12-07 follow-up) -- see
+# jobs/fetch_all_spots_forecast_cache.py's "RATE-LIMIT RETRY FIX" docstring.
+# ---------------------------------------------------------------------------
+
+def test_chunk_rate_limited_then_succeeds_on_retry_merges_and_writes(monkeypatch):
+    """Required case 1: a chunk that gets 429 then succeeds on retry -- all
+    334 points are correctly merged and written, and a `success` event is
+    logged. Reproduces the real shape of workflow runs #7-#9 (chunk index
+    5 of 7 hit 429) but this time the retry succeeds."""
+    spots = _make_spots(334)
+    sizes = [len(c) for c in f._chunk_spots(spots)]  # [50]*6 + [34], 7 chunks
+    RETRY_CHUNK = 5
+    calls = []
+
+    def _fake_get(url, timeout=None):
+        call_idx = len(calls)
+        calls.append(url)
+        if call_idx < RETRY_CHUNK:
+            chunk_idx = call_idx
+            return _FakeResponse(200, json_data=[_fake_point(seed=chunk_idx * 1000 + i)
+                                                  for i in range(sizes[chunk_idx])])
+        if call_idx == RETRY_CHUNK:
+            return _FakeResponse(429, headers={"Retry-After": "2"})  # first attempt at chunk 5
+        if call_idx == RETRY_CHUNK + 1:
+            return _FakeResponse(200, json_data=[_fake_point(seed=RETRY_CHUNK * 1000 + i)
+                                                  for i in range(sizes[RETRY_CHUNK])])  # retry succeeds
+        chunk_idx = call_idx - 1  # one extra call was consumed by the retry above
+        return _FakeResponse(200, json_data=[_fake_point(seed=chunk_idx * 1000 + i)
+                                              for i in range(sizes[chunk_idx])])
+
+    monkeypatch.setattr(f.requests, "get", _fake_get)
+    sleep_calls = []
+    monkeypatch.setattr(f.time, "sleep", lambda s: sleep_calls.append(s))
+    written = {}
+    monkeypatch.setattr(f, "redis_set_json",
+                         lambda key, value, ttl, **kw: written.update(key=key, value=value) or True)
+    events = _capture_log_events(monkeypatch)
+
+    exit_code = f._prefetch_all_spots_forecast(spots)
+
+    assert exit_code == 0
+    assert len(written["value"]["data"]) == 334
+    assert len(calls) == 8  # 7 chunks + 1 extra retry attempt at chunk 5
+    assert 2.0 in sleep_calls  # the Retry-After-based retry wait happened
+    retry_events = [e for e in events if e.get("event") == "rate_limited_retry"]
+    assert len(retry_events) == 1
+    assert retry_events[0]["chunk_index"] == RETRY_CHUNK
+    assert retry_events[0]["attempt"] == 1
+    assert retry_events[0]["sleep_seconds"] == 2.0
+    assert any(e.get("event") == "success" for e in events)
+
+
+def test_chunk_rate_limited_exhausts_all_retries_then_aborts_with_nothing_written(monkeypatch):
+    """Required case 2: a chunk that gets 429 all RATE_LIMIT_MAX_ATTEMPTS
+    times -- exit code 0, nothing written, same as before this fix."""
+    spots = _make_spots(60)  # 2 chunks: 50, 10
+    calls = []
+
+    def _fake_get(url, timeout=None):
+        calls.append(url)
+        return _FakeResponse(429, headers={"Retry-After": "3"})
+
+    monkeypatch.setattr(f.requests, "get", _fake_get)
+    sleep_calls = []
+    monkeypatch.setattr(f.time, "sleep", lambda s: sleep_calls.append(s))
+    write_calls = []
+    monkeypatch.setattr(f, "redis_set_json", lambda *a, **kw: write_calls.append(1) or True)
+    events = _capture_log_events(monkeypatch)
+
+    exit_code = f._prefetch_all_spots_forecast(spots)
+
+    assert exit_code == 0  # rate_limited exhaustion -> same exit code as before this fix
+    assert write_calls == []
+    assert len(calls) == f.RATE_LIMIT_MAX_ATTEMPTS  # exactly 3 attempts total, no 4th
+    assert len(calls) == 3  # first (failed) chunk only -- the second chunk is never attempted
+    retry_events = [e for e in events if e.get("event") == "rate_limited_retry"]
+    assert len(retry_events) == f.RATE_LIMIT_MAX_ATTEMPTS - 1  # 2 retries logged before giving up
+    final_events = [e for e in events if e.get("event") == "rate_limited"]
+    assert len(final_events) == 1  # the final give-up is logged exactly once, same as before this fix
+
+
+def test_chunk_rate_limited_retry_uses_default_wait_when_header_missing(monkeypatch):
+    """Required case 3: no Retry-After header present -- retry waits the
+    default duration (RATE_LIMIT_DEFAULT_RETRY_AFTER_SECONDS)."""
+    spots = _make_spots(50)  # 1 chunk, no inter-chunk pacing sleep to interfere
+    call_count = {"n": 0}
+
+    def _fake_get(url, timeout=None):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return _FakeResponse(429, headers={})  # Retry-After missing entirely
+        return _FakeResponse(200, json_data=[_fake_point(seed=i) for i in range(50)])
+
+    monkeypatch.setattr(f.requests, "get", _fake_get)
+    sleep_calls = []
+    monkeypatch.setattr(f.time, "sleep", lambda s: sleep_calls.append(s))
+    monkeypatch.setattr(f, "redis_set_json", lambda *a, **kw: True)
+
+    exit_code = f._prefetch_all_spots_forecast(spots)
+
+    assert exit_code == 0
+    assert sleep_calls == [f.RATE_LIMIT_DEFAULT_RETRY_AFTER_SECONDS]
+
+
+def test_chunk_rate_limited_retry_wait_is_capped_at_120_seconds(monkeypatch):
+    """Required case 4: an extreme Retry-After value (e.g. 3600) -- the
+    wait is capped at RATE_LIMIT_MAX_RETRY_AFTER_SECONDS (120s)."""
+    spots = _make_spots(50)  # 1 chunk
+    call_count = {"n": 0}
+
+    def _fake_get(url, timeout=None):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return _FakeResponse(429, headers={"Retry-After": "3600"})
+        return _FakeResponse(200, json_data=[_fake_point(seed=i) for i in range(50)])
+
+    monkeypatch.setattr(f.requests, "get", _fake_get)
+    sleep_calls = []
+    monkeypatch.setattr(f.time, "sleep", lambda s: sleep_calls.append(s))
+    monkeypatch.setattr(f, "redis_set_json", lambda *a, **kw: True)
+
+    exit_code = f._prefetch_all_spots_forecast(spots)
+
+    assert exit_code == 0
+    assert sleep_calls == [f.RATE_LIMIT_MAX_RETRY_AFTER_SECONDS]
+    assert sleep_calls[0] == 120.0
+
+
+def test_summit_rate_limited_then_succeeds_on_retry_logs_success(monkeypatch):
+    """Required case 5: summit fetch gets 429 then succeeds on retry -- a
+    `success` event is logged (mirrors run #7-#9's summit_forecast 429,
+    but this time the retry succeeds)."""
+    call_count = {"n": 0}
+
+    def _fake_get(url, timeout=None):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return _FakeResponse(429, headers={"Retry-After": "4"})
+        return _FakeResponse(200, json_data=_fake_point())
+
+    monkeypatch.setattr(f.requests, "get", _fake_get)
+    sleep_calls = []
+    monkeypatch.setattr(f.time, "sleep", lambda s: sleep_calls.append(s))
+    monkeypatch.setattr(f, "redis_set_json", lambda *a, **kw: True)
+    events = _capture_log_events(monkeypatch)
+
+    exit_code = f._prefetch_summit()
+
+    assert exit_code == 0
+    assert sleep_calls == [4.0]
+    retry_events = [e for e in events if e.get("event") == "rate_limited_retry"]
+    assert len(retry_events) == 1
+    assert retry_events[0]["attempt"] == 1
+    assert "chunk_index" not in retry_events[0]  # summit fetch is a single point, not chunked
+    assert any(e.get("event") == "success" for e in events)
+
+
+def test_chunk_non_429_failure_is_not_retried_and_exit_code_preserved(monkeypatch):
+    """Required case 6: a non-429 failure (http_error 500) is NOT retried,
+    and the existing exit code for that failure type is preserved."""
+    spots = _make_spots(50)  # 1 chunk
+    calls = []
+
+    def _fake_get(url, timeout=None):
+        calls.append(url)
+        return _FakeResponse(500)
+
+    monkeypatch.setattr(f.requests, "get", _fake_get)
+    sleep_calls = []
+    monkeypatch.setattr(f.time, "sleep", lambda s: sleep_calls.append(s))
+    write_calls = []
+    monkeypatch.setattr(f, "redis_set_json", lambda *a, **kw: write_calls.append(1) or True)
+    events = _capture_log_events(monkeypatch)
+
+    exit_code = f._prefetch_all_spots_forecast(spots)
+
+    assert exit_code == 1  # http_error -> hard failure, unchanged by this fix
+    assert len(calls) == 1  # no retry for a non-429 failure
+    assert write_calls == []
+    assert sleep_calls == []  # no retry wait at all
+    assert not any(e.get("event") == "rate_limited_retry" for e in events)
+
+
+def test_summit_non_429_failure_is_not_retried_and_exit_code_preserved(monkeypatch):
+    """Same as above, but for the separately-coded summit retry path
+    (_fetch_summit_with_retry) -- network_error must also skip retry and
+    keep its existing exit code (0, transient)."""
+    import requests as _requests_pkg
+    calls = []
+
+    def _fake_get(url, timeout=None):
+        calls.append(url)
+        raise _requests_pkg.exceptions.ConnectionError("boom")
+
+    monkeypatch.setattr(f.requests, "get", _fake_get)
+    sleep_calls = []
+    monkeypatch.setattr(f.time, "sleep", lambda s: sleep_calls.append(s))
+    events = _capture_log_events(monkeypatch)
+
+    exit_code = f._prefetch_summit()
+
+    assert exit_code == 0  # network_error -> transient, unchanged by this fix
+    assert len(calls) == 1  # no retry for a non-429 failure
+    assert sleep_calls == []
+    assert not any(e.get("event") == "rate_limited_retry" for e in events)

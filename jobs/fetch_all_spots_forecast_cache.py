@@ -63,6 +63,33 @@ _prefetch_all_spots_forecast()'s all-or-nothing handling below) -- consistent
 with this job's existing freshness-gate principle of never writing a
 partial/incomplete snapshot.
 
+RATE-LIMIT RETRY FIX (2026-12-07 follow-up): three consecutive post-merge
+runs (workflow runs #47930561874, #47932380617, #47934465411) all failed the
+SAME way: the chunked all-spots fetch hit chunk index 5/7 with HTTP 429
+(`rate_limited`), and the summit fetch hit the same 429 in the same run --
+confirmed from each run's actual logs (`gh api .../actions/jobs/<id>/logs`):
+`{"chunk_index": 5, "chunk_count": 7, "event": "rate_limited", "retry_after":
+"47", "status": 429}` (run #1 of 3; `retry_after` was "57" and "1" in the
+other two runs). Before this fix, a single 429 ended the whole run
+immediately (exit code 0, nothing written) with no retry at all. Since
+`retry_after` shrank to 1 second in the third run, waiting out the server's
+own requested grace period and retrying the SAME chunk would likely have
+succeeded.
+
+Fix: on `rate_limited` (429) ONLY, retry the same chunk/summit request up to
+RATE_LIMIT_MAX_ATTEMPTS total attempts, sleeping for the response's
+`Retry-After` header value in seconds between attempts (default
+RATE_LIMIT_DEFAULT_RETRY_AFTER_SECONDS if the header is missing or not a
+number, capped at RATE_LIMIT_MAX_RETRY_AFTER_SECONDS so a pathological
+header value can't stall the job). Every other failure reason
+(`network_error`, `http_error`, `invalid_json`, `point_count_mismatch`) is
+NOT retried -- same single-attempt behavior as before this fix. If every
+attempt is exhausted, behavior is unchanged from before this fix: log
+`rate_limited` and return the same exit code (0), writing nothing this run.
+This 429-retry behavior is local to this script only -- it does not touch
+jobs/fetch_field_grid_cache.py (the grid-cache workflow, currently disabled
+and left that way) or jobs/compute_forecast.py / jobs/shadow_compare_forecast.py.
+
 Open-Meteo API calls per run, regardless of spot count:
   1. all_spots_forecast_request() -- ceil(334 / ALL_SPOTS_CHUNK_SIZE) chunked
      multi-location calls for all 334 spots' daily+hourly forecast
@@ -121,10 +148,34 @@ ALL_SPOTS_CHUNK_SIZE = 50
 # already uses for this exact chunking pattern ("チャンク間ペーシング").
 ALL_SPOTS_CHUNK_PACING_SECONDS = 0.5
 
+# 429 (rate_limited) retry policy -- see module docstring's "RATE-LIMIT RETRY
+# FIX" section. Applies ONLY to a rate_limited failure; every other failure
+# reason is still a single attempt, unchanged from before this fix.
+RATE_LIMIT_MAX_ATTEMPTS = 3  # 1 initial try + up to 2 retries
+RATE_LIMIT_DEFAULT_RETRY_AFTER_SECONDS = 5.0
+RATE_LIMIT_MAX_RETRY_AFTER_SECONDS = 120.0
+
 
 def log_event(**fields) -> None:
     safe = {k: v for k, v in fields.items() if v is not None}
     print(json.dumps(safe, ensure_ascii=False, sort_keys=True))
+
+
+def _parse_retry_after_seconds(retry_after) -> float:
+    """Parse a `Retry-After` header value (a string, or None if the header
+    was absent) into a sleep duration in seconds. Falls back to
+    RATE_LIMIT_DEFAULT_RETRY_AFTER_SECONDS when the value is missing,
+    unparseable, or negative, and caps the result at
+    RATE_LIMIT_MAX_RETRY_AFTER_SECONDS so an extreme header value (e.g. a
+    3600-second Retry-After) can't stall this job far past its own run
+    budget -- see module docstring's "RATE-LIMIT RETRY FIX" section."""
+    try:
+        seconds = float(retry_after)
+    except (TypeError, ValueError):
+        return RATE_LIMIT_DEFAULT_RETRY_AFTER_SECONDS
+    if seconds < 0:
+        return RATE_LIMIT_DEFAULT_RETRY_AFTER_SECONDS
+    return min(seconds, RATE_LIMIT_MAX_RETRY_AFTER_SECONDS)
 
 
 def load_spots(csv_path: Path = SPOTS_CSV) -> list[dict]:
@@ -195,16 +246,46 @@ def _fetch_all_spots_forecast_chunk(chunk: list[dict]) -> tuple[list | None, dic
     return data, {"reason": "ok", "elapsed_ms": elapsed_ms, "response_bytes": len(resp.content)}
 
 
+def _fetch_all_spots_forecast_chunk_with_retry(chunk: list[dict], *, chunk_index: int, chunk_count: int,
+                                                api_type: str) -> tuple[list | None, dict]:
+    """Wraps _fetch_all_spots_forecast_chunk() with the 429-only retry policy
+    (see module docstring's "RATE-LIMIT RETRY FIX" section). Any failure
+    reason OTHER than `rate_limited` returns immediately after the first
+    attempt, unchanged from before this fix. On `rate_limited`, retries the
+    SAME chunk up to RATE_LIMIT_MAX_ATTEMPTS total attempts, sleeping
+    `Retry-After` seconds (parsed/capped by _parse_retry_after_seconds())
+    between attempts and logging a `rate_limited_retry` event before each
+    retry. If every attempt is exhausted, returns the last (still
+    rate_limited) result -- the caller logs/exits exactly as it did before
+    this fix."""
+    info: dict = {}
+    for attempt in range(1, RATE_LIMIT_MAX_ATTEMPTS + 1):
+        chunk_data, info = _fetch_all_spots_forecast_chunk(chunk)
+        if chunk_data is not None:
+            return chunk_data, info
+        if info["reason"] != "rate_limited" or attempt == RATE_LIMIT_MAX_ATTEMPTS:
+            return None, info
+        sleep_seconds = _parse_retry_after_seconds(info.get("retry_after"))
+        log_event(event="rate_limited_retry", api_type=api_type, chunk_index=chunk_index,
+                  chunk_count=chunk_count, attempt=attempt, sleep_seconds=sleep_seconds)
+        time.sleep(sleep_seconds)
+    return None, info
+
+
 # A chunk failure's `reason` maps to the SAME exit code the old single-request
 # version returned for that failure type (0 = transient/will retry on the next
 # scheduled run, not worth failing the Actions job over; 1 = a real failure
 # worth surfacing). Chunking must not change this run-level exit-code policy.
+# Also reused by _prefetch_summit() for its own per-attempt failure reasons
+# (`invalid_response` is summit-only; `point_count_mismatch` is chunk-only --
+# both are hard failures, so they share the same exit code).
 _CHUNK_FAILURE_EXIT_CODE = {
     "network_error": 0,
     "rate_limited": 0,
     "invalid_json": 0,
     "http_error": 1,
     "point_count_mismatch": 1,
+    "invalid_response": 1,
 }
 
 
@@ -223,7 +304,8 @@ def _prefetch_all_spots_forecast(spots: list[dict]) -> int:
 
     merged_data: list = []
     for i, chunk in enumerate(chunks):
-        chunk_data, info = _fetch_all_spots_forecast_chunk(chunk)
+        chunk_data, info = _fetch_all_spots_forecast_chunk_with_retry(
+            chunk, chunk_index=i, chunk_count=len(chunks), api_type=req.api_type)
         if chunk_data is None:
             # All-or-nothing (item 3's hard constraint): one failed chunk
             # means this run writes NOTHING, exactly like the existing
@@ -259,38 +341,69 @@ def _prefetch_all_spots_forecast(spots: list[dict]) -> int:
     return 0
 
 
+def _fetch_summit_once(req) -> tuple[dict | None, dict]:
+    """Single-attempt summit fetch. Returns (data, info) in the same shape as
+    _fetch_all_spots_forecast_chunk(): data is the parsed/validated JSON
+    response on success, or None on ANY failure, with info["reason"] carrying
+    the failure type _prefetch_summit() logs and maps to an exit code via
+    _CHUNK_FAILURE_EXIT_CODE."""
+    started = time.perf_counter()
+    try:
+        resp = requests.get(req.url(), timeout=15)
+    except requests.exceptions.RequestException as e:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        return None, {"reason": "network_error", "status": type(e).__name__, "elapsed_ms": elapsed_ms}
+
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    if resp.status_code == 429:
+        return None, {"reason": "rate_limited", "status": 429, "elapsed_ms": elapsed_ms,
+                       "retry_after": resp.headers.get("Retry-After")}
+
+    if resp.status_code < 200 or resp.status_code >= 300:
+        return None, {"reason": "http_error", "status": resp.status_code, "elapsed_ms": elapsed_ms}
+
+    try:
+        data = resp.json()
+    except Exception:
+        return None, {"reason": "invalid_json", "elapsed_ms": elapsed_ms}
+
+    ok, validation_reason = validate_forecast_response(data, daily_vars=None, hourly_vars=SUMMIT_HOURLY_VARS)
+    if not ok:
+        return None, {"reason": "invalid_response", "status": validation_reason, "elapsed_ms": elapsed_ms}
+
+    return data, {"reason": "ok", "elapsed_ms": elapsed_ms}
+
+
+def _fetch_summit_with_retry(req) -> tuple[dict | None, dict]:
+    """Same 429-only retry policy as _fetch_all_spots_forecast_chunk_with_retry()
+    (see module docstring's "RATE-LIMIT RETRY FIX" section), applied to the
+    summit fetch. Logs `rate_limited_retry` with `attempt`/`sleep_seconds`
+    only -- no `chunk_index`, since the summit fetch is a single point, not
+    chunked."""
+    info: dict = {}
+    for attempt in range(1, RATE_LIMIT_MAX_ATTEMPTS + 1):
+        data, info = _fetch_summit_once(req)
+        if data is not None:
+            return data, info
+        if info["reason"] != "rate_limited" or attempt == RATE_LIMIT_MAX_ATTEMPTS:
+            return None, info
+        sleep_seconds = _parse_retry_after_seconds(info.get("retry_after"))
+        log_event(event="rate_limited_retry", api_type=req.api_type, attempt=attempt, sleep_seconds=sleep_seconds)
+        time.sleep(sleep_seconds)
+    return None, info
+
+
 def _prefetch_summit() -> int:
     req = summit_forecast_request(SUMMIT_LAT, SUMMIT_LON)
     started = time.perf_counter()
     log_event(event="request", api_type=req.api_type, status="start")
 
-    try:
-        resp = requests.get(req.url(), timeout=15)
-    except requests.exceptions.RequestException as e:
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
-        log_event(event="network_error", api_type=req.api_type, status=type(e).__name__, elapsed_ms=elapsed_ms)
-        return 0
-
+    data, info = _fetch_summit_with_retry(req)
     elapsed_ms = int((time.perf_counter() - started) * 1000)
-    if resp.status_code == 429:
-        log_event(event="rate_limited", api_type=req.api_type, status=429, elapsed_ms=elapsed_ms,
-                   retry_after=resp.headers.get("Retry-After"))
-        return 0
-
-    if resp.status_code < 200 or resp.status_code >= 300:
-        log_event(event="http_error", api_type=req.api_type, status=resp.status_code, elapsed_ms=elapsed_ms)
-        return 1
-
-    try:
-        data = resp.json()
-    except Exception:
-        log_event(event="invalid_json", api_type=req.api_type, elapsed_ms=elapsed_ms)
-        return 0
-
-    ok, reason = validate_forecast_response(data, daily_vars=None, hourly_vars=SUMMIT_HOURLY_VARS)
-    if not ok:
-        log_event(event="invalid_response", api_type=req.api_type, status=reason, elapsed_ms=elapsed_ms)
-        return 1
+    if data is None:
+        log_event(event=info["reason"], api_type=req.api_type, status=info.get("status"),
+                  elapsed_ms=info.get("elapsed_ms"), retry_after=info.get("retry_after"))
+        return _CHUNK_FAILURE_EXIT_CODE[info["reason"]]
 
     record = make_prefetch_record(req, data, ttl_seconds=SUMMIT_TTL_SECONDS)
     if not redis_set_json(req.redis_key, record, SUMMIT_TTL_SECONDS):
