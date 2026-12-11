@@ -33,6 +33,71 @@ sys.path.insert(0, str(ROOT))
 import pytest  # noqa: E402
 
 import jobs.compute_forecast as cf  # noqa: E402
+import start  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# No duplicate forecast-history writes (Phase 1 Step 3b task ⑤, 2026-12-11):
+# this job must never call start._save_forecast_history() -- that writes
+# the protected forecast:hist:{spot_name}:{YYYYMMDD} key space (feeds
+# accuracy/精度データ), and get_forecast() already calls it once per live
+# request; a second, differently-timed call from this batch job would
+# create a duplicate, inconsistently-timed history entry, which the hard
+# constraints for this workstream forbid outright (see this module's own
+# docstring).
+# ---------------------------------------------------------------------------
+
+def test_compute_spot_forecasts_never_calls_save_forecast_history(monkeypatch):
+    calls = []
+    monkeypatch.setattr(start, "_save_forecast_history", lambda *a, **kw: calls.append((a, kw)))
+
+    spot = {"name": "H_0001_0001", "lat": 45.1, "lon": 141.1}
+    point_data = {
+        "daily": {
+            "time": ["2026-08-01"],
+            "temperature_2m_max": [20.0], "temperature_2m_min": [15.0],
+            "relative_humidity_2m_mean": [60.0], "wind_speed_10m_max": [10.0],
+            "precipitation_probability_max": [10],
+        },
+        "hourly": {k: [0.0] * 24 for k in (
+            "temperature_2m", "relative_humidity_2m", "wind_speed_10m", "wind_direction_10m",
+            "cloud_cover", "shortwave_radiation", "direct_radiation", "pressure_msl",
+            "precipitation", "precipitation_probability", "cape",
+            "temperature_700hPa", "relative_humidity_700hPa", "wind_speed_700hPa", "wind_direction_700hPa",
+            "temperature_850hPa", "relative_humidity_850hPa", "wind_speed_850hPa", "wind_direction_850hPa",
+            "dewpoint_2m", "surface_pressure",
+        )},
+    }
+    cf.compute_spot_forecasts(spot, point_data, summit_hourly=None, sst_list=[None])
+
+    assert calls == []
+
+
+def test_main_never_calls_save_forecast_history(monkeypatch):
+    calls = []
+    monkeypatch.setattr(start, "_save_forecast_history", lambda *a, **kw: calls.append((a, kw)))
+
+    spot = {"name": "H_0001_0001", "lat": 45.1, "lon": 141.1, "town": "", "district": "", "buraku": ""}
+    monkeypatch.setattr(cf, "load_spots", lambda: [spot])
+    monkeypatch.setattr(cf._omp, "all_spots_forecast_request", lambda spots: object())
+    monkeypatch.setattr(
+        cf._omp, "load_all_spots_forecast_prefetch",
+        lambda req, **kw: ([{"daily": {}, "hourly": {}}], {"reason": "hit", "age_minutes": 5, "fetched_at": "2026-12-05T00:00:00+09:00"}),
+    )
+    monkeypatch.setattr(cf._omp, "summit_forecast_request", lambda lat, lon: object())
+    monkeypatch.setattr(cf._omp, "load_prefetch", lambda req, **kw: (None, {"reason": "miss"}))
+    monkeypatch.setattr(cf._omp, "marine_forecast_request", lambda lat, lon: object())
+    monkeypatch.setattr(
+        cf, "compute_spot_forecasts",
+        lambda *a, **kw: {"forecasts": [{"daily_summary": {"drying_score": 80}, "hourly_details": []}],
+                           "elevation_source": "approximate"},
+    )
+    monkeypatch.setattr(cf, "shadow_redis_set", lambda *a, **kw: True)
+
+    exit_code = cf.main([])
+
+    assert exit_code == 0
+    assert calls == []
 
 
 # ---------------------------------------------------------------------------

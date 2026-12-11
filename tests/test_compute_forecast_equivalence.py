@@ -20,14 +20,16 @@ get_forecast() would make is mocked to return EXACTLY the same raw data
 compute_spot_forecasts() is given, including elevation: get_forecast()'s
 live path normally calls get_elevation() (a real Open-Meteo Elevation API
 call in production), which is a DIFFERENT elevation source than this job's
-_approximate_elevation_no_network() -- a documented, expected deviation
-source for the real shadow comparison (see compute_forecast.py's module
-docstring, input-equivalence gap #1). Mocking get_elevation() to return the
-same approximated value here removes that one known difference so this
-test isolates the thing it actually needs to prove: that the REST of the
-computation (terrain correction, foehn, fog, CAPE, SST, drying score, the
-whole _apply_local_risk_adjustments chain) behaves identically between the
-two code paths when fed the same inputs.
+batch path -- a documented, expected deviation source for the real shadow
+comparison (see compute_forecast.py's module docstring, input-equivalence
+gap #1). Mocking get_elevation() to return the SAME value
+spot_elevation.lookup_spot_elevation_m() gives (2026-12-11, Phase 1 Step
+3b -- both get_forecast() and compute_spot_forecasts() now source
+elevation from that single module; see spot_elevation.py) removes that one
+known difference so this test isolates the thing it actually needs to
+prove: that the REST of the computation (terrain correction, foehn, fog,
+CAPE, SST, drying score, the whole _apply_local_risk_adjustments chain)
+behaves identically between the two code paths when fed the same inputs.
 
 Run from project root:
     python -m pytest tests/test_compute_forecast_equivalence.py -v
@@ -105,7 +107,13 @@ def mocked_live_path(monkeypatch):
     hourly_sst = [13.0 + (h % 5) * 0.3 for h in range(_N_HOURS)]
     sst_list = start._reduce_hourly_sst_to_daily(hourly_sst)
 
-    fixed_elevation = start._approximate_elevation_no_network(TEST_LAT, TEST_LON)
+    # 2026-12-11 (Phase 1 Step 3b): get_forecast() と compute_spot_forecasts()
+    # は両方とも spot_elevation.lookup_spot_elevation_m() を単一の真実の源とする
+    # ので、ここもそれに合わせる（以前は _approximate_elevation_no_network() を
+    # 直接使っていたが、H_1631_1434 は rishiri_terrain.db の最近傍点でヒットする
+    # ため、素の近似値とは食い違うようになった）。
+    fixed_elevation, _ = start.spot_elevation.lookup_spot_elevation_m(
+        TEST_NAME, TEST_LAT, TEST_LON, start._approximate_elevation_no_network)
     monkeypatch.setattr(start, "get_elevation", lambda lat, lon, source=None: fixed_elevation)
 
     def _fake_guarded_get(url: str, *, source, logger=None, **kwargs):

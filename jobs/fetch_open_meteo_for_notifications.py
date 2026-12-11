@@ -45,6 +45,7 @@ from open_meteo_prefetch import (  # noqa: E402
     utc_now,
     validate_forecast_response,
 )
+import spot_elevation as _spot_elevation  # noqa: E402
 
 JST = timezone(timedelta(hours=9))
 SUBSCRIPTIONS_KEY = "line_subscriptions"
@@ -199,16 +200,25 @@ def _canary_requests_for_target(target: dict):
     reference point is shared across all canary spots and is fetched
     separately by the caller (once per run, not once per spot).
 
-    Elevation comes from the manually-verified CANARY_SPOT_ELEVATIONS_M table
-    when available, else a network-free approximation
-    (approximate_elevation_m) — never a live Elevation API call. Elevation is
-    not part of the enhanced-forecast prefetch cache identity, so an
-    approximate value here is safe (see enhanced_forecast_request()).
+    Elevation (UPDATED 2026-12-11, Phase 1 Step 3b -- see
+    docs/shadow_compare_deviation_investigation_2026-12-07.md's "+0.7℃の
+    出所" finding): comes from spot_elevation.lookup_spot_elevation_m(), the
+    SAME single source of truth start.py's _load_enhanced_prefetch_bundle()
+    and jobs/compute_forecast.py use -- the manually-verified
+    CANARY_SPOT_ELEVATIONS_M table when available, else a value already
+    documented as fact in CLAUDE.md, else rishiri_terrain.db's nearest
+    point, else approximate_elevation_m() (the old distance-from-island-
+    center decay formula) as the final fallback. Never a live Elevation
+    API call. Elevation is not part of the enhanced-forecast prefetch cache
+    identity, so a layer-3/4 approximate value here is safe (see
+    enhanced_forecast_request()) -- but it must be the SAME value
+    get_forecast() later uses for this spot's terrain/foehn corrections,
+    which is the point of sharing spot_elevation.lookup_spot_elevation_m()
+    rather than each call site falling back to its own approximation.
     """
     spot_id = target["spot_id"]
-    elevation = CANARY_SPOT_ELEVATIONS_M.get(spot_id)
-    if elevation is None:
-        elevation = approximate_elevation_m(target["lat"], target["lon"])
+    elevation, _elevation_source = _spot_elevation.lookup_spot_elevation_m(
+        spot_id, target["lat"], target["lon"], approximate_elevation_m)
     req = enhanced_forecast_request(target["lat"], target["lon"], elevation)
     yield req, TTL_SECONDS, ENHANCED_DAILY_VARS, ENHANCED_HOURLY_VARS
     marine_req = marine_forecast_request(target["lat"], target["lon"])

@@ -36,24 +36,52 @@ history data, which the hard constraints for this workstream forbid.
 
 Documented input-equivalence gaps vs. the live per-request path (see the
 Step 3 PR's input-inventory table for the full list and reasoning):
-  1. Elevation: uses _approximate_elevation_no_network() (network-free decay
-     formula) for every spot, never a live Open-Meteo Elevation API call --
-     the SAME tradeoff start.py's _load_enhanced_prefetch_bundle() already
-     accepts for canary/LINE-registered spots today. Open-Meteo's
-     multi-location endpoint also has no comma-separated `elevation` param
-     (confirmed against field_grid_request(), which omits it too), so even
-     a "live" multi-location call could not pass real per-spot elevation
-     values -- Open-Meteo falls back to its own DEM lookup server-side for
-     each point, which is NOT the value get_forecast() would have passed in
-     the live path either. Either way this is an approximation; the chosen
-     network-free one costs zero extra API calls.
-  2. Sea-surface temperature: reuses the single island-center Marine API
+  1. Elevation (UPDATED 2026-12-11, Phase 1 Step 3b -- see
+     docs/shadow_compare_deviation_investigation_2026-12-07.md's "標高の
+     違い" finding, the primary cause of Run #12's shadow-comparison
+     deviations): now uses spot_elevation.lookup_spot_elevation_m(), the
+     SAME single source of truth start.py's _load_enhanced_prefetch_bundle()
+     and jobs/fetch_open_meteo_for_notifications.py's canary-bundle builder
+     use -- manually-verified table, else a value already documented as
+     fact in CLAUDE.md, else rishiri_terrain.db's nearest point (a
+     network-free, already-committed local DEM dataset), else
+     start._approximate_elevation_no_network() (the old distance-from-
+     island-center decay formula, kept only as the final fallback -- known
+     to return 0.0 for any spot far from the island center, which is the
+     bug this change fixes for the 3 layers above it). Never a live
+     Open-Meteo Elevation API call, for the same reason as before: Open-
+     Meteo's multi-location endpoint has no comma-separated `elevation`
+     param (confirmed against field_grid_request(), which omits it too), so
+     even a "live" multi-location call could not pass real per-spot
+     elevation values -- Open-Meteo would fall back to its own DEM lookup
+     server-side for each point, which is NOT the value get_forecast()
+     passes in the live (non-prefetch-bundle) path either. This remains an
+     approximation relative to a true live get_elevation() call per spot,
+     but it is now the SAME approximation (and, for the 3 layers above the
+     final fallback, the same REAL value) every consumer of elevation uses,
+     which is this change's actual goal -- not necessarily "exactly what
+     Open-Meteo's live Elevation API returns today" (未確認 -- that API's
+     daily quota was exhausted while investigating this; see spot_elevation.py's
+     module docstring).
+  2. Sea-surface temperature (CONFIRMED 2026-12-11, Phase 1 Step 3b task
+     ③ -- read start.py's get_sea_surface_temperature()/
+     _load_enhanced_prefetch_bundle()/_compute_score_field() before
+     trusting this, since it is a real, two-sided split, not one unified
+     "SST policy"): this job reuses the single island-center Marine API
      snapshot jobs/fetch_field_grid_cache.py already prefetches (Step 2b),
-     instead of 334 separate per-spot Marine API calls -- the same
-     simplification Step 2's 49-point grid already uses (see
-     open_meteo_prefetch.py's ISLAND_CENTER_LAT/LON comment: "SST's
-     island-wide spatial variation is small enough that one point
-     represents" the whole grid).
+     instead of 334 separate per-spot Marine API calls -- the SAME
+     simplification start.py's own _compute_score_field() (49-point grid)
+     already uses (see open_meteo_prefetch.py's ISLAND_CENTER_LAT/LON
+     comment: "SST's island-wide spatial variation is small enough that
+     one point represents" the whole grid). This is a genuine divergence
+     from get_forecast()'s OWN live-network and enhanced-prefetch-bundle
+     paths, both of which fetch SST at the requesting spot's own lat/lon
+     (a real per-spot Marine API value, not the island center) -- i.e.
+     this job's elevation-style "single source of truth" unification does
+     NOT apply to SST; it deliberately matches the field-grid's existing
+     simplification instead. tests/test_sst_seasonal_threshold.py checks
+     the shared assess_sst_fog_risk() threshold function itself (the one
+     function every path calls), not this per-spot-vs-island-center split.
   3. Main forecast data's fetch time: this job's raw data comes from
      jobs/fetch_all_spots_forecast_cache.py's prefetch snapshot (fetched at
      some point in the past, within its freshness window), not a
@@ -85,6 +113,7 @@ sys.path.insert(0, str(ROOT))
 
 import start  # noqa: E402  (heavy import: Flask app, pandas, numpy -- same pattern as jobs/compute_field_grid.py)
 import open_meteo_prefetch as _omp  # noqa: E402
+import spot_elevation as _spot_elevation  # noqa: E402
 
 SPOTS_CSV = ROOT / "hoshiba_spots.csv"
 
@@ -211,7 +240,14 @@ def _trim_for_shadow(result: dict) -> dict:
 def compute_spot_forecasts(spot: dict, point_data: dict, summit_hourly: dict | None,
                            sst_list: list) -> dict:
     lat, lon = spot["lat"], spot["lon"]
-    elevation = start._approximate_elevation_no_network(lat, lon)
+    # 2026-12-11 (Phase 1 Step 3b): elevation の単一の真実の源。
+    # spot_elevation.lookup_spot_elevation_m() が、手動検証済みテーブル →
+    # CLAUDE.md記載値 → rishiri_terrain.db の最近傍点 → 最終手段として
+    # start._approximate_elevation_no_network()（旧来の0m寄りの近似）の順で
+    # 値を返す。elevation_source はログ用（このジョブが実際どの層の値を
+    # 使ったかを run_summary で確認できるようにする）。
+    elevation, elevation_source = _spot_elevation.lookup_spot_elevation_m(
+        spot.get("name", ""), lat, lon, start._approximate_elevation_no_network)
     spot_theta = start.calculate_spot_theta(lat, lon)
     mountain_az = start.mountain_azimuth(lat, lon)
     is_forest = start.is_forest_area(lat, lon)
@@ -368,9 +404,14 @@ def compute_spot_forecasts(spot: dict, point_data: dict, summit_hourly: dict | N
 
         avg_solar_for_score = start._apply_leeward_solar_boost(avg_solar, foehn_hours, len(hourly_data))
 
+        # elevation を明示的に渡す（2026-12-11, Phase 1 Step 3b）。渡さないと
+        # start.calculate_enhanced_drying_score() 内で get_elevation() が
+        # 隠れて live 呼び出しされ、このジョブ全体が前提としている「標高は
+        # spot_elevation の単一の真実の源から」という方針が崩れる。
         score = start.calculate_enhanced_drying_score(
             temp_max, humidity, wind_speed, precipitation, lat, lon,
             avg_solar_radiation=avg_solar_for_score, pop_max=pop_max,
+            elevation=elevation,
         )
 
         stage_analysis = start.calculate_stage_based_drying_assessment(hourly_data, i)
@@ -454,6 +495,8 @@ def compute_spot_forecasts(spot: dict, point_data: dict, summit_hourly: dict | N
     return {
         "location": "Rishiri Island",
         "coordinates": {"lat": lat, "lon": lon},
+        "elevation": elevation,
+        "elevation_source": elevation_source,
         "spot_theta": round(spot_theta, 1),
         "mountain_azimuth": round(mountain_az, 1),
         "forecasts": forecasts,
@@ -496,6 +539,7 @@ def main(argv=None) -> int:
     total_full_bytes = 0  # not written anywhere -- logged only, so the PR's
                            # bandwidth table can be checked against a real
                            # run, not just the smoke-test numbers.
+    elevation_source_counts: dict[str, int] = {}
     for spot, point_data in zip(spots, point_data_list):
         try:
             result = compute_spot_forecasts(spot, point_data, summit_hourly, sst_list)
@@ -503,6 +547,8 @@ def main(argv=None) -> int:
             fail_count += 1
             log_event(event="compute_error", spot=spot["name"], error=type(e).__name__)
             continue
+        _src = result.get("elevation_source", "unknown")
+        elevation_source_counts[_src] = elevation_source_counts.get(_src, 0) + 1
         total_full_bytes += len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
         shadow_payload = _trim_for_shadow(result)
         key = shadow_key(spot["name"])
@@ -523,6 +569,7 @@ def main(argv=None) -> int:
         all_spots_forecast_fetched_at=all_spots_meta.get("fetched_at"),
         summit_reason=summit_meta.get("reason"),
         marine_reason=marine_meta.get("reason"),
+        elevation_source_counts=elevation_source_counts,
         elapsed_seconds=round(time.perf_counter() - t_start, 2),
     )
     return 0 if fail_count == 0 else 1

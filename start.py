@@ -38,6 +38,7 @@ from open_meteo_prefetch import (
     SUMMIT_LON,
     build_rishiri_grid,
 )
+import spot_elevation
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 JST = timezone(timedelta(hours=9))  # 日本標準時 (UTC+9)
@@ -1182,7 +1183,56 @@ def _enhanced_prefetch_enabled(spot_name: str) -> bool:
     return spot_name in registered_spot_ids()
 
 
-def _load_enhanced_prefetch_bundle(lat: float, lon: float) -> dict | None:
+def _forecast_cutover_enabled() -> bool:
+    """
+    Phase 1 Step 3b (2026-12-11, task ⑥: "本番切替え -- フラグ付きの実装だけで、
+    切替え自体はしません"). Opt-in gate for get_forecast() reading a
+    pre-computed result from jobs/compute_forecast.py's batch run instead of
+    computing live. Off by default (FORECAST_CUTOVER_ENABLED unset/anything
+    other than 1/true/yes/on) -- with the flag off, get_forecast() takes
+    100% of the pre-existing live/prefetch-bundle path below, unchanged.
+
+    This flag is NOT set anywhere by this PR (no Render environment change,
+    no code elsewhere sets it) -- it exists so the read side of a future
+    cutover can be implemented, reviewed and unit-tested now, while staying
+    fully inert in production today. Even if it were turned on right now,
+    _read_forecast_cutover_cache() would always miss: jobs/compute_forecast.py
+    still writes ONLY to the shadow namespace (SHADOW_KEY_PREFIX,
+    'shadow:forecast:v1:'), never to this cache's key space
+    (_FC_KEY_PREFIX + 'forecast:{spot_name}') -- turning this flag on for
+    real additionally requires a successor job to actually populate that
+    key, which is explicitly NOT done here. See the PR body's cutover
+    checklist (mirroring PR #25 §⑤'s 5 conditions) for what must be true
+    before that second step should be taken.
+    """
+    return os.environ.get('FORECAST_CUTOVER_ENABLED', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _read_forecast_cutover_cache(spot_name: str):
+    """
+    Read-side only of the Step 3b cutover scaffold (see
+    _forecast_cutover_enabled()'s docstring) -- reuses the SAME
+    _fc_redis_get()/_FC_KEY_PREFIX ('fc2:') Redis helper _field_cache_get()
+    already shares with _compute_score_field()'s 49-point grid, under a
+    key pattern ('forecast:{spot_name}') that cannot collide with that
+    grid's own ('score:{day}:{hour}' etc.) keys. Returns None on any miss
+    or error -- same "never raises, cache miss just means fall through to
+    the live path" contract _field_cache_get() already follows, so a bad or
+    missing cache entry degrades to the pre-existing live computation
+    rather than failing the request.
+    """
+    if not spot_name:
+        return None
+    try:
+        cached = _fc_redis_get(f'forecast:{spot_name}')
+    except Exception:
+        return None
+    if not isinstance(cached, dict) or cached.get('status') != 'success':
+        return None
+    return cached
+
+
+def _load_enhanced_prefetch_bundle(lat: float, lon: float, spot_name: str = '') -> dict | None:
     """
     Assemble everything get_forecast() needs (elevation, main-forecast raw
     JSON, summit hourly temps, marine SST) purely from GitHub Actions'
@@ -1195,13 +1245,24 @@ def _load_enhanced_prefetch_bundle(lat: float, lon: float) -> dict | None:
     Only called when _enhanced_prefetch_enabled() is True for this request's
     spot_name — which now covers any spot with an active LINE subscription
     (open_meteo_prefetch.registered_spot_ids()), not just the static
-    LINE_WEB_FORECAST_CANARY_SPOT_IDS allowlist. Elevation comes from the
-    manually-verified CANARY_SPOT_ELEVATIONS_M table when available, else a
-    network-free approximation (_approximate_elevation_no_network) — never a
-    live get_elevation() call here, which would defeat the "zero Open-Meteo
-    calls" guarantee this function exists to provide. (Elevation is not part
-    of the prefetch cache identity — see enhanced_forecast_request() — so an
-    approximate value never causes a cache-key mismatch.)
+    LINE_WEB_FORECAST_CANARY_SPOT_IDS allowlist.
+
+    Elevation (2026-12-11, Phase 1 Step 3b): comes from
+    spot_elevation.lookup_spot_elevation_m(), the single source of truth
+    shared with jobs/compute_forecast.py and jobs/fetch_open_meteo_for_
+    notifications.py — manually-verified table, else CLAUDE.md-documented
+    value, else rishiri_terrain.db's nearest point, else the network-free
+    approximation (_approximate_elevation_no_network) as the final
+    fallback. Never a live get_elevation() call here, which would defeat
+    the "zero Open-Meteo calls" guarantee this function exists to provide.
+    (Elevation is not part of the prefetch cache identity — see
+    enhanced_forecast_request() — so a layer-3/4 approximate value never
+    causes a cache-key mismatch.) This is also THE elevation
+    get_forecast() uses for the rest of that request (day-loop terrain
+    corrections, foehn calc, drying-score elevation bonus) — it is no
+    longer re-fetched or overwritten later in get_forecast(), closing the
+    fetch-time-vs-calc-time elevation mismatch documented in
+    docs/shadow_compare_deviation_investigation_2026-12-07.md.
 
     Returns None if ANY of the three prefetch entries is missing/stale-
     expired — get_forecast() then falls through to its normal live path
@@ -1213,7 +1274,8 @@ def _load_enhanced_prefetch_bundle(lat: float, lon: float) -> dict | None:
     if cache_key in _elevation_cache:
         elevation = _elevation_cache[cache_key]
     else:
-        elevation = _approximate_elevation_no_network(lat, lon)
+        elevation, _elevation_source = spot_elevation.lookup_spot_elevation_m(
+            spot_name, lat, lon, _approximate_elevation_no_network)
 
     try:
         from open_meteo_prefetch import (
@@ -1272,9 +1334,20 @@ def get_forecast():
     lon = float(request.args.get('lon', 141.228528))
     spot_name_param = request.args.get('name', '')
 
+    # Phase 1 Step 3b cutover scaffold (task ⑥) -- off by default, see
+    # _forecast_cutover_enabled()'s docstring. Checked first and returns
+    # immediately only on an actual cache hit, so every other line below
+    # this block (and every existing test of it) is unreachable-but-
+    # unchanged when the flag is off, which it always is in production
+    # today.
+    if _forecast_cutover_enabled():
+        _cutover_cached = _read_forecast_cutover_cache(spot_name_param)
+        if _cutover_cached is not None:
+            return _cutover_cached
+
     prefetch_bundle = None
     if _enhanced_prefetch_enabled(spot_name_param):
-        prefetch_bundle = _load_enhanced_prefetch_bundle(lat, lon)
+        prefetch_bundle = _load_enhanced_prefetch_bundle(lat, lon, spot_name=spot_name_param)
 
     try:
         if prefetch_bundle is not None:
@@ -1442,9 +1515,15 @@ def get_forecast():
                     hourly_data.append(hour_data)
 
             # 地形補正を時間帯別データに適用（等値線図との整合性確保）
+            # 2026-12-11 (Phase 1 Step 3b): ここで elevation を再取得しない。
+            # 関数冒頭で確定した elevation（prefetch_bundle['elevation'] または
+            # get_elevation(lat, lon, source='forecast')）をそのまま使う。以前は
+            # ここで毎日ループ内で get_elevation(lat, lon) を再呼び出ししており、
+            # prefetch_bundle 使用時（取得時の標高）と計算時の標高が食い違う
+            # 原因になっていた（docs/shadow_compare_deviation_investigation_
+            # 2026-12-07.md の「標高の違い」節参照）。
             is_forest = is_forest_area(lat, lon)
             is_coastal = is_coastal_area(lat, lon)
-            elevation = get_elevation(lat, lon)
 
             for j, hour_data in enumerate(hourly_data):
                 # 地形補正を適用
@@ -1557,9 +1636,12 @@ def get_forecast():
             avg_solar_for_score = _apply_leeward_solar_boost(avg_solar, foehn_hours, len(hourly_data))
 
             # Enhanced drying score calculation (K1/K2/K8: solar + Arrhenius temp + 0mm rule)
+            # elevation を明示的に渡す（2026-12-11, Phase 1 Step 3b）。渡さないと
+            # calculate_enhanced_drying_score() 内で get_elevation() が隠れて
+            # 再度呼ばれ、この関数の冒頭で確定した elevation と不整合になりうる。
             score = calculate_enhanced_drying_score(temp_max, humidity, wind_speed, precipitation,
                                                     lat, lon, avg_solar_radiation=avg_solar_for_score,
-                                                    pop_max=pop_max)
+                                                    pop_max=pop_max, elevation=elevation)
 
             # Stage-based drying assessment according to specification
             stage_analysis = calculate_stage_based_drying_assessment(hourly_data, i)
@@ -1795,7 +1877,11 @@ def calculate_enhanced_drying_score(temp_max, humidity, wind_speed, precipitatio
         score -= 3  # 海岸：湿度増加
 
     if elevation is None:
-        # 個別呼び出し（/api/forecast 等）: Open-Meteo Elevation API で取得
+        # 2026-12-11 (Phase 1 Step 3b): get_forecast()（/api/forecast）と
+        # jobs/compute_forecast.py は、どちらも elevation を明示的に渡すように
+        # 変更済み（関数冒頭で確定した値を再利用し、ここでの再取得による
+        # 不整合を防ぐため）。このフォールバックは、elevation を渡さない
+        # 他の呼び出し元（未知の将来呼び出し・テスト等）のためだけに残す。
         elevation = get_elevation(lat, lon)
     # フィールド分析では _fetch_elevations_batch() で一括取得済みの値が渡される
     if elevation > 100:
@@ -5603,6 +5689,12 @@ def _compute_score_field(day: int) -> dict:
     # ─── 島共通 SST（Marine API は 1 回だけ取得）──────────────────────────────
     # 利尻島は直径約20km。SST の島内空間変動は小さいため、
     # 島中心1点で代表し全48格子点に共通適用する。
+    # 2026-12-11 (Phase 1 Step 3b task③): これは get_forecast() 自身の
+    # ライブ/enhanced-prefetch経路（get_sea_surface_temperature(lat, lon)/
+    # _load_enhanced_prefetch_bundle() は地点ごとの実座標でMarine APIを
+    # 呼ぶ）とは異なる簡略化。jobs/compute_forecast.py のバッチ経路（334地点）
+    # もこのグリッドと同じ「島中心1点」方式を採用している（詳細は
+    # tests/test_sst_seasonal_threshold.py のモジュールdocstring参照）。
     _ISLAND_LAT,  _ISLAND_LON  = ISLAND_CENTER_LAT, ISLAND_CENTER_LON   # 利尻島地理中心
     try:
         _sst_field = _get_field_sst('score', day, _ISLAND_LAT, _ISLAND_LON)
@@ -9465,6 +9557,10 @@ def get_sea_surface_temperature(lat, lon, source: str | None = None):
     """
     Open-Meteo Marine API から海面水温 (SST) を取得（WINDY_RESEARCH.md §6 W6）
     SST < 15°C のとき海霧リスク高（ISLAND_METEOROLOGY_RESEARCH §7）
+
+    地点ごとの実座標 (lat, lon) で取得する -- _compute_score_field()（49点
+    グリッド）と jobs/compute_forecast.py（バッチ334地点）が使う「島中心1点
+    共通」方式とは異なる（2026-12-11, Phase 1 Step 3b task③で確認・明文化）。
 
     2026-08-04: `&daily=sea_surface_temperature` は無効なパラメータで常に
     400エラーになっており、except節で [None]*7 に静かに縮退していたため、
