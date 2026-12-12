@@ -1,0 +1,27 @@
+# Cloudflare Pages configuration for Slice 1 (static delivery only).
+#
+# This file documents the intended Pages project settings. It does not create
+# any Cloudflare resource by itself -- the Pages project must still be created
+# manually by Yuhei in the Cloudflare dashboard (see
+# docs/cloudflare_slice1_pages_setup.md for the exact steps), because this
+# task is constrained to never create Cloudflare resources or register
+# secrets.
+#
+# IMPORTANT (unverified, see docs/cloudflare_slice1_pages_setup.md "未確認"
+# section): whether a Pages project created via the dashboard's Git
+# integration honors `pages_build_output_dir` / `[build]` from this file the
+# same way `wrangler pages deploy` does was not verified here (no Cloudflare
+# access in this task). If the dashboard does not pick these up
+# automatically, set the equivalent values by hand in
+# Settings > Builds & deployments:
+#   - Build command:            bash scripts/build_pages_public.sh
+#   - Build output directory:   public
+#   - Root directory:           / (repo root)
+
+name = "rishiri-kelp-forecast-system"
+compatibility_date = "2026-12-01"
+
+pages_build_output_dir = "public"
+
+[build]
+command = "bash scripts/build_pages_public.sh"

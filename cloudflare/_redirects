@@ -1,0 +1,20 @@
+# Cloudflare Pages rewrite rules (status 200 = serve-in-place, URL unchanged).
+#
+# start.py (Render) serves several of its HTML pages at "clean" paths that
+# don't match the on-disk filename (see docs/cloudflare_delivery_migration_design.md
+# §1.2 for the start.py route each of these mirrors, and
+# docs/cloudflare_slice1_pages_setup.md for how this file reaches public/).
+# This file is copied into public/_redirects by scripts/build_pages_public.sh
+# so Pages serves the same clean URLs.
+#
+# Routes intentionally NOT covered here because they are proxied to Render
+# instead of served as static files: /api/*, /add, /delete, /record,
+# /record/<name>/<date> -- see functions/.
+
+/                /kelp_drying_map.html    200
+/map             /kelp_drying_map.html    200
+/drying-map      /kelp_drying_map.html    200
+/mobile          /kelp_drying_map.html    200
+/dashboard       /dashboard.html          200
+/island          /rishiri_island_lp.html  200
+/rishiri-island  /rishiri_island_lp.html  200

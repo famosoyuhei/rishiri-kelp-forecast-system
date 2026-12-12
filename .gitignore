@@ -198,3 +198,8 @@ openmeteo_vs_tropopause_analysis.png
 
 # Large local photo/reference folders
 利尻島写真/
+
+# Cloudflare Pages build output (Slice 1, docs/cloudflare_slice1_pages_setup.md).
+# Rebuilt by scripts/build_pages_public.sh on every Pages build; never committed,
+# since it would otherwise duplicate large HTML files already tracked at repo root.
+/public/
