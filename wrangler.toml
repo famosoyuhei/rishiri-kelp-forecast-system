@@ -7,21 +7,23 @@
 # task is constrained to never create Cloudflare resources or register
 # secrets.
 #
-# IMPORTANT (unverified, see docs/cloudflare_slice1_pages_setup.md "未確認"
-# section): whether a Pages project created via the dashboard's Git
-# integration honors `pages_build_output_dir` / `[build]` from this file the
-# same way `wrangler pages deploy` does was not verified here (no Cloudflare
-# access in this task). If the dashboard does not pick these up
-# automatically, set the equivalent values by hand in
-# Settings > Builds & deployments:
+# CONFIRMED (2026-12-12, deploy a3b5aa27-27cf-4a30-9fca-aa0b0c1d9fb0): a
+# top-level `[build]` table is NOT supported by Cloudflare Pages' wrangler.toml
+# validation and makes every deploy fail outright with:
+#   "Configuration file for Pages projects does not support "build""
+# Pages' build command and build output directory are configured only in the
+# dashboard (Settings > Builds & deployments), never via `[build]` in this
+# file. Set them by hand there:
 #   - Build command:            bash scripts/build_pages_public.sh
 #   - Build output directory:   public
 #   - Root directory:           / (repo root)
+# `pages_build_output_dir` below is still read by Pages' wrangler.toml support
+# and kept for documentation purposes, but it does not remove the need to set
+# "Build output directory" in the dashboard as well -- this was not
+# re-verified after the above fix; treat it as still unconfirmed whether the
+# dashboard also mirrors this field.
 
 name = "rishiri-kelp-forecast-system"
 compatibility_date = "2026-12-01"
 
 pages_build_output_dir = "public"
-
-[build]
-command = "bash scripts/build_pages_public.sh"
