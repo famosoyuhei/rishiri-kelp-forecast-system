@@ -61,12 +61,25 @@ Pages Functions（`functions/`ディレクトリ、Cloudflareのエッジで動�
 （LINE Developersコンソールの設定次第）。本スライスではWebhook URLはRenderのまま変更しないため、プロキシ対象に
 含めていない（design doc の決定事項4、Slice 4で対応）。
 
-### `wrangler.toml`で解決できなかった点（未確認）
+### `wrangler.toml`のビルド設定について（確定済み・2026-12-12修正）
 
-Cloudflareダッシュボードの「Git連携」でPagesプロジェクトを作成した場合、`wrangler.toml`の`pages_build_output_dir`・
-`[build].command`がビルド設定として実際に反映されるかどうかは、Cloudflareの実環境にアクセスできないため
-**本タスクでは確認できていない**。反映されない場合は、Yuhei側でダッシュボードの「Settings > Builds and deployments」
-で直接以下を設定すること（§2の手順3参照）。
+Cloudflareダッシュボードの「Git連携」でPagesプロジェクト`rishiri-kelp-forecast-system`を作成し、`main`への
+初回デプロイ（デプロイID `a3b5aa27-27cf-4a30-9fca-aa0b0c1d9fb0`）を実行した結果、`wrangler.toml`に
+トップレベルの`[build]`テーブル（`command = "..."`）を含めると、Cloudflare側の設定ファイル検証が
+**デプロイ失敗で拒否する**ことが確定した。エラーメッセージ（原文）:
+
+```
+Found wrangler.toml file. Reading build configuration...
+✘ [ERROR] Running configuration file validation for Pages:
+Configuration file for Pages projects does not support "build"
+Failed: unable to read the Wrangler configuration file with code: 1
+```
+
+これを受けて`wrangler.toml`から`[build]`セクションを除去した（本ドキュメントを含むPR `claude/fix-wrangler-build-*`
+参照）。**ビルドコマンド・ビルド出力ディレクトリはCloudflareダッシュボードの「Settings > Builds and
+deployments」でのみ設定可能**であり、`wrangler.toml`経由では設定できない（§4の手順2参照）。
+`pages_build_output_dir`フィールド自体は`wrangler.toml`に残しているが、これがダッシュボードの「Build output
+directory」設定を自動的に補うかどうかは今回の修正では再検証していないため、依然として**未確認**。
 
 ---
 
@@ -119,12 +132,12 @@ Cloudflareダッシュボードの「Git連携」でPagesプロジェクトを�
    - リポジトリ: `famosoyuhei/rishiri-kelp-forecast-system`
    - ブランチ: 本PRがマージされた後の`main`（プレビュー目的なら、マージ前でもこのPRのブランチを選んで
      プレビューしても良い）
-2. **ビルド設定**（Settings > Builds and deployments、または作成時のビルド設定画面）:
+2. **ビルド設定**（Settings > Builds and deployments、または作成時のビルド設定画面）。**`wrangler.toml`は
+   ビルドコマンドを運ばないため、この手順は必須**（§1「`wrangler.toml`のビルド設定について」参照。
+   `[build]`セクションを`wrangler.toml`に書くとデプロイ自体が失敗することが確定済み）:
    - Build command: `bash scripts/build_pages_public.sh`
    - Build output directory: `public`
    - Root directory: `/`（リポジトリルート、デフォルト）
-   - `wrangler.toml`がこれらを自動反映する場合は入力不要だが、反映されているか目視で確認すること（§1の
-     「未確認」参照）。
 3. **環境変数の設定**（Settings > Environment variables。**シークレットではなく通常の変数**）:
    - 変数名: `RENDER_ORIGIN`
    - 値: `https://rishiri-kelp-forecast-system.onrender.com`
@@ -135,9 +148,10 @@ Cloudflareダッシュボードの「Git連携」でPagesプロジェクトを�
    - デプロイが完了すると、`https://<project-name>.pages.dev`のようなプレビューURLが発行される。
    - 下記「§5 検証チェックリスト」に従って動作確認すること。
    - `functions/`がPagesに正しく認識されない場合（ビルド出力ディレクトリを`public`に変更したことで、
-     Cloudflareがルートの`functions/`を検出できないケースが考えられる。§1の「未確認」参照）、Cloudflareの
-     デプロイログに`Functions`の検出結果が出るので確認し、認識されていなければCloudflareサポート文書の
-     「Functions directory」設定、または`functions/`配置に関する最新のPages仕様を確認すること。
+     Cloudflareがルートの`functions/`を検出できないケースが考えられる。§1「`wrangler.toml`のビルド設定に
+     ついて」末尾の未確認点参照）、Cloudflareのデプロイログに`Functions`の検出結果が出るので確認し、
+     認識されていなければCloudflareサポート文書の「Functions directory」設定、または`functions/`配置に
+     関する最新のPages仕様を確認すること。
 5. **本番ドメインへの反映はしないこと**: 本スライスの目的はプレビュー確認のみ。実際のユーザー向けドメインを
    Pagesに向ける操作（DNS変更・カスタムドメイン追加）は、Slice 1の検証が完了し、Yuheiが明示的に判断した後に
    別途行うこと。
