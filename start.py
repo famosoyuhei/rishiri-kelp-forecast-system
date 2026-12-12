@@ -1208,6 +1208,56 @@ def _forecast_cutover_enabled() -> bool:
     return os.environ.get('FORECAST_CUTOVER_ENABLED', '').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+def _log_forecast_cache_event(**fields) -> None:
+    """
+    Cutover-prep, task B (2026-12-12): observability only, zero behavior
+    change -- one structured JSON log line per get_forecast()/
+    _read_forecast_cutover_cache() cache decision, in the SAME style as
+    jobs/compute_forecast.py's log_event()/run_summary lines (a single
+    json.dumps(...) call, sorted keys, never a secret), but routed through
+    app.logger.info() instead of print(), since this runs inside the Flask
+    app rather than a standalone job script. Swallows every exception --
+    a logging failure must never turn into a 500 on /api/forecast.
+    """
+    try:
+        app.logger.info(
+            '[forecast_cache] %s',
+            json.dumps({'event': 'forecast_cache_decision', **fields}, ensure_ascii=False, sort_keys=True, default=str),
+        )
+    except Exception:
+        pass
+
+
+# Logging-only staleness threshold (task B) for a cutover-cache HIT's
+# generated_at age. Does NOT gate anything -- _read_forecast_cutover_cache()
+# below still returns a 'success' cache hit exactly as before regardless of
+# this value; it only decides what gets logged as reason='hit', stale=True
+# vs stale=False, for the 2-4 week observability review the cutover
+# checklist's condition 1 calls for. Matches _FIELD_CACHE_TTL's existing
+# 60-minute freshness window (the same window get_analysis_field() already
+# treats as "fresh" for the 49-point grid) rather than inventing a new one
+# -- hardcoded (not `_FIELD_CACHE_TTL // 60`) because _FIELD_CACHE_TTL is
+# defined later in this file (L4431-ish) and this module-level assignment
+# runs at import time, before that name would exist.
+_FORECAST_CUTOVER_LOG_STALE_THRESHOLD_MINUTES = 60
+
+
+def _cutover_cache_entry_age_minutes(cached: dict):
+    """Logging-only helper (task B): minutes since a cutover-cache entry's
+    own generated_at, or None if that field is missing/unparseable/naive
+    (never raises, never affects what _read_forecast_cutover_cache() returns)."""
+    generated_at_str = cached.get('generated_at')
+    if not generated_at_str:
+        return None
+    try:
+        generated_at = datetime.fromisoformat(generated_at_str)
+        if generated_at.tzinfo is None:
+            return None
+        return max(0, int((datetime.now(JST) - generated_at.astimezone(JST)).total_seconds() // 60))
+    except (TypeError, ValueError):
+        return None
+
+
 def _read_forecast_cutover_cache(spot_name: str):
     """
     Read-side only of the Step 3b cutover scaffold (see
@@ -1220,15 +1270,45 @@ def _read_forecast_cutover_cache(spot_name: str):
     the live path" contract _field_cache_get() already follows, so a bad or
     missing cache entry degrades to the pre-existing live computation
     rather than failing the request.
+
+    Cutover-prep task B (2026-12-12): logs exactly one reason per call via
+    _log_forecast_cache_event() -- 'malformed'/'empty_spot_name' (guard
+    clause below), 'error'/'redis_exception' (the try/except), 'no_cache_entry'
+    (_fc_redis_get returned None -- a genuine miss, though this also covers
+    _fc_redis_get's own already-existing soft-swallowed network errors,
+    which this function cannot distinguish from a real miss without
+    changing that shared helper), 'malformed'/'not_a_dict',
+    'malformed'/'non_success_status', or 'hit' (with generated_at/age_minutes/
+    stale, purely descriptive -- see _cutover_cache_entry_age_minutes()).
+    This is a pure logging addition: the isinstance/status check below is
+    split into two sequential conditions ONLY so each has its own log
+    reason; for any input it returns None under the exact same combined
+    condition ("not isinstance(cached, dict) or cached.get('status') !=
+    'success'") as before this change.
     """
     if not spot_name:
+        _log_forecast_cache_event(layer='reader', spot_name=spot_name, reason='malformed', detail='empty_spot_name')
         return None
     try:
         cached = _fc_redis_get(f'forecast:{spot_name}')
     except Exception:
+        _log_forecast_cache_event(layer='reader', spot_name=spot_name, reason='error', detail='redis_exception')
         return None
-    if not isinstance(cached, dict) or cached.get('status') != 'success':
+    if cached is None:
+        _log_forecast_cache_event(layer='reader', spot_name=spot_name, reason='no_cache_entry')
         return None
+    if not isinstance(cached, dict):
+        _log_forecast_cache_event(layer='reader', spot_name=spot_name, reason='malformed', detail='not_a_dict')
+        return None
+    if cached.get('status') != 'success':
+        _log_forecast_cache_event(layer='reader', spot_name=spot_name, reason='malformed', detail='non_success_status')
+        return None
+    _age_minutes = _cutover_cache_entry_age_minutes(cached)
+    _stale = _age_minutes is not None and _age_minutes > _FORECAST_CUTOVER_LOG_STALE_THRESHOLD_MINUTES
+    _log_forecast_cache_event(
+        layer='reader', spot_name=spot_name, reason='hit',
+        generated_at=cached.get('generated_at'), age_minutes=_age_minutes, stale=_stale,
+    )
     return cached
 
 
@@ -1340,10 +1420,27 @@ def get_forecast():
     # this block (and every existing test of it) is unreachable-but-
     # unchanged when the flag is off, which it always is in production
     # today.
+    #
+    # Cutover-prep task B (2026-12-12, observability only, zero behavior
+    # change): one _log_forecast_cache_event() call on every one of the
+    # three outcomes below (flag_off / cache_hit / cache_miss-so-falling-
+    # through-to-live), recording which path serves this request (cache vs
+    # live/prefetch). The flag_off branch logs WITHOUT calling
+    # _read_forecast_cutover_cache() at all -- preserves the existing
+    # "zero calls while the flag is off" test property
+    # (test_get_forecast_never_reads_cutover_cache_when_flag_is_off).
+    # _read_forecast_cutover_cache() itself separately logs its own,
+    # more detailed miss/hit reason (see that function's docstring) --
+    # this top-level log is the caller's own flag_off/cache_hit/cache_miss
+    # decision, not a duplicate of the reader's reason.
     if _forecast_cutover_enabled():
         _cutover_cached = _read_forecast_cutover_cache(spot_name_param)
         if _cutover_cached is not None:
+            _log_forecast_cache_event(layer='caller', spot_name=spot_name_param, decision='cache_hit', path='cache')
             return _cutover_cached
+        _log_forecast_cache_event(layer='caller', spot_name=spot_name_param, decision='cache_miss', path='live')
+    else:
+        _log_forecast_cache_event(layer='caller', spot_name=spot_name_param, decision='flag_off', path='live')
 
     prefetch_bundle = None
     if _enhanced_prefetch_enabled(spot_name_param):

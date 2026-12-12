@@ -186,3 +186,236 @@ def test_get_forecast_falls_through_to_live_path_when_flag_on_but_cache_misses(m
     assert not isinstance(result, tuple)
     assert result["status"] == "success"
     assert len(result["forecasts"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Cutover-prep task B (2026-12-12): observability logging, zero behavior
+# change. Covers: _log_forecast_cache_event() itself never raises; the three
+# top-level decisions get_forecast() logs (flag_off/cache_hit/cache_miss);
+# _read_forecast_cutover_cache()'s own, more detailed per-call reason log;
+# and that every return value from this scaffold is completely unchanged by
+# adding this logging (the functional tests above already prove this for
+# get_forecast() itself -- these add the same proof for the reader).
+# ---------------------------------------------------------------------------
+
+def test_log_forecast_cache_event_never_raises_even_if_app_logger_raises(monkeypatch):
+    monkeypatch.setattr(start.app.logger, "info", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    start._log_forecast_cache_event(reason="hit")  # must not raise
+
+
+def test_log_forecast_cache_event_emits_one_json_line_via_app_logger(monkeypatch):
+    calls = []
+    monkeypatch.setattr(start.app.logger, "info", lambda *args: calls.append(args))
+    start._log_forecast_cache_event(layer="reader", spot_name="H_1631_1434", reason="hit")
+
+    assert len(calls) == 1
+    fmt, payload_json = calls[0]
+    assert fmt == "[forecast_cache] %s"
+    payload = start.json.loads(payload_json)
+    assert payload["event"] == "forecast_cache_decision"
+    assert payload["layer"] == "reader"
+    assert payload["spot_name"] == "H_1631_1434"
+    assert payload["reason"] == "hit"
+
+
+def test_read_cutover_cache_logs_no_cache_entry_on_genuine_miss(monkeypatch):
+    log_calls = []
+    monkeypatch.setattr(start, "_log_forecast_cache_event", lambda **fields: log_calls.append(fields))
+    monkeypatch.setattr(start, "_fc_redis_get", lambda key: None)
+
+    result = start._read_forecast_cutover_cache(TEST_NAME)
+
+    assert result is None  # return value unchanged by adding this logging
+    assert len(log_calls) == 1
+    assert log_calls[0]["reason"] == "no_cache_entry"
+    assert log_calls[0]["spot_name"] == TEST_NAME
+
+
+def test_read_cutover_cache_logs_error_on_redis_exception(monkeypatch):
+    log_calls = []
+    monkeypatch.setattr(start, "_log_forecast_cache_event", lambda **fields: log_calls.append(fields))
+    monkeypatch.setattr(start, "_fc_redis_get", lambda key: (_ for _ in ()).throw(RuntimeError("boom")))
+
+    result = start._read_forecast_cutover_cache(TEST_NAME)
+
+    assert result is None
+    assert log_calls == [{"layer": "reader", "spot_name": TEST_NAME, "reason": "error", "detail": "redis_exception"}]
+
+
+def test_read_cutover_cache_logs_malformed_for_non_dict_value(monkeypatch):
+    log_calls = []
+    monkeypatch.setattr(start, "_log_forecast_cache_event", lambda **fields: log_calls.append(fields))
+    monkeypatch.setattr(start, "_fc_redis_get", lambda key: "not-a-dict")
+
+    result = start._read_forecast_cutover_cache(TEST_NAME)
+
+    assert result is None
+    assert log_calls == [{"layer": "reader", "spot_name": TEST_NAME, "reason": "malformed", "detail": "not_a_dict"}]
+
+
+def test_read_cutover_cache_logs_malformed_for_non_success_status(monkeypatch):
+    log_calls = []
+    monkeypatch.setattr(start, "_log_forecast_cache_event", lambda **fields: log_calls.append(fields))
+    monkeypatch.setattr(start, "_fc_redis_get", lambda key: {"status": "error"})
+
+    result = start._read_forecast_cutover_cache(TEST_NAME)
+
+    assert result is None
+    assert log_calls == [{"layer": "reader", "spot_name": TEST_NAME, "reason": "malformed", "detail": "non_success_status"}]
+
+
+def test_read_cutover_cache_logs_malformed_for_empty_spot_name(monkeypatch):
+    log_calls = []
+    monkeypatch.setattr(start, "_log_forecast_cache_event", lambda **fields: log_calls.append(fields))
+
+    result = start._read_forecast_cutover_cache("")
+
+    assert result is None
+    assert log_calls == [{"layer": "reader", "spot_name": "", "reason": "malformed", "detail": "empty_spot_name"}]
+
+
+def test_read_cutover_cache_logs_hit_with_age_and_stale_false_for_fresh_entry(monkeypatch):
+    log_calls = []
+    monkeypatch.setattr(start, "_log_forecast_cache_event", lambda **fields: log_calls.append(fields))
+    fresh_generated_at = start.datetime.now(start.JST).isoformat()
+    cached = {"status": "success", "generated_at": fresh_generated_at, "forecasts": []}
+    monkeypatch.setattr(start, "_fc_redis_get", lambda key: cached)
+
+    result = start._read_forecast_cutover_cache(TEST_NAME)
+
+    assert result == cached  # return value unchanged by adding this logging
+    assert len(log_calls) == 1
+    assert log_calls[0]["reason"] == "hit"
+    assert log_calls[0]["generated_at"] == fresh_generated_at
+    assert log_calls[0]["age_minutes"] == 0
+    assert log_calls[0]["stale"] is False
+
+
+def test_read_cutover_cache_logs_hit_with_stale_true_for_old_entry(monkeypatch):
+    log_calls = []
+    monkeypatch.setattr(start, "_log_forecast_cache_event", lambda **fields: log_calls.append(fields))
+    old_generated_at = (start.datetime.now(start.JST) - start.timedelta(hours=3)).isoformat()
+    cached = {"status": "success", "generated_at": old_generated_at, "forecasts": []}
+    monkeypatch.setattr(start, "_fc_redis_get", lambda key: cached)
+
+    result = start._read_forecast_cutover_cache(TEST_NAME)
+
+    assert result == cached
+    assert log_calls[0]["reason"] == "hit"
+    assert log_calls[0]["age_minutes"] >= 179
+    assert log_calls[0]["stale"] is True  # past _FORECAST_CUTOVER_LOG_STALE_THRESHOLD_MINUTES (60), purely descriptive
+
+
+def test_read_cutover_cache_logs_hit_with_none_age_when_generated_at_missing(monkeypatch):
+    log_calls = []
+    monkeypatch.setattr(start, "_log_forecast_cache_event", lambda **fields: log_calls.append(fields))
+    cached = {"status": "success", "forecasts": []}  # no generated_at at all
+    monkeypatch.setattr(start, "_fc_redis_get", lambda key: cached)
+
+    result = start._read_forecast_cutover_cache(TEST_NAME)
+
+    assert result == cached  # still a valid hit -- missing generated_at is a logging-only gap, never a rejection
+    assert log_calls[0]["reason"] == "hit"
+    assert log_calls[0]["age_minutes"] is None
+    assert log_calls[0]["stale"] is False
+
+
+def test_get_forecast_logs_flag_off_decision_without_calling_reader(monkeypatch):
+    log_calls = []
+    monkeypatch.setattr(start, "_log_forecast_cache_event", lambda **fields: log_calls.append(fields))
+    monkeypatch.delenv("FORECAST_CUTOVER_ENABLED", raising=False)
+    reader_calls = []
+    monkeypatch.setattr(start, "_read_forecast_cutover_cache", lambda name: reader_calls.append(name) or None)
+    monkeypatch.setattr(start, "_enhanced_prefetch_enabled", lambda name: False)
+
+    class _FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "daily": {
+                    "time": ["2026-08-01"], "temperature_2m_max": [20.0], "temperature_2m_min": [15.0],
+                    "relative_humidity_2m_mean": [60.0], "wind_speed_10m_max": [10.0],
+                    "precipitation_probability_max": [10],
+                },
+                "hourly": {k: [0.0] * 24 for k in (
+                    "temperature_2m", "relative_humidity_2m", "wind_speed_10m", "wind_direction_10m",
+                    "cloud_cover", "shortwave_radiation", "direct_radiation", "pressure_msl",
+                    "precipitation", "precipitation_probability", "cape",
+                    "temperature_700hPa", "relative_humidity_700hPa", "wind_speed_700hPa", "wind_direction_700hPa",
+                    "temperature_850hPa", "relative_humidity_850hPa", "wind_speed_850hPa", "wind_direction_850hPa",
+                    "dewpoint_2m", "surface_pressure",
+                )},
+            }
+
+    monkeypatch.setattr(start, "get_elevation", lambda lat, lon, source=None: 0.0)
+    monkeypatch.setattr(start, "_get_summit_hourly_temps", lambda source=None: None)
+    monkeypatch.setattr(start, "guarded_get", lambda url, *, source, logger=None, **kw: _FakeResponse())
+
+    with start.app.test_request_context(
+        "/api/forecast", query_string={"lat": str(TEST_LAT), "lon": str(TEST_LON), "name": TEST_NAME}
+    ):
+        result = start.get_forecast()
+
+    assert reader_calls == []  # core safety property unaffected by adding logging
+    assert result["status"] == "success"
+    assert log_calls == [{"layer": "caller", "spot_name": TEST_NAME, "decision": "flag_off", "path": "live"}]
+
+
+def test_get_forecast_logs_cache_hit_decision(monkeypatch):
+    log_calls = []
+    monkeypatch.setattr(start, "_log_forecast_cache_event", lambda **fields: log_calls.append(fields))
+    monkeypatch.setenv("FORECAST_CUTOVER_ENABLED", "true")
+    cached = {"status": "success", "forecasts": [{"daily_summary": {"drying_score": 91}}]}
+    monkeypatch.setattr(start, "_read_forecast_cutover_cache", lambda name: cached if name == TEST_NAME else None)
+    monkeypatch.setattr(start, "_enhanced_prefetch_enabled", lambda name: False)
+
+    with start.app.test_request_context(
+        "/api/forecast", query_string={"lat": str(TEST_LAT), "lon": str(TEST_LON), "name": TEST_NAME}
+    ):
+        result = start.get_forecast()
+
+    assert result is cached  # return value unchanged by adding this logging
+    assert log_calls == [{"layer": "caller", "spot_name": TEST_NAME, "decision": "cache_hit", "path": "cache"}]
+
+
+def test_get_forecast_logs_cache_miss_decision_then_falls_through(monkeypatch):
+    log_calls = []
+    monkeypatch.setattr(start, "_log_forecast_cache_event", lambda **fields: log_calls.append(fields))
+    monkeypatch.setenv("FORECAST_CUTOVER_ENABLED", "true")
+    monkeypatch.setattr(start, "_read_forecast_cutover_cache", lambda name: None)
+    monkeypatch.setattr(start, "_enhanced_prefetch_enabled", lambda name: False)
+
+    class _FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "daily": {
+                    "time": ["2026-08-01"], "temperature_2m_max": [20.0], "temperature_2m_min": [15.0],
+                    "relative_humidity_2m_mean": [60.0], "wind_speed_10m_max": [10.0],
+                    "precipitation_probability_max": [10],
+                },
+                "hourly": {k: [0.0] * 24 for k in (
+                    "temperature_2m", "relative_humidity_2m", "wind_speed_10m", "wind_direction_10m",
+                    "cloud_cover", "shortwave_radiation", "direct_radiation", "pressure_msl",
+                    "precipitation", "precipitation_probability", "cape",
+                    "temperature_700hPa", "relative_humidity_700hPa", "wind_speed_700hPa", "wind_direction_700hPa",
+                    "temperature_850hPa", "relative_humidity_850hPa", "wind_speed_850hPa", "wind_direction_850hPa",
+                    "dewpoint_2m", "surface_pressure",
+                )},
+            }
+
+    monkeypatch.setattr(start, "get_elevation", lambda lat, lon, source=None: 0.0)
+    monkeypatch.setattr(start, "_get_summit_hourly_temps", lambda source=None: None)
+    monkeypatch.setattr(start, "guarded_get", lambda url, *, source, logger=None, **kw: _FakeResponse())
+
+    with start.app.test_request_context(
+        "/api/forecast", query_string={"lat": str(TEST_LAT), "lon": str(TEST_LON), "name": TEST_NAME}
+    ):
+        result = start.get_forecast()
+
+    assert result["status"] == "success"
+    assert log_calls == [{"layer": "caller", "spot_name": TEST_NAME, "decision": "cache_miss", "path": "live"}]
