@@ -1,0 +1,74 @@
+name: Monitor Compute-Forecast Batch Job
+
+# Cutover checklist condition 3 (PR #25 §⑤ / PR #29 §④ / PR #30's follow-up
+# PR body): external monitoring of jobs/compute_forecast.py's batch job
+# (compute-forecast-batch.yml), done as a SEPARATE, read-only workflow
+# rather than a failure-notify step added to compute-forecast-batch.yml
+# itself, because:
+#   1. A step added inside compute-forecast-batch.yml only runs when that
+#      workflow itself fires. It can never detect "the workflow didn't run
+#      at all" -- which matters here: this repo has already hit real
+#      GitHub Actions `schedule` reliability problems (see
+#      render-keepalive.yml's and line-notifications.yml's own comments),
+#      and compute-forecast-batch.yml's documented PRIMARY trigger is an
+#      external cron-job.org job hitting its workflow_dispatch endpoint,
+#      with its own `schedule:` kept only as a backup -- so a silent gap
+#      in runs is a real, not theoretical, failure mode for exactly this
+#      workflow.
+#   2. Keeping this fully separate means jobs/compute_forecast.py and
+#      compute-forecast-batch.yml need ZERO changes for this task.
+#
+# Read-only: queries the GitHub Actions REST API with this job's own
+# default GITHUB_TOKEN (no write scopes) for compute-forecast-batch.yml's
+# recent run history and the latest successful run's "compute" job logs.
+# Never touches Upstash, Open-Meteo, Render, or anything start.py /
+# compute_forecast.py read or wrote. See jobs/monitor_compute_forecast.py's
+# module docstring for the exact alert conditions and exit-code policy.
+#
+# Schedule: every 2 hours. Deliberately NOT more frequent -- this repo's
+# own render-keepalive.yml comment documents a real incident where a
+# too-frequent `schedule` trigger (its old */5 min) caused OTHER
+# workflows' scheduled triggers to be delayed/dropped by GitHub Actions'
+# own scheduler contention. Every 2h still gives 6 checks within the 12h
+# stale-success alert window (compute-forecast-batch.yml's own 6h
+# `schedule` x the 2x multiplier -- see monitor_compute_forecast.py's
+# DEFAULT_STALE_MULTIPLIER) before that window would ever close.
+# `workflow_dispatch` is kept for manual/on-demand checks.
+on:
+  schedule:
+    - cron: "0 */2 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: monitor-compute-forecast
+  cancel-in-progress: true
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Not yet configured -- see this PR's body for the setup step Yuhei
+      # performs separately. Empty/unset is the expected, normal state
+      # until then: jobs/monitor_compute_forecast.py skips sending (and
+      # still exits 0) rather than treating a missing secret as a failure.
+      RISHIRI_ALERT_DISCORD_WEBHOOK: ${{ secrets.RISHIRI_ALERT_DISCORD_WEBHOOK }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install minimal dependencies
+        run: python -m pip install --disable-pip-version-check requests==2.31.0
+
+      - name: Check compute-forecast-batch.yml health
+        run: python jobs/monitor_compute_forecast.py
