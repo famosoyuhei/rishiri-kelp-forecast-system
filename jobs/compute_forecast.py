@@ -4,35 +4,46 @@ start.py's get_forecast() equivalent for all 334 real spots (331 hoshiba +
 3 special points, from hoshiba_spots.csv), 7 days each.
 
 See docs/phase0_inventory_and_design.md's migration-step table for the
-overall plan. Step 3's scope, same as Step 2's, is "new job + shadow
-comparison only" -- this job NEVER writes to start.py's production
-`_fc_redis_*` key space (prefix `fc2:`), and get_forecast() itself is never
-imported-and-called or modified: this module replicates its computation by
-calling the SAME underlying pure functions get_forecast() calls (terrain
-correction, foehn, fog, CAPE, SST, _apply_local_risk_adjustments -- the
-score-unification single source of truth), in the same order, with the same
-inputs, mirroring how start.py's own _compute_score_field() already relates
-to get_forecast() for the 49-point grid case. Results are written to a
-shadow-only Redis namespace (SHADOW_KEY_PREFIX, 2026-12-05) with a short TTL,
-for comparison purposes -- switching to production keys is Step 3b's job,
-not this one.
+overall plan. Step 3 (2026-12-05) and Step 3b elevation/SST/cutover-scaffold
+work (PR #29, 2026-12-11) kept this job's scope to "new job + shadow
+comparison only" -- it wrote ONLY to the shadow namespace (SHADOW_KEY_PREFIX)
+and never to start.py's production `_fc_redis_*` key space (prefix `fc2:`).
 
-CRITICAL: get_forecast() currently has NO cache-read path for its computed
-result at all (confirmed by re-reading start.py L1267-1696 before writing
-this job, per the task's explicit "re-verify in code first" instruction) --
-it always computes live on every request. docs/phase0_inventory_and_design.md's
-migration table describes "/api/forecast はキャッシュ読み出しのみに縮小" as
-the Step 3b destination state, but the "既存の `_fc_redis_get/set` のキー
-命名を維持したまま" wording should not be read as "a cache-read branch
-already exists and this job only needs to fill it" -- Step 3b will need to
-ADD a new cache-read branch to get_forecast(), not flip an existing one.
-This is flagged as an open design point for Step 3b, not resolved here.
+Cutover-prep (2026-12-12, this PR's task A): ADDS an opt-in, default-OFF
+second write path -- gated by COMPUTE_WRITE_PRODUCTION_KEYS (see
+_production_keys_enabled() below), completely separate from
+FORECAST_CUTOVER_ENABLED (start.py's READ-side flag, added in PR #29) --
+that writes the full (untrimmed) per-spot result to start.py's own
+production key space (`fc2:forecast:{spot_name}`, via start._fc_redis_set(),
+the SAME helper _compute_score_field()'s 49-point grid already uses) instead
+of (in addition to, see below) the shadow namespace. With the flag unset
+(its default, and the only state this PR actually ships -- no code here or
+elsewhere sets it, and Render's environment is untouched by this PR), this
+job's behavior is 100% identical to before this change: shadow-only writes,
+nothing touches `fc2:*`. Turning BOTH this job's COMPUTE_WRITE_PRODUCTION_KEYS
+AND start.py's FORECAST_CUTOVER_ENABLED on at the same time is what actually
+changes what /api/forecast serves -- this PR does not do that (see the PR
+body's explicit statement that merging it alone changes nothing user-facing).
+The shadow-namespace write (comparison artifact, unaffected by any of this)
+continues to run every time, independent of COMPUTE_WRITE_PRODUCTION_KEYS.
+
+get_forecast() does now have a cache-read path for its computed result
+(_forecast_cutover_enabled()/_read_forecast_cutover_cache(), start.py,
+added in PR #29/Step 3b task ⑥) -- but it is only ever consulted when
+FORECAST_CUTOVER_ENABLED is set, which nothing in this codebase does today.
+With that flag unset (the only state in production today), get_forecast()
+always computes live on every request, exactly as before PR #29.
 
 Also CRITICAL: this job never calls start.py's _save_forecast_history() --
 that writes to the protected forecast-history key space (feeds 精度データ)
 and already runs on every live /api/forecast request; calling it again from
 this batch job would write a second, differently-timed copy of forecast
-history data, which the hard constraints for this workstream forbid.
+history data, which the hard constraints for this workstream forbid. This
+still holds with COMPUTE_WRITE_PRODUCTION_KEYS on: the new write path
+(_write_production_keys() below) only ever calls start._fc_redis_set(), a
+pure Redis-write helper with no side effects beyond the one HTTP call --
+see tests/test_compute_forecast.py's
+test_main_never_calls_save_forecast_history_even_with_production_keys_enabled.
 
 Documented input-equivalence gaps vs. the live per-request path (see the
 Step 3 PR's input-inventory table for the full list and reasoning):
@@ -93,7 +104,39 @@ Freshness gate (item 3, same principle as Step 2b's compute_field_grid.py
 fix): if the all_spots_forecast prefetch snapshot is older than
 ALL_SPOTS_FORECAST_STALE_MAX_AGE_MINUTES, this run skips writing/comparing
 entirely and logs the reason -- it never computes-and-writes a "fresh"-
-looking result stamped from stale underlying data.
+looking result stamped from stale underlying data. This existing gate is
+unchanged and still governs the shadow write.
+
+Cutover-prep task A adds a SECOND, STRICTER freshness gate that applies only
+to the new production-key write path: it also skips (skips writing
+production keys only -- the shadow write above is unaffected) whenever
+all_spots_meta['stale'] is True, i.e. whenever the input snapshot is in the
+"stale but still within ALL_SPOTS_FORECAST_STALE_MAX_AGE_MINUTES, so still
+usable for a shadow comparison" window (6h-12h old) that the existing gate
+above tolerates. This mirrors jobs/compute_field_grid.py's own documented
+fix (see that module's docstring) for exactly the same reason: a value
+served straight to users should not be stamped "fresh" from input that is
+already known to be stale, even if the gap between "the newest usable
+recompute" and "nothing at all" is one this job's existing shadow-only
+behavior has always tolerated.
+
+All-or-nothing policy for production-key writes (task A): if ANY of the 334
+spots' compute_spot_forecasts() call raises, this run skips writing
+production keys for ALL 334 spots (not just the one that failed) -- see
+_write_production_keys() below. This is enforced only at the COMPUTE level:
+once writing begins, each of the (up to) 334 start._fc_redis_set() calls is
+still its own independent HTTP request (Upstash's REST API offers no
+multi-key atomic command this job could use instead without materially
+growing its scope), so a transient network failure partway through a write
+pass can still leave some spots freshly written and others holding an
+older entry from a previous successful run. This residual gap is mitigated,
+not eliminated, by every production entry's own `generated_at`/
+`source_fetched_at` fields: a spot a failed write pass left behind keeps ITS
+OWN correct, older timestamps rather than ever being mislabeled with this
+run's newer one (the same principle jobs/compute_field_grid.py's own
+docstring documents for its 182 derived-grid entries). See the PR body's
+task-A section for the full reasoning and the numbers from this PR's own
+test run.
 """
 from __future__ import annotations
 
@@ -228,6 +271,76 @@ def _trim_for_shadow(result: dict) -> dict:
         for day in result["forecasts"]
     ]
     return trimmed
+
+
+# ---------------------------------------------------------------------------
+# Production-key Redis write (cutover-prep task A, 2026-12-12) -- writes to
+# start.py's OWN production key space (_FC_KEY_PREFIX = 'fc2:'), the exact
+# key space start._read_forecast_cutover_cache() reads from and
+# _compute_score_field()'s 49-point grid already writes to via
+# start._fc_redis_set(). NEVER called unless _production_keys_enabled()
+# (COMPUTE_WRITE_PRODUCTION_KEYS) is on -- a SEPARATE flag from start.py's
+# own FORECAST_CUTOVER_ENABLED (that one gates the READ side; this one gates
+# the WRITE side; both default off and neither is set anywhere by this PR).
+# ---------------------------------------------------------------------------
+
+def _production_keys_enabled() -> bool:
+    """
+    Cutover-prep task A: opt-in gate for THIS job writing to start.py's
+    production key space (`fc2:forecast:{spot_name}`) in addition to the
+    shadow namespace it has always written to. Off by default
+    (COMPUTE_WRITE_PRODUCTION_KEYS unset/anything other than 1/true/yes/on)
+    -- same truthy-value parsing as start._forecast_cutover_enabled(), for
+    consistency, but intentionally a DIFFERENT env var name: this job's own
+    write-side opt-in is independent of start.py's read-side
+    FORECAST_CUTOVER_ENABLED, and either one can be flipped without the
+    other having any effect (see this module's docstring's task-A section).
+    Not set anywhere by this PR -- no Render environment change, no code
+    elsewhere sets it.
+    """
+    return os.environ.get("COMPUTE_WRITE_PRODUCTION_KEYS", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def production_key_suffix(spot_name: str) -> str:
+    """The key SUFFIX passed to start._fc_redis_set()/_fc_redis_get() --
+    those functions prepend start._FC_KEY_PREFIX ('fc2:') themselves, so
+    this must stay exactly `forecast:{spot_name}` to match the literal
+    string start._read_forecast_cutover_cache() builds
+    (`_fc_redis_get(f'forecast:{spot_name}')`)."""
+    return f"forecast:{spot_name}"
+
+
+# Production entries use start.py's OWN _FIELD_CACHE_STALE_TTL (12h) --
+# the SAME TTL jobs/compute_field_grid.py already writes its own derived
+# grid entries with via the same start._fc_redis_set() helper (see that
+# module's docstring's "Fix" paragraph) -- long enough to survive a delayed
+# next run without expiring mid-gap, short enough that a permanently-stopped
+# job eventually ages its last entries out rather than serving them forever.
+def _write_production_keys(payloads: dict[str, dict]) -> tuple[int, int]:
+    """
+    Writes every (spot_name -> full untrimmed result dict, with
+    generated_at/source_fetched_at already added by the caller) pair in
+    `payloads` to start.py's production key space. Returns
+    (written_count, failed_count).
+
+    NOT atomic across keys (see module docstring's all-or-nothing-policy
+    paragraph for why) -- callers are expected to have already decided,
+    at the COMPUTE level, whether this run is allowed to write production
+    keys at all (all 334 spots computed successfully, input not stale);
+    this function itself does not re-check either condition, and does not
+    decide IF to write, only HOW -- one start._fc_redis_set() call per spot,
+    continuing past any individual failure so a single bad write does not
+    abort the rest of an otherwise-healthy run.
+    """
+    written = 0
+    failed = 0
+    for spot_name, payload in payloads.items():
+        key_suffix = production_key_suffix(spot_name)
+        if start._fc_redis_set(key_suffix, payload, ttl=start._FIELD_CACHE_STALE_TTL):
+            written += 1
+        else:
+            failed += 1
+    return written, failed
 
 
 # ---------------------------------------------------------------------------
@@ -533,8 +646,32 @@ def main(argv=None) -> int:
     hourly_sst = (marine_data.get("hourly", {}).get("sea_surface_temperature") or []) if marine_data is not None else []
     sst_list = start._reduce_hourly_sst_to_daily(hourly_sst) if hourly_sst else [None] * 7
 
+    # Cutover-prep task A: decide up front whether this run may even ATTEMPT
+    # a production-key write. Checked before the compute loop so we can
+    # skip building production payloads entirely when already blocked by
+    # input staleness (no point copying 334 dicts that will never be
+    # written) -- see module docstring's "SECOND, STRICTER freshness gate"
+    # paragraph. A partial-compute-failure block can only be decided AFTER
+    # the loop, since compute_fail_count isn't known until then.
+    production_keys_enabled = _production_keys_enabled()
+    production_blocked_reason = None
+    if production_keys_enabled and all_spots_meta.get("stale"):
+        production_blocked_reason = "input_stale"
+
+    # One wall-clock stamp for every production entry this run writes --
+    # same pattern as jobs/compute_field_grid.py's own `generated_at`,
+    # computed once before its loop, not re-fetched per entry.
+    run_generated_at = start.datetime.now(tz=start.JST).isoformat()
+    production_payloads: dict[str, dict] = {}
+
     write_count = 0
     fail_count = 0
+    compute_fail_count = 0  # task B: subset of fail_count that is a COMPUTE
+                             # failure (vs. a shadow-write failure) -- needed
+                             # to drive the production all-or-nothing gate
+                             # below, and useful on its own for the success-
+                             # rate accounting the cutover checklist's
+                             # condition 2 needs.
     total_written_bytes = 0
     total_full_bytes = 0  # not written anywhere -- logged only, so the PR's
                            # bandwidth table can be checked against a real
@@ -545,6 +682,7 @@ def main(argv=None) -> int:
             result = compute_spot_forecasts(spot, point_data, summit_hourly, sst_list)
         except Exception as e:
             fail_count += 1
+            compute_fail_count += 1
             log_event(event="compute_error", spot=spot["name"], error=type(e).__name__)
             continue
         _src = result.get("elevation_source", "unknown")
@@ -558,18 +696,51 @@ def main(argv=None) -> int:
         else:
             fail_count += 1
 
+        if production_keys_enabled and production_blocked_reason is None:
+            # Full (untrimmed) result -- this IS the payload
+            # start._read_forecast_cutover_cache() will hand straight back
+            # as get_forecast()'s own response if this is ever read with
+            # FORECAST_CUTOVER_ENABLED on, so it must keep hourly_details
+            # (unlike the shadow payload above). dict(result) copies rather
+            # than mutates `result` in place, since `shadow_payload` above
+            # is a shallow copy of the SAME dict and must not see these
+            # extra keys.
+            production_payload = dict(result)
+            production_payload["generated_at"] = run_generated_at
+            production_payload["source_fetched_at"] = all_spots_meta.get("fetched_at")
+            production_payloads[spot["name"]] = production_payload
+
+    # Cutover-prep task A: the compute-level all-or-nothing decision -- if
+    # even one of the 334 spots failed to compute, this run writes NO
+    # production keys at all this time (the shadow write above already ran
+    # per-spot, best-effort, independent of this and unaffected by it). See
+    # module docstring's all-or-nothing-policy paragraph.
+    if production_keys_enabled and production_blocked_reason is None and compute_fail_count > 0:
+        production_blocked_reason = "partial_compute_failure"
+
+    production_write_count = 0
+    production_write_fail_count = 0
+    if production_keys_enabled and production_blocked_reason is None:
+        production_write_count, production_write_fail_count = _write_production_keys(production_payloads)
+
     log_event(
         event="run_summary",
         spots_total=len(spots),
         spots_written=write_count,
         spots_failed=fail_count,
+        compute_fail_count=compute_fail_count,
         total_written_bytes=total_written_bytes,
         total_full_bytes_not_written=total_full_bytes,
         all_spots_forecast_age_minutes=all_spots_meta.get("age_minutes"),
         all_spots_forecast_fetched_at=all_spots_meta.get("fetched_at"),
+        all_spots_forecast_stale=all_spots_meta.get("stale"),
         summit_reason=summit_meta.get("reason"),
         marine_reason=marine_meta.get("reason"),
         elevation_source_counts=elevation_source_counts,
+        production_keys_enabled=production_keys_enabled,
+        production_blocked_reason=production_blocked_reason,
+        production_spots_written=production_write_count,
+        production_spots_failed=production_write_fail_count,
         elapsed_seconds=round(time.perf_counter() - t_start, 2),
     )
     return 0 if fail_count == 0 else 1
