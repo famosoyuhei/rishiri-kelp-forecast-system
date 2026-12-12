@@ -642,6 +642,41 @@ def test_canary_requests_prefer_manually_verified_elevation(monkeypatch):
     assert float(enhanced_req.params["elevation"]) == 26.0
 
 
+def test_canary_requests_use_terrain_db_for_on_island_spot_without_manual_entry(monkeypatch):
+    # 2026-12-11 (Phase 1 Step 3b): this is the fix for
+    # docs/shadow_compare_deviation_investigation_2026-12-07.md's "+0.7℃の
+    # 出所" finding -- a real on-island spot with no manually-verified
+    # CANARY_SPOT_ELEVATIONS_M entry must now get rishiri_terrain.db's real
+    # elevation, NOT the distance-from-island-center approximation (which
+    # returns 0.0 for a spot this far from the island center), via the SAME
+    # spot_elevation.lookup_spot_elevation_m() single source of truth
+    # start.py's get_forecast()/_load_enhanced_prefetch_bundle() and
+    # jobs/compute_forecast.py also use.
+    monkeypatch.setattr(job, "CANARY_SPOT_ELEVATIONS_M", {})
+    h_1631_1434 = {"spot_id": "H_1631_1434", "lat": 45.1631, "lon": 141.1434}
+    expected_elevation, expected_source = job._spot_elevation.lookup_spot_elevation_m(
+        h_1631_1434["spot_id"], h_1631_1434["lat"], h_1631_1434["lon"], job.approximate_elevation_m)
+    assert expected_source == "terrain_db"
+    assert job.approximate_elevation_m(h_1631_1434["lat"], h_1631_1434["lon"]) == 0.0
+
+    reqs = list(job._canary_requests_for_target(h_1631_1434))
+    enhanced_req = reqs[0][0]
+    assert float(enhanced_req.params["elevation"]) == expected_elevation
+    assert float(enhanced_req.params["elevation"]) != 0.0
+
+
+def test_canary_requests_use_documented_elevation_for_amedas_spot(monkeypatch):
+    # A_1783_1383 (アメダス沓形) has no CANARY_SPOT_ELEVATIONS_M entry either,
+    # but IS in spot_elevation.DOCUMENTED_SPOT_ELEVATIONS_M (CLAUDE.md's
+    # documented fact: 14.0m) -- that must win over both the terrain DB and
+    # the approximation.
+    monkeypatch.setattr(job, "CANARY_SPOT_ELEVATIONS_M", {})
+    amedas_kutsugata = {"spot_id": "A_1783_1383", "lat": 45.1783, "lon": 141.1383}
+    reqs = list(job._canary_requests_for_target(amedas_kutsugata))
+    enhanced_req = reqs[0][0]
+    assert float(enhanced_req.params["elevation"]) == 14.0
+
+
 def test_fetch_request_success_writes_cache(monkeypatch):
     resp = MagicMock(status_code=200)
     resp.json.return_value = sample_summit_open_meteo()

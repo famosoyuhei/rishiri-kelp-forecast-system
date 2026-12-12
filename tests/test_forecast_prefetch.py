@@ -167,12 +167,17 @@ def test_enhanced_prefetch_also_covers_registered_spots_not_on_static_list(monke
 # _load_enhanced_prefetch_bundle()
 # ---------------------------------------------------------------------------
 
-def test_bundle_uses_approximate_elevation_without_manual_entry(monkeypatch):
+def test_bundle_uses_single_source_of_truth_elevation_without_manual_entry(monkeypatch):
     # A spot with no manually-verified CANARY_SPOT_ELEVATIONS_M entry (e.g. a
-    # newly-registered LINE spot) must still get full prefetch coverage —
-    # elevation falls back to a network-free approximation rather than
-    # bailing out, so registered_spot_ids() coverage isn't quietly gutted by
-    # a missing elevation entry.
+    # newly-registered LINE spot) must still get full prefetch coverage.
+    # 2026-12-11 (Phase 1 Step 3b): elevation no longer falls straight to the
+    # network-free distance-from-island-center approximation (which returns
+    # 0.0 for any spot far from the island center -- the bug described in
+    # docs/shadow_compare_deviation_investigation_2026-12-07.md's "標高の
+    # 違い" finding). It now goes through spot_elevation.lookup_spot_elevation_m(),
+    # which checks rishiri_terrain.db's nearest point BEFORE falling back to
+    # that approximation -- for a real on-island spot like this canary one,
+    # the terrain DB has real coverage, so that's what gets used.
     monkeypatch.setattr(omp, "CANARY_SPOT_ELEVATIONS_M", {})
 
     seen_elevations = []
@@ -187,10 +192,13 @@ def test_bundle_uses_approximate_elevation_without_manual_entry(monkeypatch):
 
     monkeypatch.setattr(omp, "load_prefetch", fake_load_prefetch)
 
-    bundle = start._load_enhanced_prefetch_bundle(CANARY_LAT, CANARY_LON)
+    bundle = start._load_enhanced_prefetch_bundle(CANARY_LAT, CANARY_LON, spot_name=CANARY_SPOT_ID)
 
+    expected_elevation, expected_source = start.spot_elevation.lookup_spot_elevation_m(
+        CANARY_SPOT_ID, CANARY_LAT, CANARY_LON, start._approximate_elevation_no_network)
     assert bundle is not None
-    assert bundle["elevation"] == start._approximate_elevation_no_network(CANARY_LAT, CANARY_LON)
+    assert expected_source == "terrain_db"  # this canary spot IS on the island -- not the approximate fallback
+    assert bundle["elevation"] == expected_elevation
     assert seen_elevations == [bundle["elevation"]]
 
 
