@@ -1,9 +1,102 @@
-// Proxies POST /add (new-spot registration, start.py:3094 add_spot()) to
-// Render unchanged. See docs/cloudflare_delivery_migration_design.md §1.2
-// for why this route is not moved in Slice 1 (it writes hoshiba_spots.csv,
-// which only D1 migration in Slice 2 addresses).
+// POST /add -- Cloudflare Slice 2 (docs/cloudflare_slice2_d1_spots_setup.md §3/§5).
+//
+// Flag OFF or no D1 binding: proxies to Render unchanged (Slice 1 behavior,
+// start.py:3094 add_spot()), exactly as before this file was touched.
+//
+// Flag ON: replicates add_spot()'s validation/response shape against D1
+// instead of hoshiba_spots.csv. This is a faithful behavioral port,
+// including one pre-existing Render-side quirk that is NOT fixed here
+// (Render is not modified in this task, and fixing it only on the Workers
+// side would make the two paths diverge instead of matching):
+//
+//   generate_spot_name() (start.py:343-347) is `H_{int(lat*10000):04d}_
+//   {int(lon*10000):04d}`, with NO extraction of the coordinate's
+//   fractional part. For any lat in Rishiri's valid range (45.0-45.3),
+//   int(lat*10000) is a 6-digit number (e.g. 451021), not a 4-digit one --
+//   so this produces names like "H_451021_1412473", not the "H_XXXX_XXXX"
+//   4-digit form used by all 331 existing H_ spots in hoshiba_spots.csv
+//   and documented in CLAUDE.md ("地点命名規則"). CONFIRMED by direct
+//   execution of this exact Python code against both real CSV coordinates
+//   and 2005 random/boundary lat/lon pairs in the valid range (see PR
+//   body) -- not a guess. The JS port below (generateSpotName() in
+//   functions/_shared/spots.js) was cross-checked byte-for-byte against
+//   that same Python function's output on all 2005 cases and matches
+//   exactly, so this file reproduces Render's actual current behavior,
+//   bug included.
+//
+//   Why this was never visible before: Render's /add writes to an
+//   ephemeral disk (render.yaml has no `disk:` block) and are lost on
+//   every redeploy -- the entire reason this D1 migration exists. No
+//   spot ever added through today's add_spot() has durably survived to
+//   appear in the committed hoshiba_spots.csv, so this naming mismatch
+//   has had no visible effect so far. Once D1 writes become durable
+//   (this change), it WILL start producing visibly malformed spot names
+//   the first time someone uses /add with the flag on -- flagged here for
+//   Yuhei's attention; fixing it is out of scope for this slice (it would
+//   require either changing Render, which is forbidden here, or leaving
+//   Render and Workers with two different naming rules, which is worse).
 import { proxyToRender } from './_shared/proxy.js';
+import { spotsD1Enabled, getSpotByName, insertSpot } from './_shared/d1.js';
+import { generateSpotName, validateTerrainForSpot, sanitizeCsvField } from './_shared/spots.js';
 
 export async function onRequest({ request, env }) {
-  return proxyToRender(request, env, '/add');
+  if (request.method !== 'POST') {
+    return proxyToRender(request, env, '/add');
+  }
+
+  if (!spotsD1Enabled(env)) {
+    return proxyToRender(request, env, '/add');
+  }
+
+  try {
+    const data = await request.json();
+    const lat = Number(data && data.lat !== undefined ? data.lat : 0);
+    const lon = Number(data && data.lon !== undefined ? data.lon : 0);
+
+    const terrainCheck = validateTerrainForSpot(lat, lon);
+    if (!terrainCheck.valid) {
+      return new Response(JSON.stringify({ status: 'error', message: terrainCheck.message }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    const name = generateSpotName(lat, lon);
+    const town = sanitizeCsvField(data && data.town);
+    const district = sanitizeCsvField(data && data.district);
+    const buraku = sanitizeCsvField(data && data.buraku);
+
+    const existing = await getSpotByName(env, name);
+    if (existing) {
+      // Mirrors start.py:3131 exactly: no explicit status code is passed
+      // to jsonify() here, so Flask returns HTTP 200 for this "error".
+      return new Response(
+        JSON.stringify({ status: 'error', message: '同じ座標の干場が既に存在します' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+
+    await insertSpot(env, { name, lat, lon, town, district, buraku });
+
+    // sync_all_files_from_csv()'s KML/JS regeneration (start.py:503-529) has
+    // no D1-mode equivalent in this slice -- see the PR body's "KML/sync"
+    // section. This response's sync_status always reports kml/js as not
+    // performed so callers can tell this apart from Render's real sync
+    // result rather than fabricating a misleading "success".
+    const syncResult = { csv: true, kml: false, js: false, total_spots: null };
+    return new Response(
+      JSON.stringify({
+        status: 'success',
+        message: '新しい干場が追加されました（D1、KML/JS静的ファイルの同期は別途必要です）',
+        spot: { name, lat, lon, town, district, buraku },
+        sync_status: syncResult,
+      }),
+      { status: 207, headers: { 'Content-Type': 'application/json' } },
+    );
+  } catch (err) {
+    return new Response(JSON.stringify({ status: 'error', message: String(err) }), {
+      status: 500,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
 }

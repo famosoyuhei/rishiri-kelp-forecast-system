@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "include": ["/all_spots_array.js"],
+  "exclude": []
+}
