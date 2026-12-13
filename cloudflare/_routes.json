@@ -1,5 +1,5 @@
 {
   "version": 1,
-  "include": ["/all_spots_array.js"],
+  "include": ["/all_spots_array.js", "/api/*", "/add", "/delete"],
   "exclude": []
 }

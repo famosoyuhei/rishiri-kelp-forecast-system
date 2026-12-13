@@ -23,16 +23,30 @@ function upstashConfigured(env) {
   return Boolean(env && env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN);
 }
 
-async function upstashGetRaw(env, key) {
+async function upstashGetRaw(env, key, { timeoutMs } = {}) {
   const url = String(env.UPSTASH_REDIS_REST_URL).replace(/\/+$/, '');
-  const resp = await fetch(`${url}/get/${encodeURIComponent(key)}`, {
-    headers: { Authorization: `Bearer ${env.UPSTASH_REDIS_REST_TOKEN}` },
-  });
-  if (!resp.ok) {
-    throw new Error(`Upstash GET ${key} -> HTTP ${resp.status}`);
+  const init = { headers: { Authorization: `Bearer ${env.UPSTASH_REDIS_REST_TOKEN}` } };
+  let timer;
+  // timeoutMs is optional and defaults to unset (no AbortController, same
+  // behavior as before this parameter existed) -- isSpotLineSubscribed()
+  // and recordsCsvTextOrNull() below call this with no third argument, so
+  // this change is a pure addition for readForecastCutoverCache()'s benefit
+  // (Cloudflare Slice 3), not a behavior change for the existing callers.
+  if (timeoutMs) {
+    const controller = new AbortController();
+    init.signal = controller.signal;
+    timer = setTimeout(() => controller.abort(), timeoutMs);
   }
-  const body = await resp.json();
-  return body && Object.prototype.hasOwnProperty.call(body, 'result') ? body.result : null;
+  try {
+    const resp = await fetch(`${url}/get/${encodeURIComponent(key)}`, init);
+    if (!resp.ok) {
+      throw new Error(`Upstash GET ${key} -> HTTP ${resp.status}`);
+    }
+    const body = await resp.json();
+    return body && Object.prototype.hasOwnProperty.call(body, 'result') ? body.result : null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**
@@ -183,4 +197,72 @@ export function recordsCsvContainsSpot(csvText, name) {
     if (fields[RECORDS_NAME_COLUMN_INDEX] === name) return true;
   }
   return false;
+}
+
+// ── Cloudflare Slice 3 (docs/cloudflare_slice3_forecast_setup.md §1-§3) ──
+//
+// Reads start.py's forecast cutover cache entry for one spot:
+// key `fc2:forecast:{spot_name}` (start.py's _FC_KEY_PREFIX = 'fc2:',
+// start.py:4546, + `_read_forecast_cutover_cache()`'s own
+// f'forecast:{spot_name}' at start.py:1293).
+//
+// Encoding: start.py's _fc_redis_set() (start.py:4572-4611) stores
+// `json.dumps(data)` -- a single JSON-encoded string -- as the Redis value,
+// via Upstash's command-array POST. _fc_redis_get() (start.py:4549-4569)
+// GETs it back and does exactly one `json.loads(result)`. This is NOT
+// gzip+base64 like hoshiba_records:csv (decodeRecordsBlob() above) -- do
+// not apply that decoding here. This function does the same single
+// JSON.parse() on upstashGetRaw()'s raw string result.
+const FORECAST_KEY_PREFIX = 'fc2:forecast:';
+
+// Matches start.py's _fc_redis_get() timeout=2 (start.py:4560) -- the
+// Workers read-side should fail no more slowly than the Render path it is
+// meant to replace, since any failure here falls through to a SEPARATE live
+// Render request (proxyToRender()), not a second local retry.
+const FORECAST_READ_TIMEOUT_MS = 2000;
+
+/**
+ * Reproduces start.py's _read_forecast_cutover_cache() (start.py:1261-1312)
+ * read-and-validate logic: Upstash not configured / empty name / network
+ * error or timeout / missing key / undecodable JSON / not an object /
+ * status !== 'success' are all treated as "no usable cache entry" (never
+ * throws), matching that function's own "any problem -> None, caller falls
+ * through to live computation" contract. The `reason` field mirrors (but
+ * does not need to byte-for-byte match) that function's own log reasons,
+ * for functions/api/forecast.js's console.log() fallback diagnostics.
+ *
+ * Returns { hit: true, data } on a genuine, well-formed cache hit, or
+ * { hit: false, reason } otherwise. Deliberately returns no `detail`/stack
+ * text for the 'error' case -- only this static reason tag -- so a caller
+ * logging the reason can never accidentally leak part of a URL, token, or
+ * other value a thrown error's message might contain.
+ */
+export async function readForecastCutoverCache(env, name) {
+  if (!upstashConfigured(env)) {
+    return { hit: false, reason: 'upstash_not_configured' };
+  }
+  if (!name) {
+    return { hit: false, reason: 'empty_spot_name' };
+  }
+  try {
+    const raw = await upstashGetRaw(env, `${FORECAST_KEY_PREFIX}${name}`, { timeoutMs: FORECAST_READ_TIMEOUT_MS });
+    if (raw == null) {
+      return { hit: false, reason: 'no_cache_entry' };
+    }
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { hit: false, reason: 'malformed_not_an_object' };
+    }
+    if (parsed.status !== 'success') {
+      return { hit: false, reason: 'malformed_non_success_status' };
+    }
+    return { hit: true, data: parsed };
+  } catch (_err) {
+    // Covers: upstashGetRaw() throwing on a non-2xx response, a network
+    // failure, the AbortController firing on timeout, and JSON.parse()
+    // throwing on undecodable content -- all become the same generic
+    // 'error' reason, matching start.py's own reader collapsing its
+    // analogous cases to 'error'/'redis_exception' (start.py:1294-1296).
+    return { hit: false, reason: 'error' };
+  }
 }
