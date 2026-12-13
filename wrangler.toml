@@ -27,3 +27,10 @@ name = "rishiri-kelp-forecast-system"
 compatibility_date = "2026-12-01"
 
 pages_build_output_dir = "public"
+
+# Slice 2 (2026-12-13): D1 binding for the spots store. Added via wrangler.toml
+# because the dashboard Bindings "Add" did not list the database.
+[[d1_databases]]
+binding = "SPOTS_DB"
+database_name = "rishiri-kelp-spots"
+database_id = "c7e0fec2-863c-4d23-b865-9202bdec7a46"
