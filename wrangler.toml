@@ -34,3 +34,14 @@ pages_build_output_dir = "public"
 binding = "SPOTS_DB"
 database_name = "rishiri-kelp-spots"
 database_id = "c7e0fec2-863c-4d23-b865-9202bdec7a46"
+
+# Preview environment binding (2026-12-13): the top-level [[d1_databases]]
+# above only populated the Production environment, so preview deployments
+# had no SPOTS_DB and /add and /delete proxied to Render. Declare the same
+# binding explicitly for preview. The dashboard Bindings "Add" is disabled
+# while wrangler.toml manages the configuration.
+[env.preview]
+[[env.preview.d1_databases]]
+binding = "SPOTS_DB"
+database_name = "rishiri-kelp-spots"
+database_id = "c7e0fec2-863c-4d23-b865-9202bdec7a46"
