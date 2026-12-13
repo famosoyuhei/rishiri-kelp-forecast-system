@@ -245,6 +245,12 @@ services:
 **未決定として残すべき情報**: Upstashの現在の読み取りバイト数/月（Upstashダッシュボードで確認可能、本タスクのスコープ外）。
 Slice 3着手前にYuhei本人が確認することを前提条件とする。
 
+**決定（2026-12-13、Yuhei）**: **(A) WorkersがUpstash RedisをRESTで読む**、に確定。
+理由: 読み取りは地点タップごとの1回GETで月あたり数MB〜数十MB規模の見込みであり、PAYG課金上の懸念は小さいと判断。
+バッチ側（`jobs/compute_forecast.py`）の変更も不要——上記(A)の実装コスト評価どおり、計算層に一切触れずに
+Slice 3（`functions/api/forecast.js`、`docs/cloudflare_slice3_forecast_setup.md`）を実装できた。
+(B) R2化は見送り、将来PAYG実測値に問題が出た場合のみ別スライスとして再検討する。
+
 ### 3.2 決定事項2: 地点ストア（D1 vs 現状維持）
 
 **現状**: `hoshiba_spots.csv`が単一のソースであり、`all_spots_array.js`と`hoshiba_spots_named.kml`は
