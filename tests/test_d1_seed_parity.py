@@ -25,9 +25,9 @@ CSV_PATH = ROOT / "hoshiba_spots.csv"
 SEED_SQL_PATH = ROOT / "d1" / "seed" / "0001_seed_spots_from_csv.sql"
 
 INSERT_RE = re.compile(
-    r"INSERT INTO spots \(name, lat, lon, town, district, buraku, created_at, updated_at\)\s*"
+    r"INSERT INTO spots \(name, lat, lon, town, district, buraku\)\s*"
     r"VALUES \('((?:[^'\\]|'')*)', ([0-9.\-]+), ([0-9.\-]+), '((?:[^'\\]|'')*)', "
-    r"'((?:[^'\\]|'')*)', '((?:[^'\\]|'')*)',",
+    r"'((?:[^'\\]|'')*)', '((?:[^'\\]|'')*)'\)",
     re.DOTALL,
 )
 
