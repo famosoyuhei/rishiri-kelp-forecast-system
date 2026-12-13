@@ -65,4 +65,11 @@ done
 # Clean-URL rewrites (/, /map, /dashboard, ... -> the files above).
 cp "$ROOT_DIR/cloudflare/_redirects" "$PUBLIC_DIR/_redirects"
 
+# Forces /all_spots_array.js through functions/all_spots_array.js.js instead
+# of the static all_spots_array.js copied above, when SPOTS_D1_ENABLED=true
+# (Cloudflare Slice 2, docs/cloudflare_slice2_d1_spots_setup.md §3). See that
+# function file's own comments for the Cloudflare routing assumptions this
+# depends on -- not independently verified against a live deploy in this task.
+cp "$ROOT_DIR/cloudflare/_routes.json" "$PUBLIC_DIR/_routes.json"
+
 echo "build_pages_public.sh: wrote $(find "$PUBLIC_DIR" -type f | wc -l) files to $PUBLIC_DIR"
