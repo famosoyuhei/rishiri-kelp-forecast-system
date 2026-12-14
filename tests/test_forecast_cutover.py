@@ -198,14 +198,16 @@ def test_get_forecast_falls_through_to_live_path_when_flag_on_but_cache_misses(m
 # get_forecast() itself -- these add the same proof for the reader).
 # ---------------------------------------------------------------------------
 
-def test_log_forecast_cache_event_never_raises_even_if_app_logger_raises(monkeypatch):
-    monkeypatch.setattr(start.app.logger, "info", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+def test_log_forecast_cache_event_never_raises_even_if_logger_raises(monkeypatch):
+    monkeypatch.setattr(
+        start._FORECAST_CACHE_LOGGER, "info", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
     start._log_forecast_cache_event(reason="hit")  # must not raise
 
 
-def test_log_forecast_cache_event_emits_one_json_line_via_app_logger(monkeypatch):
+def test_log_forecast_cache_event_emits_one_json_line_via_dedicated_logger(monkeypatch):
     calls = []
-    monkeypatch.setattr(start.app.logger, "info", lambda *args: calls.append(args))
+    monkeypatch.setattr(start._FORECAST_CACHE_LOGGER, "info", lambda *args: calls.append(args))
     start._log_forecast_cache_event(layer="reader", spot_name="H_1631_1434", reason="hit")
 
     assert len(calls) == 1
@@ -216,6 +218,19 @@ def test_log_forecast_cache_event_emits_one_json_line_via_app_logger(monkeypatch
     assert payload["layer"] == "reader"
     assert payload["spot_name"] == "H_1631_1434"
     assert payload["reason"] == "hit"
+
+
+def test_forecast_cache_logger_effective_level_is_info():
+    # Regression test for the 2026-12-14 fix: app.logger.info() was
+    # silently dropped under gunicorn in production because nothing set
+    # its level below the Python default of WARNING. The dedicated
+    # _FORECAST_CACHE_LOGGER must have an effective level of INFO
+    # (configured once at module load by _configure_forecast_cache_logger())
+    # so this observability logging actually surfaces in production, not
+    # just in a test environment that happens to have DEBUG/INFO configured
+    # some other way.
+    assert start._FORECAST_CACHE_LOGGER.getEffectiveLevel() == start.logging.INFO
+    assert start._FORECAST_CACHE_LOGGER.propagate is False
 
 
 def test_read_cutover_cache_logs_no_cache_entry_on_genuine_miss(monkeypatch):

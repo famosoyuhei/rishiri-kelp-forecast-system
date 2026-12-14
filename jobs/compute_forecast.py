@@ -743,7 +743,27 @@ def main(argv=None) -> int:
         production_spots_failed=production_write_fail_count,
         elapsed_seconds=round(time.perf_counter() - t_start, 2),
     )
-    return 0 if fail_count == 0 else 1
+
+    # 2026-12-14 fix: the exit code previously ignored production_write_fail_count
+    # entirely -- a run where EVERY production-key write failed (Upstash SET
+    # failures for all 334 spots, say) still returned 0 (success) as long as the
+    # shadow-write loop itself had fail_count == 0, because this return statement
+    # never looked at production_write_count/production_write_fail_count at all.
+    # That matters once production_keys_enabled is ever turned on for real: CI's
+    # own job-failure signal (and anything that gates on it, e.g. a future
+    # auto-rollback) would stay silently green while the production cache went
+    # completely unwritten. Mirrors the existing shadow-write convention just
+    # above (any per-spot write failure increments fail_count and flips this to
+    # 1) by treating any production-write failure the same way, but only when
+    # production writes were actually attempted (production_blocked_reason is
+    # None) -- a deliberate block (input_stale/partial_compute_failure) is
+    # already surfaced via production_blocked_reason in run_summary above and
+    # already checked by jobs/monitor_compute_forecast.py, so it is not
+    # additionally folded into this job's own exit code here.
+    production_write_failed = (
+        production_keys_enabled and production_blocked_reason is None and production_write_fail_count > 0
+    )
+    return 0 if fail_count == 0 and not production_write_failed else 1
 
 
 if __name__ == "__main__":

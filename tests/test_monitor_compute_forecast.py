@@ -52,6 +52,8 @@ def _run_summary_log_line(
     spots_written: int = 334,
     production_blocked_reason=None,
     production_keys_enabled: bool = False,
+    production_spots_written: int = 0,
+    production_spots_failed: int = 0,
 ) -> str:
     """Builds one realistic GitHub-Actions-log-style line: a timestamp
     prefix (GitHub's own API behavior) followed by compute_forecast.py's
@@ -68,8 +70,8 @@ def _run_summary_log_line(
         "compute_fail_count": 0,
         "production_keys_enabled": production_keys_enabled,
         "production_blocked_reason": production_blocked_reason,
-        "production_spots_written": 0,
-        "production_spots_failed": 0,
+        "production_spots_written": production_spots_written,
+        "production_spots_failed": production_spots_failed,
     }
     line = _json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return f"2026-12-13T00:00:05.1234567Z {line}\n"
@@ -214,6 +216,56 @@ def test_production_blocked_reason_triggers_alert(monkeypatch):
     result = m.evaluate_health("acme/repo", "tok", now=now)
 
     assert any("production_blocked_reason='partial_compute_failure'" in a for a in result["alerts"])
+
+
+def test_production_spots_failed_triggers_alert_even_when_not_blocked(monkeypatch):
+    """2026-12-14 fix: this check previously never read
+    production_spots_written/production_spots_failed at all -- only
+    spots_written (shadow) and production_blocked_reason. A run where
+    production writes were attempted (production_blocked_reason=None,
+    i.e. not blocked up front) but every individual write then failed
+    (production_spots_failed > 0) used to pass this check completely
+    silently, with no alert, even though the production cache went
+    unwritten."""
+    now = datetime(2026, 12, 13, 6, 0, 0, tzinfo=timezone.utc)
+    recent = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    runs = [_run(run_id=100, conclusion="success", updated_at=recent)]
+    jobs_by_run = {100: [{"id": 9001, "name": "compute"}]}
+    logs_by_job = {
+        9001: _run_summary_log_line(
+            production_keys_enabled=True,
+            production_blocked_reason=None,
+            production_spots_written=0,
+            production_spots_failed=334,
+        )
+    }
+    _install_api(monkeypatch, runs=runs, jobs_by_run=jobs_by_run, logs_by_job=logs_by_job)
+
+    result = m.evaluate_health("acme/repo", "tok", now=now)
+
+    assert any("production_spots_failed=334" in a for a in result["alerts"])
+
+
+def test_production_spots_failed_zero_triggers_no_extra_alert(monkeypatch):
+    """Companion to the above: a healthy run (production writes all
+    succeed) must not gain a spurious new alert from this check."""
+    now = datetime(2026, 12, 13, 6, 0, 0, tzinfo=timezone.utc)
+    recent = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    runs = [_run(run_id=100, conclusion="success", updated_at=recent)]
+    jobs_by_run = {100: [{"id": 9001, "name": "compute"}]}
+    logs_by_job = {
+        9001: _run_summary_log_line(
+            production_keys_enabled=True,
+            production_blocked_reason=None,
+            production_spots_written=334,
+            production_spots_failed=0,
+        )
+    }
+    _install_api(monkeypatch, runs=runs, jobs_by_run=jobs_by_run, logs_by_job=logs_by_job)
+
+    result = m.evaluate_health("acme/repo", "tok", now=now)
+
+    assert result["alerts"] == []
 
 
 def test_missing_run_summary_line_treated_as_shortfall(monkeypatch):

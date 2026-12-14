@@ -354,6 +354,67 @@ def test_main_writes_production_keys_when_flag_on_and_all_spots_succeed(monkeypa
         assert ttl == start._FIELD_CACHE_STALE_TTL
 
 
+def test_main_exit_code_reflects_production_write_failures(monkeypatch):
+    """2026-12-14 fix: previously `return 0 if fail_count == 0 else 1` never
+    consulted production_write_fail_count at all, so a run where EVERY
+    production-key write failed (compute succeeded, shadow writes succeeded,
+    but start._fc_redis_set() failed for every spot) still exited 0. That
+    left CI's own job-failure signal silently green on a run that wrote
+    nothing to the production cache. Here all spots compute and shadow-write
+    successfully, but every _fc_redis_set() call fails -- the job must now
+    exit 1 despite fail_count (shadow-side) being 0."""
+    monkeypatch.setenv("COMPUTE_WRITE_PRODUCTION_KEYS", "true")
+    spots = [
+        {"name": "H_0001_0001", "lat": 45.1, "lon": 141.1, "town": "", "district": "", "buraku": ""},
+        {"name": "H_0002_0002", "lat": 45.2, "lon": 141.2, "town": "", "district": "", "buraku": ""},
+    ]
+    monkeypatch.setattr(cf, "load_spots", lambda: spots)
+    monkeypatch.setattr(cf._omp, "all_spots_forecast_request", lambda spots: object())
+    monkeypatch.setattr(
+        cf._omp, "load_all_spots_forecast_prefetch",
+        lambda req, **kw: ([{"daily": {}, "hourly": {}}, {"daily": {}, "hourly": {}}], _fresh_prefetch_meta()),
+    )
+    monkeypatch.setattr(cf._omp, "summit_forecast_request", lambda lat, lon: object())
+    monkeypatch.setattr(cf._omp, "load_prefetch", lambda req, **kw: (None, {"reason": "miss"}))
+    monkeypatch.setattr(cf._omp, "marine_forecast_request", lambda lat, lon: object())
+    monkeypatch.setattr(
+        cf, "compute_spot_forecasts",
+        lambda *a, **kw: {"forecasts": [{"daily_summary": {"drying_score": 80}, "hourly_details": [1]}],
+                           "elevation_source": "approximate", "status": "success"},
+    )
+    monkeypatch.setattr(cf, "shadow_redis_set", lambda *a, **kw: True)  # shadow side: all succeed
+    monkeypatch.setattr(start, "_fc_redis_set", lambda *a, **kw: False)  # production side: all fail
+
+    exit_code = cf.main([])
+
+    assert exit_code == 1
+
+
+def test_main_exit_code_stays_zero_when_production_writes_all_succeed(monkeypatch):
+    """Companion to the above: the fix must not make a genuinely healthy
+    run (production writes all succeed) exit non-zero."""
+    monkeypatch.setenv("COMPUTE_WRITE_PRODUCTION_KEYS", "true")
+    spots = [{"name": "H_0001_0001", "lat": 45.1, "lon": 141.1, "town": "", "district": "", "buraku": ""}]
+    monkeypatch.setattr(cf, "load_spots", lambda: spots)
+    monkeypatch.setattr(cf._omp, "all_spots_forecast_request", lambda spots: object())
+    monkeypatch.setattr(
+        cf._omp, "load_all_spots_forecast_prefetch",
+        lambda req, **kw: ([{"daily": {}, "hourly": {}}], _fresh_prefetch_meta()),
+    )
+    monkeypatch.setattr(cf._omp, "summit_forecast_request", lambda lat, lon: object())
+    monkeypatch.setattr(cf._omp, "load_prefetch", lambda req, **kw: (None, {"reason": "miss"}))
+    monkeypatch.setattr(cf._omp, "marine_forecast_request", lambda lat, lon: object())
+    monkeypatch.setattr(
+        cf, "compute_spot_forecasts",
+        lambda *a, **kw: {"forecasts": [{"daily_summary": {"drying_score": 80}, "hourly_details": [1]}],
+                           "elevation_source": "approximate", "status": "success"},
+    )
+    monkeypatch.setattr(cf, "shadow_redis_set", lambda *a, **kw: True)
+    monkeypatch.setattr(start, "_fc_redis_set", lambda *a, **kw: True)
+
+    assert cf.main([]) == 0
+
+
 def test_main_skips_production_write_when_input_is_stale(monkeypatch):
     """Cutover-prep task A's SECOND, stricter freshness gate: even though
     the existing shadow-write gate tolerates 'stale but still within the

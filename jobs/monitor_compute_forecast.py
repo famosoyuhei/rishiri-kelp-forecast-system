@@ -260,6 +260,38 @@ def evaluate_health(
                             f"(production_keys_enabled={summary.get('production_keys_enabled')})"
                         )
 
+                    # 2026-12-14 fix: this check previously only looked at
+                    # spots_written (shadow) and production_blocked_reason --
+                    # it never read production_spots_written/
+                    # production_spots_failed at all. Combined with
+                    # compute_forecast.py's own exit-code bug (fixed the same
+                    # day: the job used to report success even if EVERY
+                    # production-key write failed, as long as production
+                    # writes were attempted, i.e. production_blocked_reason
+                    # was None), that meant a run where all 334 production
+                    # writes failed would both exit 0 AND pass this check
+                    # silently -- no alert, ever, for a completely unwritten
+                    # production cache. The exit-code fix means such a run no
+                    # longer counts as this workflow's "latest successful
+                    # run" at all (so condition (a) above already catches it),
+                    # but this direct check is kept as well: it surfaces the
+                    # specific reason (not just "run failed, go read the
+                    # logs"), and it still matters for an OLDER already-
+                    # fixed job version's logs, or any future non-fatal
+                    # partial-failure design that does not flip the exit code.
+                    production_spots_failed = summary.get("production_spots_failed") or 0
+                    if (
+                        summary.get("production_keys_enabled")
+                        and blocked_reason is None
+                        and production_spots_failed > 0
+                    ):
+                        alerts.append(
+                            f"run_summary production_spots_failed={production_spots_failed} "
+                            f"(production_keys_enabled=True, production_blocked_reason=None, "
+                            f"production_spots_written={summary.get('production_spots_written')}) -- "
+                            f"production-key writes failed on an otherwise-successful run"
+                        )
+
     return {"alerts": alerts, "details": details}
 
 

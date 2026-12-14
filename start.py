@@ -1208,19 +1208,57 @@ def _forecast_cutover_enabled() -> bool:
     return os.environ.get('FORECAST_CUTOVER_ENABLED', '').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+_FORECAST_CACHE_LOGGER_NAME = 'rishiri_kelp.forecast_cache'
+_FORECAST_CACHE_LOGGER = logging.getLogger(_FORECAST_CACHE_LOGGER_NAME)
+
+
+def _configure_forecast_cache_logger() -> None:
+    """
+    観測用ロガーの設定を起動時に一度だけ行う（2026-12-14修正）。
+
+    2026-12-12の実装は app.logger.info() を使っていたが、gunicorn経由の
+    本番起動（Procfile: `gunicorn wsgi:app ...`、wsgi.pyにもlogging設定なし）
+    では app.logger の実効レベルがPythonロギングの既定値WARNINGのまま
+    （どこにも app.logger.setLevel()/logging.basicConfig() が呼ばれていない
+    ため）で、INFOレベルのこのログは本番では常にサイレントに破棄され、
+    観測が一度も記録されていなかった（実測確認: effective level=WARNING、
+    .info()呼び出しは出力ゼロ）。
+
+    _FOEHN_DIAG_LOGGER（L5489-5517）と同じ「app.loggerから完全独立
+    （propagate=False）した専用ロガー」パターンを踏襲し、既存の
+    app.logger.info() 24箇所の出力状態には一切影響しない。ただしこちらは
+    task Bの本来の設計意図（観測用ログは常時有効、追加のフラグなしで動く
+    ゼロ挙動変化のロギング）に合わせ、_FOEHN_DIAG_LOGGERのような
+    環境変数ゲートは設けず常にINFOを有効にする。
+    """
+    _FORECAST_CACHE_LOGGER.setLevel(logging.INFO)
+    if not _FORECAST_CACHE_LOGGER.handlers:
+        _handler = logging.StreamHandler()
+        _handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+        _FORECAST_CACHE_LOGGER.addHandler(_handler)
+    _FORECAST_CACHE_LOGGER.propagate = False
+
+
+_configure_forecast_cache_logger()  # 起動時（モジュールロード時）に一度だけ実行
+
+
 def _log_forecast_cache_event(**fields) -> None:
     """
-    Cutover-prep, task B (2026-12-12): observability only, zero behavior
-    change -- one structured JSON log line per get_forecast()/
-    _read_forecast_cutover_cache() cache decision, in the SAME style as
-    jobs/compute_forecast.py's log_event()/run_summary lines (a single
-    json.dumps(...) call, sorted keys, never a secret), but routed through
-    app.logger.info() instead of print(), since this runs inside the Flask
-    app rather than a standalone job script. Swallows every exception --
-    a logging failure must never turn into a 500 on /api/forecast.
+    Cutover-prep, task B (2026-12-12; ロガー修正 2026-12-14): observability
+    only, zero behavior change -- one structured JSON log line per
+    get_forecast()/_read_forecast_cutover_cache() cache decision, in the
+    SAME style as jobs/compute_forecast.py's log_event()/run_summary lines
+    (a single json.dumps(...) call, sorted keys, never a secret). Routed
+    through the dedicated _FORECAST_CACHE_LOGGER (see
+    _configure_forecast_cache_logger() above) rather than app.logger,
+    because app.logger.info() is silently dropped under gunicorn in
+    production (no logging config anywhere sets its level below the
+    Python default of WARNING) -- this dedicated logger is always
+    configured to INFO regardless. Swallows every exception -- a logging
+    failure must never turn into a 500 on /api/forecast.
     """
     try:
-        app.logger.info(
+        _FORECAST_CACHE_LOGGER.info(
             '[forecast_cache] %s',
             json.dumps({'event': 'forecast_cache_decision', **fields}, ensure_ascii=False, sort_keys=True, default=str),
         )
