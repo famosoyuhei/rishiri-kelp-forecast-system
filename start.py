@@ -1212,6 +1212,31 @@ _FORECAST_CACHE_LOGGER_NAME = 'rishiri_kelp.forecast_cache'
 _FORECAST_CACHE_LOGGER = logging.getLogger(_FORECAST_CACHE_LOGGER_NAME)
 
 
+class _JstLogFormatter(logging.Formatter):
+    """
+    Cloudflare切替前修正2 (2026-12-20): forecast-cacheログの%(asctime)sに
+    タイムゾーンを明示する（Codexレビュー指摘、PR #40では未対応のままmain
+    入り）。
+
+    logging.Formatter.formatTime()の既定実装はLogRecord.created（UNIX
+    epoch秒、タイムゾーン非依存）をtime.localtime()でサーバーのプロセス
+    タイムゾーンに変換する。Render本番環境のgunicornワーカーはUTCで動作
+    しており、CLAUDE.mdの「すべての時刻はJST（日本標準時）で統一」という
+    全体ルールに反して、ログ上の時刻文字列がどのタイムゾーンかが明示され
+    ない（実際にはUTC）まま出力されていた。本クラスはLogRecord.createdを
+    常にJST（start.py L44で定義済みのJSTタイムゾーン）へ変換し、末尾に
+    `+09:00`を付与する -- サーバーの実行環境のタイムゾーン設定に関わらず
+    常にJST時刻であることが文字列から読み取れる。フォーマット文字列自体
+    （'%(asctime)s %(levelname)s %(message)s'）は変更しない。
+    """
+
+    def formatTime(self, record, datefmt=None):
+        dt = datetime.fromtimestamp(record.created, tz=JST)
+        if datefmt:
+            return dt.strftime(datefmt)
+        return dt.strftime('%Y-%m-%d %H:%M:%S,%f')[:-3] + '+09:00'
+
+
 def _configure_forecast_cache_logger() -> None:
     """
     観測用ロガーの設定を起動時に一度だけ行う（2026-12-14修正）。
@@ -1234,7 +1259,7 @@ def _configure_forecast_cache_logger() -> None:
     _FORECAST_CACHE_LOGGER.setLevel(logging.INFO)
     if not _FORECAST_CACHE_LOGGER.handlers:
         _handler = logging.StreamHandler()
-        _handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+        _handler.setFormatter(_JstLogFormatter('%(asctime)s %(levelname)s %(message)s'))
         _FORECAST_CACHE_LOGGER.addHandler(_handler)
     _FORECAST_CACHE_LOGGER.propagate = False
 

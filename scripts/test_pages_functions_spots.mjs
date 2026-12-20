@@ -247,7 +247,27 @@ async function run() {
   }
 
   await withMockFetch(
-    async () => ({ ok: true, json: async () => ({ result: null }) }), // no line_subscriptions, no records key
+    async (url) => {
+      if (String(url).includes('/get/hoshiba_records%3Acsv')) {
+        // 2026-12-20 second-pass fix: a missing records key no longer
+        // counts as confirmed "zero records" (this Worker has no local-disk
+        // fallback to corroborate an absent key, unlike start.py's
+        // _load_records()) -- recordsCsvTextOrThrow() now THROWS on a null
+        // GET result instead of returning null. So this "unblocked delete"
+        // fixture must supply an actually-decodable, header-only CSV blob
+        // (JSON-string-wrapped, matching real Upstash storage) rather than
+        // relying on a missing key, to exercise the genuine "confirmed no
+        // records" path. gzip+base64 of just the CSV header row, then
+        // json.dumps()'d, computed via Python in this task's session.
+        return {
+          ok: true,
+          json: async () => ({
+            result: '"H4sIADM9KGsC/1XKMQ6AQAgF0d6zcCdC4BebrGCALfb2GmNjO29MGuRyghK1ZlN1XKyyCmTD2HKTxpzQHuHc4z010mAs/VjmZxrLfyEhFX7c67TDwmMAAAA="',
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({ result: null }) }; // no line_subscriptions
+    },
     async () => {
       const fakeD1 = makeFakeD1(initialSpots);
       const env = {
@@ -289,12 +309,26 @@ async function run() {
   await withMockFetch(
     async (url) => {
       if (String(url).includes('/get/hoshiba_records%3Acsv')) {
-        // gzip+base64 of "date,name,result,stop_cause,did_dry,collection_time,recorded_at,correction_count,correction_reason\n2026-06-01,H_1631_1434,完全乾燥,,true,16:00,,0,\n"
+        // 2026-12-20 fix: this used to be the BARE gzip+base64 blob (no
+        // surrounding JSON-string quoting), which is NOT what start.py's
+        // _obs_redis_set() actually stores at this key (it always
+        // json.dumps()'s its `data` argument before SET, even when `data`
+        // is already a string) -- see functions/_shared/redis.js's
+        // decodeRecordsBlob() docstring for the full explanation. With the
+        // old bare fixture, this test kept passing even while the real
+        // records check was silently broken against production's actual
+        // storage format (the bug fixed 2026-12-20, confirmed via
+        // scripts/test_pages_functions_delete_records_fix.mjs's
+        // test_1_reproduces_against_real_stored_format). Now JSON-string-
+        // wrapped (quotes included), matching real Upstash storage exactly
+        // -- gzip+base64 of "date,name,result,stop_cause,did_dry,collection_time,recorded_at,correction_count,correction_reason\n2026-06-01,H_1631_1434,完全乾燥,,true,16:00,,0,\n",
+        // then JSON.stringify()'d, computed via Python's own
+        // _redis_blob_encode() + json.dumps() in this task's session.
         return {
           ok: true,
           json: async () => ({
             result:
-              'H4sIABqRHmsC/1WKMQoCMRBF+z3LF5LdJYUn8BYhJFMEYkYmk8IDiI3XEKzsbTyNi9dwERvhVe+9FJRQw54g1HpRNOWDj6E3QsrJJzkicikUNXP1mr9nZEmUfNC1ifxa5F7/hFBoXIfRjG5jVix23rrJejtPM5b7ZTndXo/n+3wFVDrBuq0xgMHwAUX5DpuXAAAA',
+              '"H4sIABqRHmsC/1WKMQoCMRBF+z3LF5LdJYUn8BYhJFMEYkYmk8IDiI3XEKzsbTyNi9dwERvhVe+9FJRQw54g1HpRNOWDj6E3QsrJJzkicikUNXP1mr9nZEmUfNC1ifxa5F7/hFBoXIfRjG5jVix23rrJejtPM5b7ZTndXo/n+3wFVDrBuq0xgMHwAUX5DpuXAAAA"',
           }),
         };
       }

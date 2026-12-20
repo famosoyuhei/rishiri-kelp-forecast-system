@@ -29,7 +29,7 @@ async function upstashGetRaw(env, key, { timeoutMs } = {}) {
   let timer;
   // timeoutMs is optional and defaults to unset (no AbortController, same
   // behavior as before this parameter existed) -- isSpotLineSubscribed()
-  // and recordsCsvTextOrNull() below call this with no third argument, so
+  // and recordsCsvTextOrThrow() below call this with no third argument, so
   // this change is a pure addition for readForecastCutoverCache()'s benefit
   // (Cloudflare Slice 3), not a behavior change for the existing callers.
   if (timeoutMs) {
@@ -85,22 +85,100 @@ export async function isSpotLineSubscribed(env, name) {
 }
 
 /**
- * gzip+base64 decode, mirroring start.py's _redis_blob_decode()
- * (start.py:3306-3315) exactly, including its backward-compat fallback:
- * if the value doesn't decode as gzip+base64 (pre-2026-09-10 records, saved
- * as a plain uncompressed CSV string), return it unchanged.
+ * Decodes the raw string value Upstash GET returns for hoshiba_records:csv
+ * into CSV text, or THROWS if the value cannot be confidently interpreted.
+ *
+ * 2026-12-20 fix: start.py's _obs_redis_set() (start.py:4674-4691) ALWAYS
+ * calls json.dumps(data) before SET, even when `data` is already a string
+ * (the gzip+base64 blob _redis_blob_encode() produces for this key). So the
+ * value actually held at this Redis key is a JSON-ENCODED STRING -- e.g.
+ * the literal bytes `"H4sI...=="`, quotes included -- not the bare base64
+ * text. start.py's own read side, _obs_redis_get() (start.py:4656-4669),
+ * does `json.loads(result)` BEFORE handing the value to
+ * _redis_blob_decode() (start.py:3306-3315) -- confirmed at the call site
+ * in _records_redis_restore(): `raw = _obs_redis_get(...)` then
+ * `csv_str = _redis_blob_decode(raw)`, i.e. the JSON-unwrap already
+ * happened, so _redis_blob_decode() only ever sees the bare base64 string.
+ *
+ * The PREVIOUS version of this function skipped that JSON-unwrap step and
+ * called atob() directly on the raw (still JSON-quoted) Upstash value. That
+ * is not valid base64, atob() threw, and the old catch block silently
+ * treated the quoted blob as "legacy uncompressed plain-text CSV" (this
+ * function's own back-compat fallback for pre-2026-09-10 data) -- which
+ * obviously contains no `H_xxxx_xxxx` rows, so recordsCsvContainsSpot()
+ * always returned false regardless of whether the spot actually had
+ * records. PR #40 (2026-12-14) investigated this exact claim and concluded
+ * "does not reproduce", but that verification fed this function a BARE
+ * (un-json.dumps'd) blob, which is not what Render actually stores; see
+ * scripts/test_pages_functions_delete_records_fix.mjs's
+ * test_1_reproduces_against_real_stored_format, which reproduces the bug
+ * against the real format and was confirmed failing against the unfixed
+ * version of this function before this fix was written.
+ *
+ * Unlike the old version, a JSON-unwrap failure here is NOT silently treated
+ * as "legacy plain CSV" against the quoted garbage -- it is instead retried
+ * as a RAW (not JSON-wrapped) base64+gzip blob, per this fix's requirement
+ * that both storage shapes be supported (JSON-string-wrapped, Render's
+ * actual current format, and a bare/raw blob, for any writer that stores
+ * the value without _obs_redis_set()'s json.dumps() wrapping). If that raw
+ * attempt also fails to decode, this throws, so that
+ * recordsCsvTextOrThrow()'s caller (functions/delete.js, which does not wrap
+ * this call in its own try/catch by design) fails CLOSED: the delete is
+ * blocked with a 500, not silently allowed.
+ *
+ * A gzip-decompress failure AFTER a successful JSON-unwrap is still treated
+ * as the known pre-2026-09-10 legacy uncompressed format and returned
+ * as-is (matching _redis_blob_decode()'s own fallback exactly) -- that is a
+ * real, documented historical format for the JSON-wrapped shape. There is
+ * no equivalent "uncompressed but still a bare blob" legacy format, so a
+ * decode failure in the raw-blob branch is NOT given the same plain-text
+ * fallback -- it throws instead, consistent with this fix's broader
+ * fail-closed direction (2026-12-20, second pass): only a value that
+ * actually decodes to something, by one of the two supported shapes, is
+ * trusted as real records data.
  */
+async function decodeBase64Gzip(base64Text) {
+  const binary = atob(base64Text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const ds = new DecompressionStream('gzip');
+  const stream = new Blob([bytes]).stream().pipeThrough(ds);
+  const decompressed = await new Response(stream).arrayBuffer();
+  return new TextDecoder('utf-8').decode(decompressed);
+}
+
 async function decodeRecordsBlob(raw) {
+  let unwrapped;
+  let isJsonWrapped = true;
   try {
-    const binary = atob(raw);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    const ds = new DecompressionStream('gzip');
-    const stream = new Blob([bytes]).stream().pipeThrough(ds);
-    const decompressed = await new Response(stream).arrayBuffer();
-    return new TextDecoder('utf-8').decode(decompressed);
+    unwrapped = JSON.parse(raw);
   } catch (_err) {
-    return raw;
+    isJsonWrapped = false;
+  }
+
+  if (isJsonWrapped) {
+    if (typeof unwrapped !== 'string') {
+      throw new Error(`records blob JSON did not decode to a string (got ${typeof unwrapped})`);
+    }
+    try {
+      return await decodeBase64Gzip(unwrapped);
+    } catch (_err) {
+      // Pre-2026-09-10 records were saved uncompressed -- still json.dumps()-
+      // wrapped, since they also went through _obs_redis_set(), just not
+      // gzip-compressed. Matches _redis_blob_decode()'s own fallback exactly:
+      // this is a known legacy format, not a failure.
+      return unwrapped;
+    }
+  }
+
+  // Not JSON-wrapped at all: treat as a RAW base64+gzip blob (requirement:
+  // support both storage shapes). Unlike the JSON-wrapped branch above,
+  // there is no known legacy "uncompressed raw blob" format to fall back
+  // to, so a decode failure here is genuinely undecodable and must throw.
+  try {
+    return await decodeBase64Gzip(raw);
+  } catch (_err) {
+    throw new Error('records blob is neither a JSON-wrapped string nor a decodable raw base64+gzip blob');
   }
 }
 
@@ -121,20 +199,41 @@ async function decodeRecordsBlob(raw) {
  * handling decide what happens on failure; do not wrap this call in a
  * try/catch that swallows errors.
  *
- * Returns null (not an error) when Redis has no records key at all --
- * start.py's own _load_records() treats "no Redis data" as "zero
- * records", not a failure (start.py:4162-4172 falls through to an empty
- * DataFrame when both the local file and Redis are empty).
+ * Returns the decoded CSV text on success. THROWS in every other case --
+ * including when the records key does not exist at all (GET result ===
+ * null) -- so the only way functions/delete.js's records check can
+ * conclude "no records" is by actually decoding CSV text and finding no
+ * matching row in it (recordsCsvContainsSpot() below), never by trusting
+ * an absent/unreadable Redis value as a stand-in for "confirmed zero
+ * records".
+ *
+ * 2026-12-20 fix (first pass): previously returned null as a CONFIRMED
+ * "no records" signal when Upstash GET genuinely returned result === null,
+ * reasoning that start.py's own _load_records() treats "no Redis data" as
+ * "zero records" (start.py:4162-4172, empty DataFrame fallback). That
+ * reasoning does not hold for this Worker: unlike start.py, which falls
+ * back to a local on-disk CSV copy whenever Redis is unreachable or empty
+ * and can independently corroborate "truly zero records", this Worker has
+ * no such fallback and cannot distinguish "the key was never written"
+ * from "the key existed and was lost/misread". Treating a bare null as
+ * confirmation was therefore too permissive for this fail-closed design,
+ * so every uncertain case -- not configured, decode failure, non-string
+ * value, AND a missing key -- now throws and propagates to
+ * functions/delete.js's outer catch (500), blocking the delete. The
+ * delete is allowed to proceed only when this function returns actual CSV
+ * text and recordsCsvContainsSpot() finds no row for the spot in it.
  */
-export async function recordsCsvTextOrNull(env) {
+export async function recordsCsvTextOrThrow(env) {
   if (!upstashConfigured(env)) {
-    // start.py's _obs_redis_get returns None when Upstash env vars are
-    // unset (start.py:4622-4623), which _load_records() also treats as
-    // "no records" rather than an error -- mirrored here the same way.
-    return null;
+    throw new Error('Upstash is not configured; cannot confirm whether this spot has drying records');
   }
   const raw = await upstashGetRaw(env, RECORDS_CSV_KEY);
-  if (!raw || typeof raw !== 'string') return null;
+  if (raw === null) {
+    throw new Error('records key does not exist in Upstash; cannot confirm whether this spot has drying records');
+  }
+  if (typeof raw !== 'string') {
+    throw new Error(`unexpected records value type from Upstash: ${typeof raw}`);
+  }
   return decodeRecordsBlob(raw);
 }
 

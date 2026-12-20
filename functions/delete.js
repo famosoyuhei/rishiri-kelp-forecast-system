@@ -13,7 +13,7 @@
 //     reproduced with the exact same error shapes, messages and status
 //     codes (403) as start.py:3178-3235.
 //   - The records check (functions/_shared/redis.js's
-//     recordsCsvTextOrNull/recordsCsvContainsSpot) reads Upstash directly,
+//     recordsCsvTextOrThrow/recordsCsvContainsSpot) reads Upstash directly,
 //     which is the SAME authoritative source start.py's own
 //     _load_records()/_records_redis_restore() use since the 2026-08-04
 //     fix (start.py:3204-3205's own comment) -- Render's local file copy
@@ -46,7 +46,7 @@
 import { proxyToRender } from './_shared/proxy.js';
 import { spotsD1Enabled, getSpotByName, deleteSpotByName } from './_shared/d1.js';
 import { PROTECTED_SPOT_NAMES } from './_shared/spots.js';
-import { isSpotLineSubscribed, recordsCsvTextOrNull, recordsCsvContainsSpot } from './_shared/redis.js';
+import { isSpotLineSubscribed, recordsCsvTextOrThrow, recordsCsvContainsSpot } from './_shared/redis.js';
 
 const PROTECTED_SPOT_DESCRIPTIONS = {
   A_1783_1383: 'アメダス沓形（公式観測点）',
@@ -92,8 +92,8 @@ export async function onRequest({ request, env }) {
     // 制限1 (records) -- not wrapped in try/catch: a Redis failure here
     // propagates to the outer catch below and returns 500, matching
     // start.py's fail-closed behavior for this specific check.
-    const recordsCsv = await recordsCsvTextOrNull(env);
-    if (recordsCsv && recordsCsvContainsSpot(recordsCsv, name)) {
+    const recordsCsv = await recordsCsvTextOrThrow(env);
+    if (recordsCsvContainsSpot(recordsCsv, name)) {
       blockReasons.push('乾燥記録がある');
     }
 
