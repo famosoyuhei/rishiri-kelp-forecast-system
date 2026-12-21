@@ -235,6 +235,54 @@ const LINE_SPOTS_IS_A_STRING = JSON.stringify({
 // (not the expected dict) -- must throw.
 const LINE_DOUBLE_JSON_ENCODED = JSON.stringify(JSON.stringify({ user1: { notify_enabled: true, spots: [] } }));
 
+// ── 再々レビュー修正2 (2026-12-21) fixtures: isSpotLineSubscribed() further
+// hardening -- a registrant whose own value is not an object at all (not
+// null/undefined, which is still tolerated as "no entry"), a `spots`
+// array containing a non-string element, and a `spot_nicknames` object
+// containing a non-string value. ──
+const LINE_REGISTRANT_VALUE_WRONG_TYPE = JSON.stringify({ user1: 'not_an_object_at_all' });
+const LINE_SPOTS_ARRAY_HAS_NON_STRING_ELEMENT = JSON.stringify({
+  user1: { notify_enabled: true, spots: ['H_1631_1434', 42] },
+});
+const LINE_SPOT_NICKNAMES_HAS_NON_STRING_VALUE = JSON.stringify({
+  user1: { notify_enabled: true, spots: [], spot_nicknames: { H_1631_1434: 42 } },
+});
+
+// ── 再々レビュー修正1 (2026-12-21) fixtures: validateLegacyRecordsCsv()/
+// parseCsvLine() further hardening -- an empty spot-name field, and
+// malformed quoting (a closing quote immediately followed by an invalid
+// character, and an unterminated quoted field). All three go through the
+// legacy-plaintext fallback (none of these are valid base64, so
+// decodeBase64Gzip() throws immediately and decodeRecordsBlob() falls
+// through to the plaintext candidate, same as JSON_WRAPPED_BAD_CSV_STRUCTURE
+// above). ──
+
+// A data row with the correct column COUNT but an EMPTY name field (column
+// index 1) -- must be rejected even though parseCsvLine() itself has
+// nothing to complain about.
+const JSON_WRAPPED_EMPTY_SPOT_NAME = JSON.stringify(
+  'date,name,result,stop_cause,did_dry,collection_time,recorded_at,correction_count,correction_reason\n'
+  + '2026-01-01,,success,,yes,10:00,2026-01-01T10:00,0,\n',
+);
+
+// A data row whose quoted "stop_cause" field (3rd column after date/name/
+// result) is immediately followed by an invalid character instead of a
+// comma: `"風が強い"X,...` -- must throw inside parseCsvLine(), not be
+// silently tolerated by folding the stray "X" into the field's value.
+const JSON_WRAPPED_INVALID_CHAR_AFTER_CLOSING_QUOTE = JSON.stringify(
+  'date,name,result,stop_cause,did_dry,collection_time,recorded_at,correction_count,correction_reason\n'
+  + '2026-01-01,H_1631_1434,stopped,"風が強い"X,no,,,0,\n',
+);
+
+// A data row with an unterminated quoted field (the "stop_cause" column
+// opens a quote that never closes before the line ends) -- must throw
+// inside parseCsvLine() rather than silently returning whatever text
+// happened to accumulate.
+const JSON_WRAPPED_UNTERMINATED_QUOTE = JSON.stringify(
+  'date,name,result,stop_cause,did_dry,collection_time,recorded_at,correction_count,correction_reason\n'
+  + '2026-01-01,H_1631_1434,stopped,"風が強くて止めた,no,,,0,\n',
+);
+
 function upstashEnv() {
   return { UPSTASH_REDIS_REST_URL: 'https://fake-upstash.example', UPSTASH_REDIS_REST_TOKEN: 'fake-token' };
 }
@@ -256,6 +304,28 @@ function mockUpstash({ recordsResult, lineResult = null, omitRecordsResultField 
     }
     throw new Error(`mockUpstash: unexpected URL ${u}`);
   };
+}
+
+// Runs one full D1-mode delete request against a mocked Upstash and returns
+// { response, body }. Used where a single logical test needs to exercise
+// more than one Upstash scenario before asserting on all of them together
+// (e.g. two distinct malformed-quoting shapes in one regression test, to
+// match a completion requirement of "exactly 2 new tests" for a group of
+// related sub-cases).
+async function runDelete(mockOpts) {
+  let result;
+  await withMockFetch(mockUpstash(mockOpts), async () => {
+    const fakeD1 = makeFakeD1([SPOT]);
+    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+    const request = new Request('https://example.pages.dev/delete', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'H_1631_1434' }),
+    });
+    const response = await deleteOnRequest({ request, env });
+    const body = await response.json();
+    result = { response, body, fakeD1 };
+  });
+  return result;
 }
 
 async function run() {
@@ -675,6 +745,84 @@ async function run() {
       });
     },
   );
+
+  // ── 再々レビュー修正1 (2026-12-21) required test (空欄地点名): a records CSV
+  //    row with the correct column count but an EMPTY name field must be
+  //    rejected by validateLegacyRecordsCsv(), blocking the delete. ──
+  {
+    const { response, body, fakeD1 } = await runDelete({ recordsResult: JSON_WRAPPED_EMPTY_SPOT_NAME });
+    check('test_19_records_csv_empty_spot_name_fails_closed: a records CSV row with an empty spot-name field must block the delete', () => {
+      assert.equal(response.status, 500);
+      assert.equal(body.status, 'error');
+      assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+    });
+  }
+
+  // ── 再々レビュー修正1 (2026-12-21) required test (引用符不正): two distinct
+  //    malformed-quoting shapes -- a closing quote immediately followed by
+  //    an invalid character, and an unterminated quoted field -- must both
+  //    make parseCsvLine() throw and block the delete. Run as two separate
+  //    Upstash-mock round trips, asserted together in one check(), per the
+  //    "回帰テスト2件追加" cap for item 1. ──
+  {
+    const invalidCharResult = await runDelete({ recordsResult: JSON_WRAPPED_INVALID_CHAR_AFTER_CLOSING_QUOTE });
+    const unterminatedResult = await runDelete({ recordsResult: JSON_WRAPPED_UNTERMINATED_QUOTE });
+    check('test_20_records_csv_malformed_quoting_fails_closed: a closing quote followed by an invalid character, and an unterminated quoted field, must both block the delete', () => {
+      assert.equal(invalidCharResult.response.status, 500);
+      assert.equal(invalidCharResult.body.status, 'error');
+      assert.equal(invalidCharResult.fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted (invalid char after closing quote)');
+
+      assert.equal(unterminatedResult.response.status, 500);
+      assert.equal(unterminatedResult.body.status, 'error');
+      assert.equal(unterminatedResult.fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted (unterminated quote)');
+    });
+  }
+
+  // ── 再々レビュー修正2 (2026-12-21) required test (登録者不正型): a
+  //    line_subscriptions registrant value that is not an object at all
+  //    (not null/undefined, which stays tolerated as "no entry") must throw
+  //    and block the delete. ──
+  {
+    const { response, body, fakeD1 } = await runDelete({
+      recordsResult: JSON_WRAPPED_VALID_HEADER_ONLY_CSV,
+      lineResult: LINE_REGISTRANT_VALUE_WRONG_TYPE,
+    });
+    check('test_21_line_subscriptions_registrant_value_wrong_type_fails_closed: a registrant value that is not an object (and not null/undefined) must block the delete', () => {
+      assert.equal(response.status, 500);
+      assert.equal(body.status, 'error');
+      assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+    });
+  }
+
+  // ── 再々レビュー修正2 (2026-12-21) required test (spots要素非文字列): a
+  //    subscription entry's "spots" array containing a non-string element
+  //    must throw and block the delete. ──
+  {
+    const { response, body, fakeD1 } = await runDelete({
+      recordsResult: JSON_WRAPPED_VALID_HEADER_ONLY_CSV,
+      lineResult: LINE_SPOTS_ARRAY_HAS_NON_STRING_ELEMENT,
+    });
+    check('test_22_line_subscriptions_spots_element_non_string_fails_closed: a "spots" array containing a non-string element must block the delete', () => {
+      assert.equal(response.status, 500);
+      assert.equal(body.status, 'error');
+      assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+    });
+  }
+
+  // ── 再々レビュー修正2 (2026-12-21) required test (spot_nicknames値非文字列):
+  //    a subscription entry's "spot_nicknames" object containing a
+  //    non-string value must throw and block the delete. ──
+  {
+    const { response, body, fakeD1 } = await runDelete({
+      recordsResult: JSON_WRAPPED_VALID_HEADER_ONLY_CSV,
+      lineResult: LINE_SPOT_NICKNAMES_HAS_NON_STRING_VALUE,
+    });
+    check('test_23_line_subscriptions_spot_nicknames_value_non_string_fails_closed: a "spot_nicknames" object containing a non-string value must block the delete', () => {
+      assert.equal(response.status, 500);
+      assert.equal(body.status, 'error');
+      assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+    });
+  }
 
   console.log(`\n${passed} passed, ${failures} failed`);
   if (failures > 0) {

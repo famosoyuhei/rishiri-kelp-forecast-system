@@ -106,6 +106,21 @@ async function upstashGetRaw(env, key, { timeoutMs } = {}) {
  * as "this subscription has no spots" -- exactly backwards for corrupted
  * data, which should block the delete (fail-closed), not silently let it
  * through. `spot_nicknames` is hardened the same way, for consistency.
+ *
+ * (2026-12-21, 再々レビュー修正2) Further hardened per follow-up instruction:
+ * - A registrant VALUE that is not an object at all (a bare string, number,
+ *   or array) now THROWS instead of being silently `continue`'d past.
+ *   `sub === null || sub === undefined` is still tolerated as a benign
+ *   "no entry" (note `typeof null === 'object'` in JS, so the old
+ *   `!sub || typeof sub !== 'object'` combination happened to catch null
+ *   via the `!sub` half -- but an array is both truthy AND
+ *   `typeof [] === 'object'`, so it used to slip through to the
+ *   `notify_enabled` check entirely unflagged; it is now explicitly
+ *   rejected alongside strings/numbers).
+ * - Each ELEMENT of `sub.spots` (not just the array itself) must be a
+ *   string, or this throws.
+ * - Each VALUE of `sub.spot_nicknames` (not just the object itself) must be
+ *   a string, or this throws.
  */
 export async function isSpotLineSubscribed(env, name) {
   if (!upstashConfigured(env)) return false;
@@ -123,10 +138,21 @@ export async function isSpotLineSubscribed(env, name) {
   }
 
   for (const sub of Object.values(subs)) {
-    if (!sub || typeof sub !== 'object') continue;
+    // A benign "no entry" -- tolerated, same as before.
+    if (sub === null || sub === undefined) continue;
+    if (typeof sub !== 'object' || Array.isArray(sub)) {
+      throw new Error(`line_subscriptions registrant value is not an object (got ${Array.isArray(sub) ? 'array' : typeof sub})`);
+    }
     if (!sub.notify_enabled) continue;
     if (sub.spots !== undefined && sub.spots !== null && !Array.isArray(sub.spots)) {
       throw new Error(`line_subscriptions entry's "spots" field is not an array (got ${typeof sub.spots})`);
+    }
+    if (Array.isArray(sub.spots)) {
+      for (const spot of sub.spots) {
+        if (typeof spot !== 'string') {
+          throw new Error(`line_subscriptions entry's "spots" array contains a non-string element (got ${typeof spot})`);
+        }
+      }
     }
     if (
       sub.spot_nicknames !== undefined
@@ -134,6 +160,13 @@ export async function isSpotLineSubscribed(env, name) {
       && (typeof sub.spot_nicknames !== 'object' || Array.isArray(sub.spot_nicknames))
     ) {
       throw new Error(`line_subscriptions entry's "spot_nicknames" field is not an object (got ${typeof sub.spot_nicknames})`);
+    }
+    if (sub.spot_nicknames && typeof sub.spot_nicknames === 'object') {
+      for (const nickname of Object.values(sub.spot_nicknames)) {
+        if (typeof nickname !== 'string') {
+          throw new Error(`line_subscriptions entry's "spot_nicknames" object contains a non-string value (got ${typeof nickname})`);
+        }
+      }
     }
     const registered = Array.isArray(sub.spots) ? sub.spots : [];
     const nicknames = sub.spot_nicknames && typeof sub.spot_nicknames === 'object'
@@ -235,6 +268,15 @@ const RECORD_COLUMNS = [
   'collection_time', 'recorded_at', 'correction_count', 'correction_reason',
 ];
 
+// RECORD_COLUMNS, start.py:3276-3277: "name" is column INDEX 1 (second
+// column, "date" is first) -- NOT column 0. Confirmed by direct read of
+// start.py; do not assume "name" is first without checking this constant
+// again if RECORD_COLUMNS is ever reordered. Moved above
+// validateLegacyRecordsCsv() (2026-12-21再々レビュー) so that function can
+// also reference it directly for the empty-name check below, instead of
+// only recordsCsvContainsSpot() further down the file.
+const RECORDS_NAME_COLUMN_INDEX = 1;
+
 /**
  * Validates that `text` -- the result of ANY successful decode of the
  * stored hoshiba_records.csv blob, whether that decode was a plaintext
@@ -278,6 +320,19 @@ const RECORD_COLUMNS = [
  * it means "the records file exists but has zero entries", not
  * "corrupted" -- per this fix's completion requirement ("正常なヘッダー
  * だけのCSVは記録0件として許可").
+ *
+ * 2026-12-21 再々レビュー修正1: a data row with exactly RECORD_COLUMNS.length
+ * fields but an EMPTY "name" column (RECORDS_NAME_COLUMN_INDEX) is now also
+ * rejected. The previous version only checked the field COUNT, so a row
+ * like `2026-01-01,,success,...` (right number of commas, but the name
+ * field itself blank) passed validation -- recordsCsvContainsSpot() would
+ * then simply never match it against any real spot name (an empty string
+ * is never a valid `H_xxxx_xxxx` name), silently treating a row that is
+ * arguably still corrupted data as if it just belonged to no one in
+ * particular. Also newly enforced: parseCsvLine()'s own malformed-quoting
+ * detection (an invalid character right after a closing quote, or an
+ * unterminated quoted field) now propagates as a thrown error from this
+ * function too, since parseCsvLine() itself throws on those cases.
  */
 function validateLegacyRecordsCsv(text) {
   if (typeof text !== 'string' || text.length === 0) {
@@ -296,6 +351,9 @@ function validateLegacyRecordsCsv(text) {
     const fields = parseCsvLine(line);
     if (fields.length !== RECORD_COLUMNS.length) {
       throw new Error(`records CSV row ${i} has ${fields.length} fields, expected ${RECORD_COLUMNS.length}`);
+    }
+    if (fields[RECORDS_NAME_COLUMN_INDEX] === '') {
+      throw new Error(`records CSV row ${i} has an empty spot name (column ${RECORDS_NAME_COLUMN_INDEX})`);
     }
   }
   return text;
@@ -413,12 +471,6 @@ export async function recordsCsvTextOrThrow(env) {
   return decodeRecordsBlob(raw);
 }
 
-// RECORD_COLUMNS, start.py:3276-3277: "name" is column INDEX 1 (second
-// column, "date" is first) -- NOT column 0. Confirmed by direct read of
-// start.py; do not assume "name" is first without checking this constant
-// again if RECORD_COLUMNS is ever reordered.
-const RECORDS_NAME_COLUMN_INDEX = 1;
-
 /**
  * Minimal RFC4180-style CSV line splitter: handles double-quoted fields
  * with embedded commas and "" escaped quotes, which is what pandas'
@@ -426,11 +478,34 @@ const RECORDS_NAME_COLUMN_INDEX = 1;
  * (e.g. a stop_cause or correction_reason value, in principle -- those
  * are drawn from fixed Japanese phrase lists with no commas today, but
  * this parser does not rely on that staying true).
+ *
+ * 2026-12-21 再々レビュー修正1: the PREVIOUS version silently tolerated two
+ * malformed-quoting shapes instead of rejecting them:
+ *   - A closing quote not immediately followed by a comma or end-of-line
+ *     (e.g. `"foo"bar,next`) -- the old code simply fell through to the
+ *     plain `field += ch` branch once `inQuotes` became false, silently
+ *     appending the stray trailing text ("bar") onto the already-closed
+ *     field's value instead of flagging the row as malformed.
+ *   - An unterminated quoted field (e.g. `a,"never closed`) -- the old
+ *     loop just ended with `inQuotes` still `true` and returned whatever
+ *     had been accumulated, with no indication that the line was actually
+ *     corrupt (the rest of the file's content, if this were naively
+ *     applied across embedded newlines, could have been silently
+ *     swallowed into one field).
+ * Both cases now THROW instead, propagating up through
+ * validateLegacyRecordsCsv() to functions/delete.js's outer catch (HTTP
+ * 500) the same way a wrong header or wrong column count already does --
+ * malformed quoting is exactly the kind of corrupted-but-superficially-
+ * parseable data this whole fail-closed validation chain exists to catch.
  */
 function parseCsvLine(line) {
   const fields = [];
   let field = '';
   let inQuotes = false;
+  // True for the one iteration right after a quoted field's closing quote,
+  // before the next character is consumed -- used to detect "closing quote
+  // immediately followed by something other than a comma or end-of-line".
+  let justClosedQuote = false;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (inQuotes) {
@@ -440,18 +515,37 @@ function parseCsvLine(line) {
           i++;
         } else {
           inQuotes = false;
+          justClosedQuote = true;
         }
       } else {
         field += ch;
       }
-    } else if (ch === '"' && field === '') {
+      continue;
+    }
+    if (justClosedQuote) {
+      justClosedQuote = false;
+      if (ch === ',') {
+        fields.push(field);
+        field = '';
+        continue;
+      }
+      throw new Error(
+        `records CSV row has an invalid character immediately after a closing quote (got ${JSON.stringify(ch)})`,
+      );
+    }
+    if (ch === '"' && field === '') {
       inQuotes = true;
-    } else if (ch === ',') {
+      continue;
+    }
+    if (ch === ',') {
       fields.push(field);
       field = '';
-    } else {
-      field += ch;
+      continue;
     }
+    field += ch;
+  }
+  if (inQuotes) {
+    throw new Error('records CSV row has an unterminated quoted field (missing closing quote)');
   }
   fields.push(field);
   return fields;
