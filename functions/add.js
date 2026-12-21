@@ -36,7 +36,7 @@
 //   require either changing Render, which is forbidden here, or leaving
 //   Render and Workers with two different naming rules, which is worse).
 import { proxyToRender } from './_shared/proxy.js';
-import { spotsD1Enabled, getSpotByName, insertSpot } from './_shared/d1.js';
+import { spotsD1WritesEnabled, getSpotByName, insertSpot } from './_shared/d1.js';
 import { generateSpotName, validateTerrainForSpot, sanitizeCsvField } from './_shared/spots.js';
 
 export async function onRequest({ request, env }) {
@@ -44,7 +44,11 @@ export async function onRequest({ request, env }) {
     return proxyToRender(request, env, '/add');
   }
 
-  if (!spotsD1Enabled(env)) {
+  // 2026-12-21 (ブロッカー②の第一歩): 読み取り（spotsD1Enabled）とは独立に、
+  // D1への書き込みだけを一時停止できるようspotsD1WritesEnabled()を参照する。
+  // 既定（未設定）では常にRenderへプロキシ -- functions/_shared/d1.js の
+  // spotsD1WritesEnabled() のdocstring参照。
+  if (!spotsD1WritesEnabled(env)) {
     return proxyToRender(request, env, '/add');
   }
 

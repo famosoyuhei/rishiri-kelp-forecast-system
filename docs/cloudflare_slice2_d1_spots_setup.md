@@ -130,6 +130,28 @@ Yuheiが実際に実行して形式が異なる場合は、その差分を報告
 - さらにD1バインディング`SPOTS_DB`の有無もチェック（`functions/_shared/d1.js`の`spotsD1Enabled(env)`）
 - どちらか一方でも満たされなければ、Slice 1と同じ`proxyToRender()`にフォールバック
 
+#### 書き込み専用の一時停止フラグ `SPOTS_D1_WRITES_ENABLED`（2026-12-21追加）
+
+**読み取り（`GET /api/spots`・`GET /all_spots_array.js`）とは独立に、D1への
+書き込み（`/add`・`/delete`）だけを一時停止できるフラグ。** 下記「ブロッカー②」
+節で説明する理由により、読み取りだけを先にD1へ移行し、書き込みはRenderの
+CSVパイプライン（4ファイル同期・KML・Google Sheets連携つき）に留める、という
+段階的な移行を可能にするために追加した（`functions/_shared/d1.js`の
+`spotsD1WritesEnabled(env)`）。
+
+- Pagesプロジェクトの環境変数 `SPOTS_D1_WRITES_ENABLED`（文字列`"true"`/未設定）。
+  既定は**未設定＝書き込み停止側**
+- `spotsD1Enabled(env)`がfalse（＝読み取り自体がOFF）の場合は、この変数の値に
+  関わらず常にfalse（`spotsD1WritesEnabled()`の定義上、読み取りが前提条件）
+- `functions/add.js`・`functions/delete.js`はこのフラグだけを参照する。
+  `functions/api/spots.js`・`functions/all_spots_array.js.js`（読み取り系）は
+  従来どおり`spotsD1Enabled(env)`のみを参照し、このフラグの影響を一切受けない
+- **現時点ではこのフラグを本番・プレビューいずれにも設定しない**（`SPOTS_D1_ENABLED`
+  自体が本PR時点でまだ本番OFFのため、書き込み専用フラグを先に検討する段階ではない。
+  将来`SPOTS_D1_ENABLED=true`を本番投入する際、書き込みも同時にD1へ移すか、
+  下記「ブロッカー②」の整合性設計が完成するまで読み取りのみに留めるかは、
+  Yuhei自身が判断する）
+
 ### 実装ファイル
 
 - `functions/_shared/d1.js` — D1アクセスヘルパー（`listSpots`/`getSpotByName`/`insertSpot`/`deleteSpotByName`/`renderSpotsArrayJs`）
@@ -175,8 +197,8 @@ Cloudflareアクセスがないため実機検証していない。プレビュ�
 | 条件 | Render実装 | Workers実装 | 差異 |
 |---|---|---|---|
 | 特別地点保護 | `start.py:3178-3189` | 同じ文言・同じ403 | なし |
-| 記録存在チェック | `_load_records()`→Redis優先（`start.py:3206-3208`） | Upstash REST直読み | Redisエラー時は**フェイルクローズ**（例外が外側catchに伝播し500）— Python側も同条件の try/except を持たないため同じ挙動 |
-| LINE登録チェック | `start.py:3213-3226`、bare except でスキップ | 同じくエラーを飲み込みfalseを返す（**フェイルオープン**、Pythonのコメント「安全側に倒してスキップ」をそのまま踏襲） | なし（意図的に同じ） |
+| 記録存在チェック | `_load_records()`→Redis優先（`start.py:3206-3208`） | Upstash REST直読み | Redisエラー時は**フェイルクローズ**（例外が外側catchに伝播し500）— Python側も同条件の try/except を持たないため同じ挙動。加えて2026-12-21修正（Astraレビュー・ブロッカー①）: gzip展開に失敗した値を無条件に「旧CSV」として信用していたフォールバックに構造検証（`validateLegacyRecordsCsv()`、`RECORD_COLUMNS`の9列ヘッダー＋各行の列数を確認）を追加し、破損データを「記録0件」と誤認しない設計に変更した |
+| LINE登録チェック | `start.py:3213-3226`、bare except でスキップ（**フェイルオープン**、Pythonのコメント「安全側に倒してスキップ」） | 2026-12-21修正（修正2、ユーザー指示によりRenderの挙動から意図的に分岐）: Upstash取得・JSON解析に失敗した場合は例外を投げて外側catchに伝播させ500で削除をブロックする、**フェイルクローズ**に変更した | **意図的な差異** — Render側（`start.py`）は現状フェイルオープンのまま変更していない。この分岐はPython側へは移植しない（別途指示があるまでRender側は現状維持） |
 | 編集ロック（edit_locks、5分間） | `start.py:3237-3256`、ローカルディスクのロックファイル | **未実装** | 下記参照 |
 
 ### edit_locksを実装しなかった理由
@@ -225,6 +247,84 @@ CSVへ反映するまでこのエンドポイント（および1日2回動く
 `.github/workflows/rishiri-sheets-sync.yml`）には現れない。これは放置ではなく、
 明示的に許容する陳腐化ウィンドウとして文書化する。
 
+### ブロッカー②: D1書き込みとRender CSVの整合性（設計メモ、未実装）
+
+> **本節は設計メモであり、実装は行っていない**（2026-12-21のAstraレビュー対応で
+> ユーザーから明示的に指示された範囲）。本節が述べる仕組みはすべて**次段階の
+> タスク**であり、`SPOTS_D1_WRITES_ENABLED`（上記「書き込み専用の一時停止
+> フラグ」節参照）が既定でOFFである限り、本PRはこの問題を一切引き起こさない。
+
+#### 問題
+
+D1（`spots`テーブル）とRenderの`hoshiba_spots.csv`（4ファイル同期・KML再生成・
+Google Sheets連携の正規データ源、`start.py`全体がこのCSVを単一の真実源として
+前提にしている）は**独立したストア**であり、自動的な双方向同期がない。現状唯一の
+同期経路は上記6.の**手動エクスポート手順**（D1→CSV、一方向、Yuheiが手動実行）。
+
+もし`SPOTS_D1_WRITES_ENABLED=true`かつ`SPOTS_D1_ENABLED=true`を本番投入すると、
+D1モードの`/add`・`/delete`がCSV側と無言で乖離し始める:
+
+- D1に追加された地点がCSVに反映されない → KML・Google Sheets・
+  `jobs/compute_forecast.py`の`load_spots()`（CSVを読む、D1を直接読まない）の
+  計算対象から漏れる
+- D1から削除された地点がCSVに残り続ける → 同様に計算・KML・Sheetsに
+  古い地点が残り続ける
+- 手動エクスポート手順を実行するたびに、その時点のD1内容でCSVが**上書き**
+  されるため、実行タイミング次第でCSV側の最新状態（Render側で直接編集された
+  場合など、通常は起こらないはずだが）を失う可能性もゼロではない
+
+この乖離は**読み取り専用のエンドポイント**（`GET /api/spots`・
+`GET /all_spots_array.js`）には影響しない — D1の内容をそのまま正しく返すだけ
+なので、読み取りをD1へ先行移行すること自体に問題はない。これが
+`SPOTS_D1_WRITES_ENABLED`を独立したフラグとして切り出した理由。
+
+#### `/record`（乾燥記録）側の整合性について
+
+本PRのスコープ（地点ストアの`/add`・`/delete`）とは別に、乾燥記録
+（`hoshiba_records.csv`、Upstashの`hoshiba_records:csv`キー）側の整合性も
+将来のD1移行時に同様の問題を抱える可能性がある。ただし記録は地点とは異なる
+ライフサイクルを持つ（地点が存在する限り記録は追記され続ける、地点名が主キー）
+ため、以下は**現時点での暫定的な論点整理**であり、本格的な設計はD1移行の
+次段階で改めて行う:
+
+- 記録もD1化する場合、地点テーブルとの外部キー整合性（D1側で削除された地点の
+  記録をどう扱うか）を新たに設計する必要がある
+- 現状の記録チェック（本PRのFix 1・Fix 2が扱う`functions/_shared/redis.js`の
+  `recordsCsvTextOrThrow`・`isSpotLineSubscribed`）はUpstash Redisを直接読む
+  設計のため、記録データ自体をD1化してもこのチェックロジックとは独立に
+  移行できる可能性がある（要検証、未着手）
+
+#### 想定する恒久対応の方向性（未実装・未着手）
+
+1. D1の`/add`・`/delete`をトリガーに、Cloudflare Pages Functions側から
+   GitHub Actions（`repository_dispatch`等）を叩き、CSV自動エクスポート
+   ワークフローを起動する案 — wranglerの`--json`出力形式が本タスクでは
+   実機未検証（上記3.「未検証事項のまとめ」参照）なため、まず手動手順を
+   安定運用した上で自動化を検討すべき
+2. 逆にCSVを正規データ源のまま維持し、D1を「読み取り専用キャッシュ」と
+   位置づけて、Renderの`/add`・`/delete`成功時にD1へも書き込むミラーリング
+   方式に倒す案 — こちらの方が「CSVが正規」という既存の前提を壊さずに済む
+   ため、設計上はこちらが有力候補だが、Render側（Python）にD1書き込みコードを
+   追加する必要があり、これも別タスクでの実装が必要
+
+#### 切り戻し手順（未実装・設計メモ）
+
+将来`SPOTS_D1_WRITES_ENABLED=true`を本番投入した後に問題が発覚した場合の
+切り戻し手順（これも設計のみ、実装・検証はしていない）:
+
+1. Pagesプロジェクトの環境変数`SPOTS_D1_WRITES_ENABLED`を削除 or `false`相当
+   （未設定）に戻す → 即座に`/add`・`/delete`がRenderへのプロキシに戻る
+   （`spotsD1WritesEnabled(env)`が再びfalseを返すため、コードの再デプロイ不要、
+   環境変数変更のみで即時反映）
+2. この時点でD1と実際のCSVの間に生じた乖離（ステップ1以前にD1へ書き込まれて
+   CSVに未反映の地点追加・削除）を、上記6.の手動エクスポート手順
+   （`wrangler d1 execute` → `scripts/export_d1_to_csv.py`）で解消する
+3. 手動エクスポート実行前に`git diff hoshiba_spots.csv`で差分を必ず目視確認し、
+   意図しない地点の追加・削除が含まれていないことを確認してからコミットする
+4. KML・Google Sheets連携は次回の定期ジョブ実行時に自動的に追いつく
+   （KML: Renderの`sync_all_files_from_csv()`、Sheets:
+   `.github/workflows/rishiri-sheets-sync.yml`の次回実行）
+
 ## 7. Yuheiの手作業手順まとめ
 
 1. Cloudflareダッシュボードで D1データベースを作成
@@ -241,6 +341,13 @@ CSVへ反映するまでこのエンドポイント（および1日2回動く
    （`UPSTASH_REDIS_REST_URL`・`UPSTASH_REDIS_REST_TOKEN`。値はRenderの環境変数と
    同じUpstashプロジェクトのものを使うが、Cloudflare Pages側には別途登録が必要 —
    Renderの環境変数は自動的には共有されない）
+9. **`SPOTS_D1_WRITES_ENABLED`は上記7.で本番`SPOTS_D1_ENABLED=true`を投入した後も
+   引き続き設定しない**（既定で書き込みはRenderのCSVパイプラインに留まる）。
+   上記「ブロッカー②: D1書き込みとRender CSVの整合性（設計メモ、未実装）」節の
+   恒久対応（自動エクスポート or ミラーリング方式のいずれか）が実装・検証される
+   までは、このフラグをONにしないこと。ONにする場合は、D1とCSVの乖離を
+   許容できる運用（手動エクスポート手順を高頻度で回す等）を別途Yuhei自身が
+   決定した上で行う
 
 ## 8. 検証チェックリスト
 
@@ -252,6 +359,14 @@ CSVへ反映するまでこのエンドポイント（および1日2回動く
 - [ ] `GET /api/spots`のD1版とRender版で、同じ334地点の内容が一致すること
 - [ ] `/all_spots_array.js`が実際にFunction経由で動的に生成されていること
       （静的ファイルではなく）を、D1に一時的にテスト地点を追加して確認
+- [ ] `SPOTS_D1_ENABLED=true`かつ`SPOTS_D1_WRITES_ENABLED`未設定のプレビューで、
+      `/add`・`/delete`が（D1ではなく）Renderへプロキシされること
+      （`scripts/test_pages_functions_spots.mjs`の"write-pause default"テストで
+      ローカル検証済み、2026-12-21追加）
+- [ ] 同プレビューで`SPOTS_D1_WRITES_ENABLED=true`も設定した場合に、`/add`→`/delete`の
+      往復がD1に対して正常動作すること
+- [ ] node scripts/test_pages_functions_*.mjs: 新規失敗ゼロ（2026-12-21時点で
+      spots:17件・delete_records_fix:12件・proxy:9件・forecast:11件、全てPASS）
 - [ ] pytest: 新規失敗ゼロ（下記9.参照）
 
 ## 9. pytestベースライン

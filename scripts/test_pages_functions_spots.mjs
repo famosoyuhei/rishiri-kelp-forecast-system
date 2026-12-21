@@ -170,6 +170,42 @@ async function run() {
     });
   }
 
+  // --- 2026-12-21 (ブロッカー②の第一歩修正3): 読み取りフラグだけON、書き込み
+  // フラグが未設定のときは add/delete が常にRenderへプロキシすること ---
+  await withMockFetch(
+    async () => new Response(JSON.stringify({ status: 'success' }), { status: 200 }),
+    async (calls) => {
+      const fakeD1 = makeFakeD1([{ name: 'H_1631_1434', lat: 45.1631035, lon: 141.1434784, town: '利尻町', district: '仙法志', buraku: '御崎' }]);
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1 }; // SPOTS_D1_WRITES_ENABLED not set
+      const request = new Request('https://example.pages.dev/add', {
+        method: 'POST',
+        body: JSON.stringify({ lat: 45.3, lon: 141.3 }),
+      });
+      await addOnRequest({ request, env });
+      check('add.js proxies to Render when SPOTS_D1_ENABLED is on but SPOTS_D1_WRITES_ENABLED is unset (write-pause default)', () => {
+        assert.equal(calls[0].url, 'https://rishiri-kelp-forecast-system.onrender.com/add');
+        assert.equal(fakeD1._rows.size, 1); // D1 untouched
+      });
+    },
+  );
+
+  await withMockFetch(
+    async () => new Response(JSON.stringify({ status: 'success' }), { status: 200 }),
+    async (calls) => {
+      const fakeD1 = makeFakeD1([{ name: 'H_1631_1434', lat: 45.1631035, lon: 141.1434784, town: '利尻町', district: '仙法志', buraku: '御崎' }]);
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1 }; // SPOTS_D1_WRITES_ENABLED not set
+      const request = new Request('https://example.pages.dev/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'H_1631_1434' }),
+      });
+      await deleteOnRequest({ request, env });
+      check('delete.js proxies to Render when SPOTS_D1_ENABLED is on but SPOTS_D1_WRITES_ENABLED is unset (write-pause default)', () => {
+        assert.equal(calls[0].url, 'https://rishiri-kelp-forecast-system.onrender.com/delete');
+        assert.equal(fakeD1._rows.has('H_1631_1434'), true); // D1 untouched
+      });
+    },
+  );
+
   // --- flag-ON: D1-mode behavior against the fake D1 binding ---
   const initialSpots = [
     { name: 'H_1631_1434', lat: 45.1631035, lon: 141.1434784, town: '利尻町', district: '仙法志', buraku: '御崎' },
@@ -201,7 +237,7 @@ async function run() {
 
   {
     const fakeD1 = makeFakeD1(initialSpots);
-    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1 };
+    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1 };
     const request = new Request('https://example.pages.dev/add', {
       method: 'POST',
       body: JSON.stringify({ lat: 45.2, lon: 141.2, town: 't', district: 'd', buraku: 'b' }),
@@ -225,7 +261,7 @@ async function run() {
     // collide with a freshly generated 6-digit name for the "same" spot
     // (it won't: that mismatch IS the discrepancy this slice documents).
     const fakeD1 = makeFakeD1(initialSpots);
-    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1 };
+    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1 };
     const addBody = JSON.stringify({ lat: 45.21, lon: 141.21 });
     const firstResponse = await addOnRequest({
       request: new Request('https://example.pages.dev/add', { method: 'POST', body: addBody }),
@@ -272,6 +308,7 @@ async function run() {
       const fakeD1 = makeFakeD1(initialSpots);
       const env = {
         SPOTS_D1_ENABLED: 'true',
+        SPOTS_D1_WRITES_ENABLED: 'true',
         SPOTS_DB: fakeD1,
         UPSTASH_REDIS_REST_URL: 'https://fake-upstash.example',
         UPSTASH_REDIS_REST_TOKEN: 'fake-token',
@@ -292,7 +329,7 @@ async function run() {
 
   {
     const fakeD1 = makeFakeD1(initialSpots);
-    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1 };
+    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1 };
     const request = new Request('https://example.pages.dev/delete', {
       method: 'POST',
       body: JSON.stringify({ name: 'A_1783_1383' }),
@@ -338,6 +375,7 @@ async function run() {
       const fakeD1 = makeFakeD1(initialSpots);
       const env = {
         SPOTS_D1_ENABLED: 'true',
+        SPOTS_D1_WRITES_ENABLED: 'true',
         SPOTS_DB: fakeD1,
         UPSTASH_REDIS_REST_URL: 'https://fake-upstash.example',
         UPSTASH_REDIS_REST_TOKEN: 'fake-token',

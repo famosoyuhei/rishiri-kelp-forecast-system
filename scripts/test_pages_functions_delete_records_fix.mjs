@@ -52,6 +52,18 @@
 //     (test_5/test_6 below), per this fix's requirement 1. A value that is
 //     neither still throws (fail-closed).
 //
+// Third pass (2026-12-21, Astraレビュー・ブロッカー①修正): the gzip-
+// decompress-failure fallback inside decodeRecordsBlob() used to return the
+// un-gzipped text AS-IS, unvalidated, as "legacy plain CSV" -- so ANY string
+// that merely failed to gzip-decompress (corrupted/truncated gzip bytes
+// included) was silently trusted as confirmed records text. Since garbage
+// text rarely contains an `H_xxxx_xxxx` row, this let deletes through for
+// spots whose records data had simply become corrupted -- backwards from
+// fail-closed. functions/_shared/redis.js's validateLegacyRecordsCsv() now
+// gates that fallback: it must see the exact RECORD_COLUMNS header (and
+// every data row must have the right column count) before the text is
+// trusted; otherwise it throws. test_7 through test_10 below cover this.
+//
 // Run: node scripts/test_pages_functions_delete_records_fix.mjs
 
 import assert from 'node:assert/strict';
@@ -136,6 +148,48 @@ const RAW_BLOB_WITH_RECORD =
 const RAW_BLOB_WITHOUT_OUR_RECORD =
   'H4sIAPY8KGsC/0tJLEnVyUvMTdUpSi0uzSnRKS7JL4hPTiwtTtVJyUyJTymq1EnOz8lJTS7JzM+LL8kEq0zOL0pJTYlPLAHKFRVB5ZLzS/NQBIpSE4vz87iMDIzMdA2AyFDHI94SCMCEztN1PU9bVzzZue95+1IdnZKi0lQdQzMrAwMdHQMdLgAQdFOylwAAAA==';
 
+// ── Astraレビュー・ブロッカー①修正 (2026-12-21) fixtures ──
+//
+// A JSON-wrapped, base64-valid, but TRUNCATED/CORRUPT gzip stream: the
+// first 15 bytes of a real gzip.compress() of a valid records CSV
+// (computed directly with Python's gzip.compress + base64.b64encode in
+// this task's session, then truncated and re-encoded -- not guessed).
+// atob() succeeds (it is valid base64), but DecompressionStream('gzip')
+// genuinely throws on the incomplete deflate stream (confirmed directly
+// in this session with Node's own DecompressionStream before writing this
+// fixture into the test). The resulting raw bytes, if trusted as plain-
+// text CSV without validation, obviously do not match RECORD_COLUMNS --
+// this is the exact "corrupted data treated as confirmed zero records"
+// bug blocker ① targets.
+const JSON_WRAPPED_BROKEN_GZIP = '"H4sIAHYkKWsC/1WKMQoC"';
+
+// A JSON-wrapped EMPTY string. json.dumps('') is the literal two-character
+// JSON string `""`. decodeBase64Gzip('') (atob('') succeeds, yielding 0
+// bytes) throws when DecompressionStream tries to gzip-decompress an empty
+// byte stream, so this also falls into the legacy-plaintext fallback --
+// where validateLegacyRecordsCsv() must now explicitly reject an empty
+// string rather than treating it as some kind of degenerate "valid" CSV.
+const JSON_WRAPPED_EMPTY_STRING = '""';
+
+// A JSON-wrapped string that is plain text with an invalid CSV structure
+// (wrong header entirely) -- not base64 at all (comma/newline are not
+// valid base64 characters, so atob() throws immediately, same as any
+// other non-base64 legacy-plaintext fallback candidate). Exercises
+// validateLegacyRecordsCsv()'s header-mismatch check specifically, as
+// opposed to JSON_WRAPPED_BROKEN_GZIP's "binary noise" case above.
+const JSON_WRAPPED_BAD_CSV_STRUCTURE =
+  JSON.stringify('wrong_header,foo,bar\nnot,a,valid,row,at,all,here,too,many,columns');
+
+// A JSON-wrapped, genuinely valid legacy (pre-2026-09-10, uncompressed)
+// records CSV: the exact RECORD_COLUMNS header with zero data rows. Not
+// base64 either (same reasoning as above), so it also goes through the
+// legacy-plaintext fallback -- but this one must PASS validateLegacyRecordsCsv()
+// and allow the delete, per this fix's explicit requirement that a
+// header-only CSV counts as "confirmed zero records".
+const JSON_WRAPPED_VALID_HEADER_ONLY_CSV = JSON.stringify(
+  'date,name,result,stop_cause,did_dry,collection_time,recorded_at,correction_count,correction_reason\n',
+);
+
 function upstashEnv() {
   return { UPSTASH_REDIS_REST_URL: 'https://fake-upstash.example', UPSTASH_REDIS_REST_TOKEN: 'fake-token' };
 }
@@ -159,7 +213,7 @@ async function run() {
     mockUpstash({ recordsResult: REAL_STORED_RECORDS_VALUE }),
     async () => {
       const fakeD1 = makeFakeD1([SPOT]);
-      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
       const request = new Request('https://example.pages.dev/delete', {
         method: 'POST',
         body: JSON.stringify({ name: 'H_1631_1434' }),
@@ -186,7 +240,7 @@ async function run() {
     mockUpstash({ recordsResult: null }),
     async () => {
       const fakeD1 = makeFakeD1([SPOT]);
-      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
       const request = new Request('https://example.pages.dev/delete', {
         method: 'POST',
         body: JSON.stringify({ name: 'H_1631_1434' }),
@@ -206,7 +260,7 @@ async function run() {
     mockUpstash({ recordsResult: '\u0000not json at all{{{' }),
     async () => {
       const fakeD1 = makeFakeD1([SPOT]);
-      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
       const request = new Request('https://example.pages.dev/delete', {
         method: 'POST',
         body: JSON.stringify({ name: 'H_1631_1434' }),
@@ -224,7 +278,7 @@ async function run() {
   // ── Required test ④: Upstash not configured -> fail-closed, delete blocked ──
   {
     const fakeD1 = makeFakeD1([SPOT]);
-    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1 }; // no UPSTASH_REDIS_REST_URL/TOKEN
+    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1 }; // no UPSTASH_REDIS_REST_URL/TOKEN
     const request = new Request('https://example.pages.dev/delete', {
       method: 'POST',
       body: JSON.stringify({ name: 'H_1631_1434' }),
@@ -246,7 +300,7 @@ async function run() {
     mockUpstash({ recordsResult: RAW_BLOB_WITH_RECORD }),
     async () => {
       const fakeD1 = makeFakeD1([SPOT]);
-      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
       const request = new Request('https://example.pages.dev/delete', {
         method: 'POST',
         body: JSON.stringify({ name: 'H_1631_1434' }),
@@ -268,7 +322,7 @@ async function run() {
     mockUpstash({ recordsResult: RAW_BLOB_WITHOUT_OUR_RECORD }),
     async () => {
       const fakeD1 = makeFakeD1([SPOT]);
-      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
       const request = new Request('https://example.pages.dev/delete', {
         method: 'POST',
         body: JSON.stringify({ name: 'H_1631_1434' }),
@@ -282,6 +336,152 @@ async function run() {
       });
     },
   );
+
+  // ── Astraレビュー・ブロッカー①修正 (2026-12-21): required test (a) --
+  //    JSON-wrapped, base64-valid but truncated/corrupt gzip data must
+  //    NOT be silently trusted as "legacy plain CSV confirming zero
+  //    records" -- it must fail validateLegacyRecordsCsv() and block the
+  //    delete (500), not allow it through. This is the exact bug blocker
+  //    ① reports: before this fix, decodeRecordsBlob() returned this kind
+  //    of binary garbage unchanged, recordsCsvContainsSpot() found no
+  //    `H_xxxx_xxxx` row in it (garbage rarely matches), and the delete
+  //    was wrongly ALLOWED. ──
+  await withMockFetch(
+    mockUpstash({ recordsResult: JSON_WRAPPED_BROKEN_GZIP }),
+    async () => {
+      const fakeD1 = makeFakeD1([SPOT]);
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const request = new Request('https://example.pages.dev/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'H_1631_1434' }),
+      });
+      const response = await deleteOnRequest({ request, env });
+      const body = await response.json();
+      check('test_7_json_wrapped_broken_gzip_fails_closed: corrupted/truncated gzip data must block the delete, not be trusted as confirmed zero records', () => {
+        assert.equal(response.status, 500);
+        assert.equal(body.status, 'error');
+        assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+      });
+    },
+  );
+
+  // ── Required test (b): JSON-wrapped empty string must fail-closed ──
+  await withMockFetch(
+    mockUpstash({ recordsResult: JSON_WRAPPED_EMPTY_STRING }),
+    async () => {
+      const fakeD1 = makeFakeD1([SPOT]);
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const request = new Request('https://example.pages.dev/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'H_1631_1434' }),
+      });
+      const response = await deleteOnRequest({ request, env });
+      const body = await response.json();
+      check('test_8_json_wrapped_empty_string_fails_closed: an empty records string must block the delete, not be treated as zero records', () => {
+        assert.equal(response.status, 500);
+        assert.equal(body.status, 'error');
+        assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+      });
+    },
+  );
+
+  // ── Required test (c): post-fallback CSV structure invalid (wrong
+  //    header entirely) must fail-closed, distinct from test_7's "binary
+  //    noise" case -- this exercises validateLegacyRecordsCsv()'s header
+  //    comparison against RECORD_COLUMNS directly. ──
+  await withMockFetch(
+    mockUpstash({ recordsResult: JSON_WRAPPED_BAD_CSV_STRUCTURE }),
+    async () => {
+      const fakeD1 = makeFakeD1([SPOT]);
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const request = new Request('https://example.pages.dev/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'H_1631_1434' }),
+      });
+      const response = await deleteOnRequest({ request, env });
+      const body = await response.json();
+      check('test_9_fallback_csv_wrong_header_fails_closed: legacy-fallback text with a header that does not match RECORD_COLUMNS must block the delete', () => {
+        assert.equal(response.status, 500);
+        assert.equal(body.status, 'error');
+        assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+      });
+    },
+  );
+
+  // ── Required test (d): a genuinely valid legacy-format CSV (header
+  //    only, zero data rows) must be ACCEPTED as "confirmed zero records"
+  //    and the delete must proceed -- per this fix's explicit requirement
+  //    ("正常なヘッダーだけのCSVは記録0件として許可"). ──
+  await withMockFetch(
+    mockUpstash({ recordsResult: JSON_WRAPPED_VALID_HEADER_ONLY_CSV }),
+    async () => {
+      const fakeD1 = makeFakeD1([SPOT]);
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const request = new Request('https://example.pages.dev/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'H_1631_1434' }),
+      });
+      const response = await deleteOnRequest({ request, env });
+      const body = await response.json();
+      check('test_10_valid_header_only_legacy_csv_allows_delete: a header-only legacy CSV (zero data rows) must count as confirmed zero records and allow the delete', () => {
+        assert.equal(response.status, 207);
+        assert.equal(body.status, 'success');
+        assert.equal(fakeD1._rows.has('H_1631_1434'), false);
+      });
+    },
+  );
+
+  // ── Astraレビュー・修正2 (2026-12-21, fail-closed LINE check) ──
+  //
+  // A genuine Upstash failure while checking line_subscriptions (here: a
+  // value that is not valid JSON) must now block the delete (500), not
+  // silently skip the check and allow the delete through as the old
+  // fail-open behavior did. Uses a records value that by itself would
+  // ALLOW the delete (header-only legacy CSV, same as test_10) so that
+  // the LINE check is unambiguously what causes the 500 here.
+  await withMockFetch(
+    mockUpstash({ recordsResult: JSON_WRAPPED_VALID_HEADER_ONLY_CSV, lineResult: '{not valid json' }),
+    async () => {
+      const fakeD1 = makeFakeD1([SPOT]);
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const request = new Request('https://example.pages.dev/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'H_1631_1434' }),
+      });
+      const response = await deleteOnRequest({ request, env });
+      const body = await response.json();
+      check('test_11_line_check_undecodable_value_fails_closed: an undecodable line_subscriptions value must now block the delete (fail-closed), not silently skip the check', () => {
+        assert.equal(response.status, 500);
+        assert.equal(body.status, 'error');
+        assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+      });
+    },
+  );
+
+  // ── Sanity check: the LINE check's existing happy-path behavior
+  //    (Upstash not configured at all -- distinct from "configured but
+  //    broken" above) is UNCHANGED: still treated as "no subscription",
+  //    not an error, since isSpotLineSubscribed() only fails closed on a
+  //    genuine failure while actually talking to a configured Upstash. ──
+  {
+    const fakeD1 = makeFakeD1([SPOT]);
+    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1 }; // no UPSTASH_* vars at all
+    const request = new Request('https://example.pages.dev/delete', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'H_1631_1434' }),
+    });
+    const response = await deleteOnRequest({ request, env });
+    const body = await response.json();
+    check('test_12_upstash_not_configured_still_blocks_via_records_check_not_line_check: with Upstash fully unconfigured, the records check (not the LINE check) is what blocks the delete (500)', () => {
+      // Matches test_4 above: the RECORDS check (recordsCsvTextOrThrow)
+      // already fails closed when Upstash is not configured at all, so
+      // this is the same observable outcome as test_4 -- confirming the
+      // LINE check's "not configured" short-circuit did not change this.
+      assert.equal(response.status, 500);
+      assert.equal(body.status, 'error');
+      assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+    });
+  }
 
   console.log(`\n${passed} passed, ${failures} failed`);
   if (failures > 0) {

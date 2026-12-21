@@ -23,11 +23,16 @@
 //     check (the records check at start.py:3206-3208 has no try/except of
 //     its own, so an exception there is caught only by delete_spot()'s
 //     outer handler at start.py:3273-3274, which returns 500).
-//   - The LINE-subscription check (isSpotLineSubscribed) swallows all
-//     errors and returns false (no block) on failure, exactly matching
+//   - The LINE-subscription check (isSpotLineSubscribed) used to swallow
+//     all errors and return false (no block) on failure, exactly matching
 //     start.py:3213-3226's own bare try/except (the code's own comment:
 //     "Upstash接続失敗時は安全側に倒してスキップ" -- skip the check, don't
-//     block the delete).
+//     block the delete). 2026-12-21 (Astraレビュー・修正2、ユーザー指示に
+//     より意図的にRenderの挙動から分岐): isSpotLineSubscribed() now THROWS
+//     on a genuine Upstash fetch/parse failure instead of swallowing it, so
+//     it is NOT wrapped in its own try/catch here either -- a failure now
+//     propagates to the outer catch below and returns 500, blocking the
+//     delete, rather than silently allowing it through as before.
 //   - edit_locks (start.py:3237-3256, a local-disk 5-minute lock file) has
 //     NO D1 equivalent in this change. A Cloudflare Pages Function has no
 //     shared local disk across invocations/edge locations to replicate
@@ -44,7 +49,7 @@
 //   - KML regeneration (sync_kml_file(), start.py:503-529's kml branch) is
 //     explicitly NOT performed in D1 mode -- see the PR body.
 import { proxyToRender } from './_shared/proxy.js';
-import { spotsD1Enabled, getSpotByName, deleteSpotByName } from './_shared/d1.js';
+import { spotsD1WritesEnabled, getSpotByName, deleteSpotByName } from './_shared/d1.js';
 import { PROTECTED_SPOT_NAMES } from './_shared/spots.js';
 import { isSpotLineSubscribed, recordsCsvTextOrThrow, recordsCsvContainsSpot } from './_shared/redis.js';
 
@@ -59,7 +64,11 @@ export async function onRequest({ request, env }) {
     return proxyToRender(request, env, '/delete');
   }
 
-  if (!spotsD1Enabled(env)) {
+  // 2026-12-21 (ブロッカー②の第一歩): 読み取り（spotsD1Enabled）とは独立に、
+  // D1への書き込みだけを一時停止できるようspotsD1WritesEnabled()を参照する。
+  // 既定（未設定）では常にRenderへプロキシ -- functions/_shared/d1.js の
+  // spotsD1WritesEnabled() のdocstring参照。
+  if (!spotsD1WritesEnabled(env)) {
     return proxyToRender(request, env, '/delete');
   }
 
@@ -97,8 +106,10 @@ export async function onRequest({ request, env }) {
       blockReasons.push('乾燥記録がある');
     }
 
-    // 制限3 (LINE) -- isSpotLineSubscribed() swallows its own errors
-    // (fail-open), matching start.py:3213-3226.
+    // 制限3 (LINE) -- 2026-12-21修正2: isSpotLineSubscribed() is no longer
+    // fail-open; a genuine Upstash failure now throws and propagates to the
+    // outer catch (500), blocking the delete. Not wrapped in its own
+    // try/catch here, same treatment as the records check above.
     if (await isSpotLineSubscribed(env, name)) {
       blockReasons.push('LINE通知に登録しているユーザーがいる');
     }

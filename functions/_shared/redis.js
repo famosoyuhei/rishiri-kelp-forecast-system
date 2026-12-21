@@ -54,34 +54,41 @@ async function upstashGetRaw(env, key, { timeoutMs } = {}) {
  * start.py's delete_spot() (start.py:3212-3226): is any enabled LINE
  * subscription registered for this spot (by name or by nickname)?
  *
- * Mirrors the Python code's own fail-open behavior EXACTLY: start.py:3213's
- * `try: ... except Exception: pass` means an Upstash outage or parse error
- * silently SKIPS this check rather than blocking the delete (comment at
- * start.py:3225-3226, "Upstash接続失敗時は安全側に倒してスキップ" -- the
- * project's own stated choice, not something this port should "improve" on
- * by making it fail-closed instead). Returns false (no block) on any
- * failure or when Upstash is not configured.
+ * 2026-12-21 fix (Astraレビュー・ブロッカー②に向けた任意修正、ユーザー
+ * 指示により今回同時実施): start.py:3213's own `try: ... except Exception:
+ * pass` (comment at start.py:3225-3226, "Upstash接続失敗時は安全側に倒し
+ * てスキップ") deliberately fails OPEN -- an Upstash outage or parse error
+ * silently SKIPS this check rather than blocking the delete. The PREVIOUS
+ * version of this function mirrored that exactly. This fix DELIBERATELY
+ * DIVERGES from that documented Render-side design, at the user's explicit
+ * request: a fetch or JSON-parse failure here now THROWS instead of
+ * swallowing the error, so functions/delete.js's outer catch blocks the
+ * delete (HTTP 500) rather than silently letting it proceed as if no LINE
+ * subscription existed. `upstashConfigured(env)` being false is still NOT
+ * an error on its own (same as before) -- that is an intentional "Upstash
+ * not registered for this Pages deployment yet" state, not a runtime
+ * failure, and this check alone does not require Upstash to be configured
+ * (unlike recordsCsvTextOrThrow(), which does). Only a GENUINE failure
+ * while actually talking to a configured Upstash -- a non-2xx response, a
+ * network error, or a line_subscriptions value that is not valid JSON --
+ * now blocks the delete.
  */
 export async function isSpotLineSubscribed(env, name) {
   if (!upstashConfigured(env)) return false;
-  try {
-    const raw = await upstashGetRaw(env, LINE_SUBSCRIPTIONS_KEY);
-    if (!raw) return false;
-    const subs = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    for (const sub of Object.values(subs || {})) {
-      if (!sub || !sub.notify_enabled) continue;
-      const registered = Array.isArray(sub.spots) ? sub.spots : [];
-      const nicknames = sub.spot_nicknames && typeof sub.spot_nicknames === 'object'
-        ? Object.values(sub.spot_nicknames)
-        : [];
-      if (registered.includes(name) || nicknames.includes(name)) {
-        return true;
-      }
+  const raw = await upstashGetRaw(env, LINE_SUBSCRIPTIONS_KEY);
+  if (!raw) return false;
+  const subs = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  for (const sub of Object.values(subs || {})) {
+    if (!sub || !sub.notify_enabled) continue;
+    const registered = Array.isArray(sub.spots) ? sub.spots : [];
+    const nicknames = sub.spot_nicknames && typeof sub.spot_nicknames === 'object'
+      ? Object.values(sub.spot_nicknames)
+      : [];
+    if (registered.includes(name) || nicknames.includes(name)) {
+      return true;
     }
-    return false;
-  } catch (_err) {
-    return false;
   }
+  return false;
 }
 
 /**
@@ -126,16 +133,23 @@ export async function isSpotLineSubscribed(env, name) {
  * this call in its own try/catch by design) fails CLOSED: the delete is
  * blocked with a 500, not silently allowed.
  *
- * A gzip-decompress failure AFTER a successful JSON-unwrap is still treated
- * as the known pre-2026-09-10 legacy uncompressed format and returned
- * as-is (matching _redis_blob_decode()'s own fallback exactly) -- that is a
- * real, documented historical format for the JSON-wrapped shape. There is
- * no equivalent "uncompressed but still a bare blob" legacy format, so a
- * decode failure in the raw-blob branch is NOT given the same plain-text
- * fallback -- it throws instead, consistent with this fix's broader
- * fail-closed direction (2026-12-20, second pass): only a value that
- * actually decodes to something, by one of the two supported shapes, is
- * trusted as real records data.
+ * A gzip-decompress failure AFTER a successful JSON-unwrap is still
+ * CONSIDERED for the known pre-2026-09-10 legacy uncompressed format
+ * (matching _redis_blob_decode()'s own fallback intent) -- that is a real,
+ * documented historical format for the JSON-wrapped shape. But (2026-12-21,
+ * Astraレビュー・ブロッカー① fix) it is no longer returned as-is
+ * unconditionally: it must first pass validateLegacyRecordsCsv() below,
+ * which checks the exact RECORD_COLUMNS header and every data row's column
+ * count, and throws otherwise. A string that merely fails to gzip-decompress
+ * is not automatically real CSV -- it could just as easily be corrupted or
+ * truncated gzip data, which must NOT be silently treated as "confirmed
+ * records text" (see validateLegacyRecordsCsv()'s own docstring for the
+ * exact failure mode this closes). There is no equivalent "uncompressed but
+ * still a bare blob" legacy format, so a decode failure in the raw-blob
+ * branch is NOT given this fallback at all -- it throws instead, consistent
+ * with this fix's broader fail-closed direction (2026-12-20/21): only a
+ * value that actually decodes to something AND structurally looks like real
+ * records CSV is trusted as real records data.
  */
 async function decodeBase64Gzip(base64Text) {
   const binary = atob(base64Text);
@@ -145,6 +159,64 @@ async function decodeBase64Gzip(base64Text) {
   const stream = new Blob([bytes]).stream().pipeThrough(ds);
   const decompressed = await new Response(stream).arrayBuffer();
   return new TextDecoder('utf-8').decode(decompressed);
+}
+
+// RECORD_COLUMNS, start.py:3339-3340's exact 9-column header, in order.
+// "name" is index 1 ("date" is index 0) -- confirmed by direct read of
+// start.py; matches RECORDS_NAME_COLUMN_INDEX below.
+const RECORD_COLUMNS = [
+  'date', 'name', 'result', 'stop_cause', 'did_dry',
+  'collection_time', 'recorded_at', 'correction_count', 'correction_reason',
+];
+
+/**
+ * Validates that `text` is structurally a legacy (pre-2026-09-10,
+ * uncompressed) hoshiba_records.csv blob: an exact RECORD_COLUMNS header
+ * row, followed by zero or more data rows each having exactly
+ * RECORD_COLUMNS.length fields. Returns `text` unchanged on success;
+ * THROWS on any structural problem -- empty string, missing/wrong header,
+ * or any data row with the wrong column count.
+ *
+ * 2026-12-21 fix (Astraレビュー・ブロッカー①): decodeRecordsBlob()'s
+ * gzip-decompress-failure fallback below used to return the un-gzipped
+ * text AS-IS, with no validation at all, as "legacy plain CSV". That meant
+ * ANY string that merely failed to gzip-decompress -- including genuinely
+ * corrupted or truncated gzip data that is not valid CSV at all -- was
+ * silently trusted as confirmed records text. Garbage text is very
+ * unlikely to contain any `H_xxxx_xxxx` row, so recordsCsvContainsSpot()
+ * would then report "no record found for this spot" and let a delete
+ * through -- exactly backwards for corrupted data, which should block the
+ * delete (fail-closed), not permit it. This validator is now required
+ * before that fallback value is trusted, so only text with the genuine
+ * RECORD_COLUMNS CSV shape is accepted as real legacy records data;
+ * anything else throws and propagates to functions/delete.js's outer
+ * catch (HTTP 500), blocking the delete.
+ *
+ * A CSV with only the header row (zero data rows) is explicitly VALID --
+ * it means "the records file exists but has zero entries", not
+ * "corrupted" -- per this fix's completion requirement ("正常なヘッダー
+ * だけのCSVは記録0件として許可").
+ */
+function validateLegacyRecordsCsv(text) {
+  if (typeof text !== 'string' || text.length === 0) {
+    throw new Error('records CSV text is empty');
+  }
+  const lines = text.split(/\r\n|\n/);
+  const header = parseCsvLine(lines[0]);
+  const headerValid = header.length === RECORD_COLUMNS.length
+    && RECORD_COLUMNS.every((col, i) => header[i] === col);
+  if (!headerValid) {
+    throw new Error(`records CSV header does not match RECORD_COLUMNS (got: ${JSON.stringify(header)})`);
+  }
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line) continue; // tolerate a single trailing blank line from a final newline
+    const fields = parseCsvLine(line);
+    if (fields.length !== RECORD_COLUMNS.length) {
+      throw new Error(`records CSV row ${i} has ${fields.length} fields, expected ${RECORD_COLUMNS.length}`);
+    }
+  }
+  return text;
 }
 
 async function decodeRecordsBlob(raw) {
@@ -165,9 +237,11 @@ async function decodeRecordsBlob(raw) {
     } catch (_err) {
       // Pre-2026-09-10 records were saved uncompressed -- still json.dumps()-
       // wrapped, since they also went through _obs_redis_set(), just not
-      // gzip-compressed. Matches _redis_blob_decode()'s own fallback exactly:
-      // this is a known legacy format, not a failure.
-      return unwrapped;
+      // gzip-compressed. Matches _redis_blob_decode()'s own fallback intent,
+      // but (2026-12-21, blocker ①) the un-gzipped text must now actually
+      // PASS validateLegacyRecordsCsv() to be trusted as that legacy format
+      // -- a gzip failure alone no longer buys an unvalidated free pass.
+      return validateLegacyRecordsCsv(unwrapped);
     }
   }
 
