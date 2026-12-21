@@ -170,6 +170,84 @@ async function run() {
     });
   }
 
+  // --- 2026-12-21 (ブロッカー②の第一歩修正3): 読み取りフラグ(SPOTS_D1_ENABLED)
+  // はON、書き込みフラグ(SPOTS_D1_WRITES_ENABLED)が未設定のときは、add/delete は
+  // Renderへプロキシせず503を直接返すこと（通常のSlice 1フォールバックと区別する） ---
+  await withMockFetch(
+    async () => new Response(JSON.stringify({ status: 'success' }), { status: 200 }),
+    async (calls) => {
+      const fakeD1 = makeFakeD1([{ name: 'H_1631_1434', lat: 45.1631035, lon: 141.1434784, town: '利尻町', district: '仙法志', buraku: '御崎' }]);
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1 }; // SPOTS_D1_WRITES_ENABLED not set
+      const request = new Request('https://example.pages.dev/add', {
+        method: 'POST',
+        body: JSON.stringify({ lat: 45.3, lon: 141.3 }),
+      });
+      const response = await addOnRequest({ request, env });
+      const body = await response.json();
+      check('add.js returns 503 (not a Render proxy) when SPOTS_D1_ENABLED is on but SPOTS_D1_WRITES_ENABLED is unset (write-pause default)', () => {
+        assert.equal(response.status, 503);
+        assert.equal(body.restriction_type, 'd1_writes_paused');
+        assert.equal(calls.length, 0); // no outbound fetch to Render at all
+        assert.equal(fakeD1._rows.size, 1); // D1 untouched
+      });
+    },
+  );
+
+  await withMockFetch(
+    async () => new Response(JSON.stringify({ status: 'success' }), { status: 200 }),
+    async (calls) => {
+      const fakeD1 = makeFakeD1([{ name: 'H_1631_1434', lat: 45.1631035, lon: 141.1434784, town: '利尻町', district: '仙法志', buraku: '御崎' }]);
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1 }; // SPOTS_D1_WRITES_ENABLED not set
+      const request = new Request('https://example.pages.dev/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'H_1631_1434' }),
+      });
+      const response = await deleteOnRequest({ request, env });
+      const body = await response.json();
+      check('delete.js returns 503 (not a Render proxy) when SPOTS_D1_ENABLED is on but SPOTS_D1_WRITES_ENABLED is unset (write-pause default)', () => {
+        assert.equal(response.status, 503);
+        assert.equal(body.restriction_type, 'd1_writes_paused');
+        assert.equal(calls.length, 0); // no outbound fetch to Render at all
+        assert.equal(fakeD1._rows.has('H_1631_1434'), true); // D1 untouched
+      });
+    },
+  );
+
+  // --- Complementary: when SPOTS_D1_ENABLED itself is off (reads off entirely),
+  // add/delete must still silently proxy to Render as before (Slice 1 fallback),
+  // not return 503 ---
+  await withMockFetch(
+    async () => new Response(JSON.stringify({ status: 'success' }), { status: 200 }),
+    async (calls) => {
+      const env = {}; // SPOTS_D1_ENABLED not set at all, no SPOTS_DB binding
+      const request = new Request('https://example.pages.dev/add', {
+        method: 'POST',
+        body: JSON.stringify({ lat: 45.3, lon: 141.3 }),
+      });
+      const response = await addOnRequest({ request, env });
+      check('add.js still proxies to Render (200, not 503) when SPOTS_D1_ENABLED is off entirely', () => {
+        assert.equal(calls[0].url, 'https://rishiri-kelp-forecast-system.onrender.com/add');
+        assert.equal(response.status, 200);
+      });
+    },
+  );
+
+  await withMockFetch(
+    async () => new Response(JSON.stringify({ status: 'success' }), { status: 200 }),
+    async (calls) => {
+      const env = {}; // SPOTS_D1_ENABLED not set at all, no SPOTS_DB binding
+      const request = new Request('https://example.pages.dev/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'H_1631_1434' }),
+      });
+      const response = await deleteOnRequest({ request, env });
+      check('delete.js still proxies to Render (200, not 503) when SPOTS_D1_ENABLED is off entirely', () => {
+        assert.equal(calls[0].url, 'https://rishiri-kelp-forecast-system.onrender.com/delete');
+        assert.equal(response.status, 200);
+      });
+    },
+  );
+
   // --- flag-ON: D1-mode behavior against the fake D1 binding ---
   const initialSpots = [
     { name: 'H_1631_1434', lat: 45.1631035, lon: 141.1434784, town: '利尻町', district: '仙法志', buraku: '御崎' },
@@ -201,7 +279,7 @@ async function run() {
 
   {
     const fakeD1 = makeFakeD1(initialSpots);
-    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1 };
+    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1 };
     const request = new Request('https://example.pages.dev/add', {
       method: 'POST',
       body: JSON.stringify({ lat: 45.2, lon: 141.2, town: 't', district: 'd', buraku: 'b' }),
@@ -225,7 +303,7 @@ async function run() {
     // collide with a freshly generated 6-digit name for the "same" spot
     // (it won't: that mismatch IS the discrepancy this slice documents).
     const fakeD1 = makeFakeD1(initialSpots);
-    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1 };
+    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1 };
     const addBody = JSON.stringify({ lat: 45.21, lon: 141.21 });
     const firstResponse = await addOnRequest({
       request: new Request('https://example.pages.dev/add', { method: 'POST', body: addBody }),
@@ -247,11 +325,32 @@ async function run() {
   }
 
   await withMockFetch(
-    async () => ({ ok: true, json: async () => ({ result: null }) }), // no line_subscriptions, no records key
+    async (url) => {
+      if (String(url).includes('/get/hoshiba_records%3Acsv')) {
+        // 2026-12-20 second-pass fix: a missing records key no longer
+        // counts as confirmed "zero records" (this Worker has no local-disk
+        // fallback to corroborate an absent key, unlike start.py's
+        // _load_records()) -- recordsCsvTextOrThrow() now THROWS on a null
+        // GET result instead of returning null. So this "unblocked delete"
+        // fixture must supply an actually-decodable, header-only CSV blob
+        // (JSON-string-wrapped, matching real Upstash storage) rather than
+        // relying on a missing key, to exercise the genuine "confirmed no
+        // records" path. gzip+base64 of just the CSV header row, then
+        // json.dumps()'d, computed via Python in this task's session.
+        return {
+          ok: true,
+          json: async () => ({
+            result: '"H4sIADM9KGsC/1XKMQ6AQAgF0d6zcCdC4BebrGCALfb2GmNjO29MGuRyghK1ZlN1XKyyCmTD2HKTxpzQHuHc4z010mAs/VjmZxrLfyEhFX7c67TDwmMAAAA="',
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({ result: null }) }; // no line_subscriptions
+    },
     async () => {
       const fakeD1 = makeFakeD1(initialSpots);
       const env = {
         SPOTS_D1_ENABLED: 'true',
+        SPOTS_D1_WRITES_ENABLED: 'true',
         SPOTS_DB: fakeD1,
         UPSTASH_REDIS_REST_URL: 'https://fake-upstash.example',
         UPSTASH_REDIS_REST_TOKEN: 'fake-token',
@@ -272,7 +371,7 @@ async function run() {
 
   {
     const fakeD1 = makeFakeD1(initialSpots);
-    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_DB: fakeD1 };
+    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1 };
     const request = new Request('https://example.pages.dev/delete', {
       method: 'POST',
       body: JSON.stringify({ name: 'A_1783_1383' }),
@@ -289,12 +388,26 @@ async function run() {
   await withMockFetch(
     async (url) => {
       if (String(url).includes('/get/hoshiba_records%3Acsv')) {
-        // gzip+base64 of "date,name,result,stop_cause,did_dry,collection_time,recorded_at,correction_count,correction_reason\n2026-06-01,H_1631_1434,完全乾燥,,true,16:00,,0,\n"
+        // 2026-12-20 fix: this used to be the BARE gzip+base64 blob (no
+        // surrounding JSON-string quoting), which is NOT what start.py's
+        // _obs_redis_set() actually stores at this key (it always
+        // json.dumps()'s its `data` argument before SET, even when `data`
+        // is already a string) -- see functions/_shared/redis.js's
+        // decodeRecordsBlob() docstring for the full explanation. With the
+        // old bare fixture, this test kept passing even while the real
+        // records check was silently broken against production's actual
+        // storage format (the bug fixed 2026-12-20, confirmed via
+        // scripts/test_pages_functions_delete_records_fix.mjs's
+        // test_1_reproduces_against_real_stored_format). Now JSON-string-
+        // wrapped (quotes included), matching real Upstash storage exactly
+        // -- gzip+base64 of "date,name,result,stop_cause,did_dry,collection_time,recorded_at,correction_count,correction_reason\n2026-06-01,H_1631_1434,完全乾燥,,true,16:00,,0,\n",
+        // then JSON.stringify()'d, computed via Python's own
+        // _redis_blob_encode() + json.dumps() in this task's session.
         return {
           ok: true,
           json: async () => ({
             result:
-              'H4sIABqRHmsC/1WKMQoCMRBF+z3LF5LdJYUn8BYhJFMEYkYmk8IDiI3XEKzsbTyNi9dwERvhVe+9FJRQw54g1HpRNOWDj6E3QsrJJzkicikUNXP1mr9nZEmUfNC1ifxa5F7/hFBoXIfRjG5jVix23rrJejtPM5b7ZTndXo/n+3wFVDrBuq0xgMHwAUX5DpuXAAAA',
+              '"H4sIABqRHmsC/1WKMQoCMRBF+z3LF5LdJYUn8BYhJFMEYkYmk8IDiI3XEKzsbTyNi9dwERvhVe+9FJRQw54g1HpRNOWDj6E3QsrJJzkicikUNXP1mr9nZEmUfNC1ifxa5F7/hFBoXIfRjG5jVix23rrJejtPM5b7ZTndXo/n+3wFVDrBuq0xgMHwAUX5DpuXAAAA"',
           }),
         };
       }
@@ -304,6 +417,7 @@ async function run() {
       const fakeD1 = makeFakeD1(initialSpots);
       const env = {
         SPOTS_D1_ENABLED: 'true',
+        SPOTS_D1_WRITES_ENABLED: 'true',
         SPOTS_DB: fakeD1,
         UPSTASH_REDIS_REST_URL: 'https://fake-upstash.example',
         UPSTASH_REDIS_REST_TOKEN: 'fake-token',

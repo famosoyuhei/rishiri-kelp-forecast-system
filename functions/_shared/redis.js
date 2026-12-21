@@ -29,7 +29,7 @@ async function upstashGetRaw(env, key, { timeoutMs } = {}) {
   let timer;
   // timeoutMs is optional and defaults to unset (no AbortController, same
   // behavior as before this parameter existed) -- isSpotLineSubscribed()
-  // and recordsCsvTextOrNull() below call this with no third argument, so
+  // and recordsCsvTextOrThrow() below call this with no third argument, so
   // this change is a pure addition for readForecastCutoverCache()'s benefit
   // (Cloudflare Slice 3), not a behavior change for the existing callers.
   if (timeoutMs) {
@@ -43,7 +43,25 @@ async function upstashGetRaw(env, key, { timeoutMs } = {}) {
       throw new Error(`Upstash GET ${key} -> HTTP ${resp.status}`);
     }
     const body = await resp.json();
-    return body && Object.prototype.hasOwnProperty.call(body, 'result') ? body.result : null;
+    // 2026-12-21 fix (Astraレビュー・修正2): Upstash's REST API always
+    // returns a `result` field -- `{"result": null}` is its OWN, legitimate
+    // representation of "key does not exist" (confirmed against Upstash's
+    // documented REST contract; it never omits the field for a missing
+    // key). The PREVIOUS version of this line collapsed that genuine
+    // `result: null` and a `result` field that is MISSING ENTIRELY (a
+    // malformed/unexpected response shape -- not real Upstash behavior, but
+    // also not something a caller should silently treat as "key not
+    // found") into the exact same JS `null`, so no caller could ever tell
+    // the two apart. A response with no `result` field at all now THROWS
+    // here instead, so it propagates as a genuine failure (functions using
+    // this -- isSpotLineSubscribed(), recordsCsvTextOrThrow() via
+    // decodeRecordsBlob(), readForecastCutoverCache() -- all fail-closed or
+    // report an error reason on it). An explicit `result: null` still
+    // returns `null`, unchanged from before.
+    if (!body || typeof body !== 'object' || !Object.prototype.hasOwnProperty.call(body, 'result')) {
+      throw new Error(`Upstash GET ${key} -> malformed response (missing "result" field)`);
+    }
+    return body.result;
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -54,54 +72,348 @@ async function upstashGetRaw(env, key, { timeoutMs } = {}) {
  * start.py's delete_spot() (start.py:3212-3226): is any enabled LINE
  * subscription registered for this spot (by name or by nickname)?
  *
- * Mirrors the Python code's own fail-open behavior EXACTLY: start.py:3213's
- * `try: ... except Exception: pass` means an Upstash outage or parse error
- * silently SKIPS this check rather than blocking the delete (comment at
- * start.py:3225-3226, "Upstash接続失敗時は安全側に倒してスキップ" -- the
- * project's own stated choice, not something this port should "improve" on
- * by making it fail-closed instead). Returns false (no block) on any
- * failure or when Upstash is not configured.
+ * 2026-12-21 fix (Astraレビュー・ブロッカー②に向けた任意修正、ユーザー
+ * 指示により今回同時実施): start.py:3213's own `try: ... except Exception:
+ * pass` (comment at start.py:3225-3226, "Upstash接続失敗時は安全側に倒し
+ * てスキップ") deliberately fails OPEN -- an Upstash outage or parse error
+ * silently SKIPS this check rather than blocking the delete. The PREVIOUS
+ * version of this function mirrored that exactly. This fix DELIBERATELY
+ * DIVERGES from that documented Render-side design, at the user's explicit
+ * request: a fetch or JSON-parse failure here now THROWS instead of
+ * swallowing the error, so functions/delete.js's outer catch blocks the
+ * delete (HTTP 500) rather than silently letting it proceed as if no LINE
+ * subscription existed. `upstashConfigured(env)` being false is still NOT
+ * an error on its own (same as before) -- that is an intentional "Upstash
+ * not registered for this Pages deployment yet" state, not a runtime
+ * failure, and this check alone does not require Upstash to be configured
+ * (unlike recordsCsvTextOrThrow(), which does). Only a GENUINE failure
+ * while actually talking to a configured Upstash -- a non-2xx response, a
+ * missing `result` field (now thrown by upstashGetRaw() itself), a
+ * line_subscriptions value that is not valid JSON, or (2026-12-21修正2)
+ * a value that decodes to something other than a plain object (a bare
+ * string/number/array/boolean, OR a "double-JSON-encoded" value: the
+ * stored value was itself a JSON string containing ANOTHER JSON string,
+ * so after this function's one JSON.parse() the result is still a string,
+ * not the expected dict) or whose `spots`/`spot_nicknames` field is
+ * present but has the wrong type -- now blocks the delete. `raw === null`
+ * is Upstash's OWN legitimate "key does not exist" representation (see
+ * upstashGetRaw()'s updated docstring) and is NOT an error: it still means
+ * "no subscriptions recorded", not "subscribed".
+ *
+ * PREVIOUSLY, a malformed (non-array) `sub.spots` was silently coerced to
+ * an empty array (`Array.isArray(sub.spots) ? sub.spots : []`), which
+ * quietly treated "this subscription's spots field is corrupted" the same
+ * as "this subscription has no spots" -- exactly backwards for corrupted
+ * data, which should block the delete (fail-closed), not silently let it
+ * through. `spot_nicknames` is hardened the same way, for consistency.
+ *
+ * (2026-12-21, 再々レビュー修正2) Further hardened per follow-up instruction:
+ * - A registrant VALUE that is not an object at all (a bare string, number,
+ *   or array) now THROWS instead of being silently `continue`'d past.
+ *   `sub === null || sub === undefined` is still tolerated as a benign
+ *   "no entry" (note `typeof null === 'object'` in JS, so the old
+ *   `!sub || typeof sub !== 'object'` combination happened to catch null
+ *   via the `!sub` half -- but an array is both truthy AND
+ *   `typeof [] === 'object'`, so it used to slip through to the
+ *   `notify_enabled` check entirely unflagged; it is now explicitly
+ *   rejected alongside strings/numbers).
+ * - Each ELEMENT of `sub.spots` (not just the array itself) must be a
+ *   string, or this throws.
+ * - Each VALUE of `sub.spot_nicknames` (not just the object itself) must be
+ *   a string, or this throws.
  */
 export async function isSpotLineSubscribed(env, name) {
   if (!upstashConfigured(env)) return false;
-  try {
-    const raw = await upstashGetRaw(env, LINE_SUBSCRIPTIONS_KEY);
-    if (!raw) return false;
-    const subs = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    for (const sub of Object.values(subs || {})) {
-      if (!sub || !sub.notify_enabled) continue;
-      const registered = Array.isArray(sub.spots) ? sub.spots : [];
-      const nicknames = sub.spot_nicknames && typeof sub.spot_nicknames === 'object'
-        ? Object.values(sub.spot_nicknames)
-        : [];
-      if (registered.includes(name) || nicknames.includes(name)) {
-        return true;
+  const raw = await upstashGetRaw(env, LINE_SUBSCRIPTIONS_KEY);
+  // raw === null is Upstash's own legitimate representation of "key does
+  // not exist" -- a genuinely missing "result" field is now caught earlier,
+  // inside upstashGetRaw() itself, as a malformed response, and throws there.
+  if (raw === null) return false;
+
+  const subs = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  if (!subs || typeof subs !== 'object' || Array.isArray(subs)) {
+    throw new Error(
+      `line_subscriptions value did not decode to an object (got ${Array.isArray(subs) ? 'array' : typeof subs})`,
+    );
+  }
+
+  for (const sub of Object.values(subs)) {
+    // A benign "no entry" -- tolerated, same as before.
+    if (sub === null || sub === undefined) continue;
+    if (typeof sub !== 'object' || Array.isArray(sub)) {
+      throw new Error(`line_subscriptions registrant value is not an object (got ${Array.isArray(sub) ? 'array' : typeof sub})`);
+    }
+    if (!sub.notify_enabled) continue;
+    if (sub.spots !== undefined && sub.spots !== null && !Array.isArray(sub.spots)) {
+      throw new Error(`line_subscriptions entry's "spots" field is not an array (got ${typeof sub.spots})`);
+    }
+    if (Array.isArray(sub.spots)) {
+      for (const spot of sub.spots) {
+        if (typeof spot !== 'string') {
+          throw new Error(`line_subscriptions entry's "spots" array contains a non-string element (got ${typeof spot})`);
+        }
       }
     }
-    return false;
-  } catch (_err) {
-    return false;
+    if (
+      sub.spot_nicknames !== undefined
+      && sub.spot_nicknames !== null
+      && (typeof sub.spot_nicknames !== 'object' || Array.isArray(sub.spot_nicknames))
+    ) {
+      throw new Error(`line_subscriptions entry's "spot_nicknames" field is not an object (got ${typeof sub.spot_nicknames})`);
+    }
+    if (sub.spot_nicknames && typeof sub.spot_nicknames === 'object') {
+      for (const nickname of Object.values(sub.spot_nicknames)) {
+        if (typeof nickname !== 'string') {
+          throw new Error(`line_subscriptions entry's "spot_nicknames" object contains a non-string value (got ${typeof nickname})`);
+        }
+      }
+    }
+    const registered = Array.isArray(sub.spots) ? sub.spots : [];
+    const nicknames = sub.spot_nicknames && typeof sub.spot_nicknames === 'object'
+      ? Object.values(sub.spot_nicknames)
+      : [];
+    if (registered.includes(name) || nicknames.includes(name)) {
+      return true;
+    }
   }
+  return false;
 }
 
 /**
- * gzip+base64 decode, mirroring start.py's _redis_blob_decode()
- * (start.py:3306-3315) exactly, including its backward-compat fallback:
- * if the value doesn't decode as gzip+base64 (pre-2026-09-10 records, saved
- * as a plain uncompressed CSV string), return it unchanged.
+ * Decodes the raw string value Upstash GET returns for hoshiba_records:csv
+ * into CSV text, or THROWS if the value cannot be confidently interpreted.
+ *
+ * 2026-12-20 fix: start.py's _obs_redis_set() (start.py:4674-4691) ALWAYS
+ * calls json.dumps(data) before SET, even when `data` is already a string
+ * (the gzip+base64 blob _redis_blob_encode() produces for this key). So the
+ * value actually held at this Redis key is a JSON-ENCODED STRING -- e.g.
+ * the literal bytes `"H4sI...=="`, quotes included -- not the bare base64
+ * text. start.py's own read side, _obs_redis_get() (start.py:4656-4669),
+ * does `json.loads(result)` BEFORE handing the value to
+ * _redis_blob_decode() (start.py:3306-3315) -- confirmed at the call site
+ * in _records_redis_restore(): `raw = _obs_redis_get(...)` then
+ * `csv_str = _redis_blob_decode(raw)`, i.e. the JSON-unwrap already
+ * happened, so _redis_blob_decode() only ever sees the bare base64 string.
+ *
+ * The PREVIOUS version of this function skipped that JSON-unwrap step and
+ * called atob() directly on the raw (still JSON-quoted) Upstash value. That
+ * is not valid base64, atob() threw, and the old catch block silently
+ * treated the quoted blob as "legacy uncompressed plain-text CSV" (this
+ * function's own back-compat fallback for pre-2026-09-10 data) -- which
+ * obviously contains no `H_xxxx_xxxx` rows, so recordsCsvContainsSpot()
+ * always returned false regardless of whether the spot actually had
+ * records. PR #40 (2026-12-14) investigated this exact claim and concluded
+ * "does not reproduce", but that verification fed this function a BARE
+ * (un-json.dumps'd) blob, which is not what Render actually stores; see
+ * scripts/test_pages_functions_delete_records_fix.mjs's
+ * test_1_reproduces_against_real_stored_format, which reproduces the bug
+ * against the real format and was confirmed failing against the unfixed
+ * version of this function before this fix was written.
+ *
+ * Unlike the old version, a JSON-unwrap failure here is NOT silently treated
+ * as "legacy plain CSV" against the quoted garbage -- it is instead retried
+ * as a RAW (not JSON-wrapped) base64+gzip blob, per this fix's requirement
+ * that both storage shapes be supported (JSON-string-wrapped, Render's
+ * actual current format, and a bare/raw blob, for any writer that stores
+ * the value without _obs_redis_set()'s json.dumps() wrapping). If that raw
+ * attempt also fails to decode, this throws, so that
+ * recordsCsvTextOrThrow()'s caller (functions/delete.js, which does not wrap
+ * this call in its own try/catch by design) fails CLOSED: the delete is
+ * blocked with a 500, not silently allowed.
+ *
+ * A gzip-decompress failure AFTER a successful JSON-unwrap is still
+ * CONSIDERED for the known pre-2026-09-10 legacy uncompressed format
+ * (matching _redis_blob_decode()'s own fallback intent) -- that is a real,
+ * documented historical format for the JSON-wrapped shape. It is no longer
+ * returned as-is unconditionally: it must first pass
+ * validateLegacyRecordsCsv() below, which checks the exact RECORD_COLUMNS
+ * header and every data row's column count, and throws otherwise. A string
+ * that merely fails to gzip-decompress is not automatically real CSV -- it
+ * could just as easily be corrupted or truncated gzip data, which must NOT
+ * be silently treated as "confirmed records text" (see
+ * validateLegacyRecordsCsv()'s own docstring for the exact failure mode this
+ * closes). There is no equivalent "uncompressed but still a bare blob"
+ * legacy format, so a decode failure in the raw-blob branch is not given
+ * this plaintext fallback at all -- it throws instead.
+ *
+ * (2026-12-21, 再レビュー修正1) validateLegacyRecordsCsv() is NOT limited to
+ * this gzip-decompress-FAILURE fallback path: decodeRecordsBlob() below
+ * applies it to every successful decode outcome -- the JSON-wrapped
+ * gzip-SUCCESS path and the raw (non-JSON-wrapped) blob's gzip-SUCCESS path
+ * included, not only this plaintext-fallback case. A value that
+ * successfully gzip-decompresses is still only CSV-shaped bytes, not yet
+ * confirmed to actually BE the RECORD_COLUMNS records CSV; a successful
+ * decompression that happens to produce a wrong header, a row with the
+ * wrong column count, or an empty string must fail the same way a failed
+ * decompression does, not be trusted unconditionally just because
+ * decompression itself did not error. Only a value that actually decodes to
+ * something AND structurally looks like real records CSV, from any of the
+ * three successful-decode paths, is trusted as real records data.
  */
-async function decodeRecordsBlob(raw) {
-  try {
-    const binary = atob(raw);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    const ds = new DecompressionStream('gzip');
-    const stream = new Blob([bytes]).stream().pipeThrough(ds);
-    const decompressed = await new Response(stream).arrayBuffer();
-    return new TextDecoder('utf-8').decode(decompressed);
-  } catch (_err) {
-    return raw;
+async function decodeBase64Gzip(base64Text) {
+  const binary = atob(base64Text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const ds = new DecompressionStream('gzip');
+  const stream = new Blob([bytes]).stream().pipeThrough(ds);
+  const decompressed = await new Response(stream).arrayBuffer();
+  return new TextDecoder('utf-8').decode(decompressed);
+}
+
+// RECORD_COLUMNS, start.py:3339-3340's exact 9-column header, in order.
+// "name" is index 1 ("date" is index 0) -- confirmed by direct read of
+// start.py; matches RECORDS_NAME_COLUMN_INDEX below.
+const RECORD_COLUMNS = [
+  'date', 'name', 'result', 'stop_cause', 'did_dry',
+  'collection_time', 'recorded_at', 'correction_count', 'correction_reason',
+];
+
+// RECORD_COLUMNS, start.py:3276-3277: "name" is column INDEX 1 (second
+// column, "date" is first) -- NOT column 0. Confirmed by direct read of
+// start.py; do not assume "name" is first without checking this constant
+// again if RECORD_COLUMNS is ever reordered. Moved above
+// validateLegacyRecordsCsv() (2026-12-21再々レビュー) so that function can
+// also reference it directly for the empty-name check below, instead of
+// only recordsCsvContainsSpot() further down the file.
+const RECORDS_NAME_COLUMN_INDEX = 1;
+
+/**
+ * Validates that `text` -- the result of ANY successful decode of the
+ * stored hoshiba_records.csv blob, whether that decode was a plaintext
+ * legacy (pre-2026-09-10, uncompressed) fallback or an actual gzip
+ * decompression that completed without error -- is structurally a real
+ * RECORD_COLUMNS records CSV: an exact RECORD_COLUMNS header row, followed
+ * by zero or more data rows each having exactly RECORD_COLUMNS.length
+ * fields. Returns `text` unchanged on success; THROWS on any structural
+ * problem -- empty string, missing/wrong header, or any data row with the
+ * wrong column count.
+ *
+ * 2026-12-21 fix (Astraレビュー・ブロッカー①): decodeRecordsBlob()'s
+ * gzip-decompress-failure fallback used to return the un-gzipped text
+ * AS-IS, with no validation at all, as "legacy plain CSV". That meant ANY
+ * string that merely failed to gzip-decompress -- including genuinely
+ * corrupted or truncated gzip data that is not valid CSV at all -- was
+ * silently trusted as confirmed records text. Garbage text is very
+ * unlikely to contain any `H_xxxx_xxxx` row, so recordsCsvContainsSpot()
+ * would then report "no record found for this spot" and let a delete
+ * through -- exactly backwards for corrupted data, which should block the
+ * delete (fail-closed), not permit it. This validator was introduced to
+ * require that fallback value to pass before being trusted.
+ *
+ * 2026-12-21 再レビュー修正1: that first fix left validateLegacyRecordsCsv()
+ * applied ONLY to the gzip-decompress-FAILURE fallback -- a value that
+ * successfully gzip-decompressed (in either decodeRecordsBlob() branch,
+ * JSON-wrapped or raw) was still returned unconditionally, with no
+ * structural check of its own, simply because decompression itself did not
+ * throw. That is the same class of bug the first fix closed, just gated on
+ * decompression succeeding instead of failing: a successfully decompressed
+ * but structurally wrong CSV (bad header, a row with the wrong column
+ * count, or an empty string) was trusted as confirmed records text with no
+ * check at all. decodeRecordsBlob() below now calls this validator on
+ * EVERY successful decode outcome, gzip-success included, so this
+ * function's name ("legacy") now describes its original motivating case,
+ * not the limit of where it applies: any text that does not pass this
+ * check throws and propagates to functions/delete.js's outer catch (HTTP
+ * 500), blocking the delete, no matter which decode path produced it.
+ *
+ * A CSV with only the header row (zero data rows) is explicitly VALID --
+ * it means "the records file exists but has zero entries", not
+ * "corrupted" -- per this fix's completion requirement ("正常なヘッダー
+ * だけのCSVは記録0件として許可").
+ *
+ * 2026-12-21 再々レビュー修正1: a data row with exactly RECORD_COLUMNS.length
+ * fields but an EMPTY "name" column (RECORDS_NAME_COLUMN_INDEX) is now also
+ * rejected. The previous version only checked the field COUNT, so a row
+ * like `2026-01-01,,success,...` (right number of commas, but the name
+ * field itself blank) passed validation -- recordsCsvContainsSpot() would
+ * then simply never match it against any real spot name (an empty string
+ * is never a valid `H_xxxx_xxxx` name), silently treating a row that is
+ * arguably still corrupted data as if it just belonged to no one in
+ * particular. Also newly enforced: parseCsvLine()'s own malformed-quoting
+ * detection (an invalid character right after a closing quote, or an
+ * unterminated quoted field) now propagates as a thrown error from this
+ * function too, since parseCsvLine() itself throws on those cases.
+ */
+function validateLegacyRecordsCsv(text) {
+  if (typeof text !== 'string' || text.length === 0) {
+    throw new Error('records CSV text is empty');
   }
+  const lines = text.split(/\r\n|\n/);
+  const header = parseCsvLine(lines[0]);
+  const headerValid = header.length === RECORD_COLUMNS.length
+    && RECORD_COLUMNS.every((col, i) => header[i] === col);
+  if (!headerValid) {
+    throw new Error(`records CSV header does not match RECORD_COLUMNS (got: ${JSON.stringify(header)})`);
+  }
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line) continue; // tolerate a single trailing blank line from a final newline
+    const fields = parseCsvLine(line);
+    if (fields.length !== RECORD_COLUMNS.length) {
+      throw new Error(`records CSV row ${i} has ${fields.length} fields, expected ${RECORD_COLUMNS.length}`);
+    }
+    if (fields[RECORDS_NAME_COLUMN_INDEX] === '') {
+      throw new Error(`records CSV row ${i} has an empty spot name (column ${RECORDS_NAME_COLUMN_INDEX})`);
+    }
+  }
+  return text;
+}
+
+async function decodeRecordsBlob(raw) {
+  let unwrapped;
+  let isJsonWrapped = true;
+  try {
+    unwrapped = JSON.parse(raw);
+  } catch (_err) {
+    isJsonWrapped = false;
+  }
+
+  if (isJsonWrapped) {
+    if (typeof unwrapped !== 'string') {
+      throw new Error(`records blob JSON did not decode to a string (got ${typeof unwrapped})`);
+    }
+    let decoded;
+    try {
+      decoded = await decodeBase64Gzip(unwrapped);
+    } catch (_err) {
+      // Pre-2026-09-10 records were saved uncompressed -- still json.dumps()-
+      // wrapped, since they also went through _obs_redis_set(), just not
+      // gzip-compressed. Matches _redis_blob_decode()'s own fallback intent.
+      // (2026-12-21, blocker ①) This plaintext fallback candidate is NOT
+      // returned directly: it falls through to the shared
+      // validateLegacyRecordsCsv() call below, same as the gzip-SUCCESS
+      // case just above it -- a gzip failure alone no longer buys an
+      // unvalidated free pass.
+      decoded = unwrapped;
+    }
+    // (2026-12-21, 再レビュー修正1) validateLegacyRecordsCsv() used to be
+    // applied ONLY in the gzip-decompress-FAILURE branch above, not here on
+    // the gzip-decompress-SUCCESS path. That left a gap: a successfully
+    // decompressed blob whose CSV structure was wrong (bad header, a row
+    // with the wrong column count, or an empty string) was previously
+    // trusted unconditionally, with no structural check at all, simply
+    // because gzip decompression itself did not error. Applying the same
+    // validator to BOTH outcomes closes that gap -- every successfully
+    // decoded JSON-wrapped value, gzip or plaintext, must now actually look
+    // like real RECORD_COLUMNS CSV before it is trusted.
+    return validateLegacyRecordsCsv(decoded);
+  }
+
+  // Not JSON-wrapped at all: treat as a RAW base64+gzip blob (requirement:
+  // support both storage shapes). Unlike the JSON-wrapped branch above,
+  // there is no known legacy "uncompressed raw blob" format to fall back
+  // to, so a decode failure here is genuinely undecodable and must throw.
+  let decodedRaw;
+  try {
+    decodedRaw = await decodeBase64Gzip(raw);
+  } catch (_err) {
+    throw new Error('records blob is neither a JSON-wrapped string nor a decodable raw base64+gzip blob');
+  }
+  // (2026-12-21, 再レビュー修正1) Same gap as above, for the raw-blob
+  // branch: a successfully gzip-decompressed raw blob used to be returned
+  // as-is with no structural validation at all. Now subject to the same
+  // validateLegacyRecordsCsv() check as every other successful-decode path.
+  return validateLegacyRecordsCsv(decodedRaw);
 }
 
 /**
@@ -121,28 +433,43 @@ async function decodeRecordsBlob(raw) {
  * handling decide what happens on failure; do not wrap this call in a
  * try/catch that swallows errors.
  *
- * Returns null (not an error) when Redis has no records key at all --
- * start.py's own _load_records() treats "no Redis data" as "zero
- * records", not a failure (start.py:4162-4172 falls through to an empty
- * DataFrame when both the local file and Redis are empty).
+ * Returns the decoded CSV text on success. THROWS in every other case --
+ * including when the records key does not exist at all (GET result ===
+ * null) -- so the only way functions/delete.js's records check can
+ * conclude "no records" is by actually decoding CSV text and finding no
+ * matching row in it (recordsCsvContainsSpot() below), never by trusting
+ * an absent/unreadable Redis value as a stand-in for "confirmed zero
+ * records".
+ *
+ * 2026-12-20 fix (first pass): previously returned null as a CONFIRMED
+ * "no records" signal when Upstash GET genuinely returned result === null,
+ * reasoning that start.py's own _load_records() treats "no Redis data" as
+ * "zero records" (start.py:4162-4172, empty DataFrame fallback). That
+ * reasoning does not hold for this Worker: unlike start.py, which falls
+ * back to a local on-disk CSV copy whenever Redis is unreachable or empty
+ * and can independently corroborate "truly zero records", this Worker has
+ * no such fallback and cannot distinguish "the key was never written"
+ * from "the key existed and was lost/misread". Treating a bare null as
+ * confirmation was therefore too permissive for this fail-closed design,
+ * so every uncertain case -- not configured, decode failure, non-string
+ * value, AND a missing key -- now throws and propagates to
+ * functions/delete.js's outer catch (500), blocking the delete. The
+ * delete is allowed to proceed only when this function returns actual CSV
+ * text and recordsCsvContainsSpot() finds no row for the spot in it.
  */
-export async function recordsCsvTextOrNull(env) {
+export async function recordsCsvTextOrThrow(env) {
   if (!upstashConfigured(env)) {
-    // start.py's _obs_redis_get returns None when Upstash env vars are
-    // unset (start.py:4622-4623), which _load_records() also treats as
-    // "no records" rather than an error -- mirrored here the same way.
-    return null;
+    throw new Error('Upstash is not configured; cannot confirm whether this spot has drying records');
   }
   const raw = await upstashGetRaw(env, RECORDS_CSV_KEY);
-  if (!raw || typeof raw !== 'string') return null;
+  if (raw === null) {
+    throw new Error('records key does not exist in Upstash; cannot confirm whether this spot has drying records');
+  }
+  if (typeof raw !== 'string') {
+    throw new Error(`unexpected records value type from Upstash: ${typeof raw}`);
+  }
   return decodeRecordsBlob(raw);
 }
-
-// RECORD_COLUMNS, start.py:3276-3277: "name" is column INDEX 1 (second
-// column, "date" is first) -- NOT column 0. Confirmed by direct read of
-// start.py; do not assume "name" is first without checking this constant
-// again if RECORD_COLUMNS is ever reordered.
-const RECORDS_NAME_COLUMN_INDEX = 1;
 
 /**
  * Minimal RFC4180-style CSV line splitter: handles double-quoted fields
@@ -151,11 +478,34 @@ const RECORDS_NAME_COLUMN_INDEX = 1;
  * (e.g. a stop_cause or correction_reason value, in principle -- those
  * are drawn from fixed Japanese phrase lists with no commas today, but
  * this parser does not rely on that staying true).
+ *
+ * 2026-12-21 再々レビュー修正1: the PREVIOUS version silently tolerated two
+ * malformed-quoting shapes instead of rejecting them:
+ *   - A closing quote not immediately followed by a comma or end-of-line
+ *     (e.g. `"foo"bar,next`) -- the old code simply fell through to the
+ *     plain `field += ch` branch once `inQuotes` became false, silently
+ *     appending the stray trailing text ("bar") onto the already-closed
+ *     field's value instead of flagging the row as malformed.
+ *   - An unterminated quoted field (e.g. `a,"never closed`) -- the old
+ *     loop just ended with `inQuotes` still `true` and returned whatever
+ *     had been accumulated, with no indication that the line was actually
+ *     corrupt (the rest of the file's content, if this were naively
+ *     applied across embedded newlines, could have been silently
+ *     swallowed into one field).
+ * Both cases now THROW instead, propagating up through
+ * validateLegacyRecordsCsv() to functions/delete.js's outer catch (HTTP
+ * 500) the same way a wrong header or wrong column count already does --
+ * malformed quoting is exactly the kind of corrupted-but-superficially-
+ * parseable data this whole fail-closed validation chain exists to catch.
  */
 function parseCsvLine(line) {
   const fields = [];
   let field = '';
   let inQuotes = false;
+  // True for the one iteration right after a quoted field's closing quote,
+  // before the next character is consumed -- used to detect "closing quote
+  // immediately followed by something other than a comma or end-of-line".
+  let justClosedQuote = false;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (inQuotes) {
@@ -165,18 +515,37 @@ function parseCsvLine(line) {
           i++;
         } else {
           inQuotes = false;
+          justClosedQuote = true;
         }
       } else {
         field += ch;
       }
-    } else if (ch === '"' && field === '') {
+      continue;
+    }
+    if (justClosedQuote) {
+      justClosedQuote = false;
+      if (ch === ',') {
+        fields.push(field);
+        field = '';
+        continue;
+      }
+      throw new Error(
+        `records CSV row has an invalid character immediately after a closing quote (got ${JSON.stringify(ch)})`,
+      );
+    }
+    if (ch === '"' && field === '') {
       inQuotes = true;
-    } else if (ch === ',') {
+      continue;
+    }
+    if (ch === ',') {
       fields.push(field);
       field = '';
-    } else {
-      field += ch;
+      continue;
     }
+    field += ch;
+  }
+  if (inQuotes) {
+    throw new Error('records CSV row has an unterminated quoted field (missing closing quote)');
   }
   fields.push(field);
   return fields;

@@ -86,7 +86,8 @@ Upstashのレスポンス本文やエラーメッセージの生テキストは�
   というCloudflareの文書上の挙動に依存）。
 - `functions/_shared/redis.js`（既存ファイルを拡張）: `readForecastCutoverCache(env, name)`を追加。
   既存の`upstashGetRaw()`を再利用し、タイムアウト対応（`timeoutMs`オプション引数、デフォルト未指定で
-  既存呼び出し元`isSpotLineSubscribed()`/`recordsCsvTextOrNull()`の挙動は変えない）を追加した上で、
+  既存呼び出し元`isSpotLineSubscribed()`/`recordsCsvTextOrThrow()`の挙動は変えない —
+  2026-12-21修正で`recordsCsvTextOrNull()`から改名済み）を追加した上で、
   キー組み立て＋JSONパース＋ステータス検証のみを行う薄いラッパーとして実装。
 
 ### `cloudflare/_routes.json`への変更とその理由（確認済みのバグ、Slice 2から持ち越し）
@@ -202,6 +203,61 @@ PR #36自身が追加した`tests/test_d1_seed_parity.py`の2件がmainに既に
   実データに対する動作は未検証）。
 - Upstashの現在の読み取り帯域の実測値（決定事項1の判断材料。
   `docs/cloudflare_delivery_migration_design.md`付録に既出の未確認事項と同一）。
+
+## 6.5 ブロッカー③: `COMPUTE_WRITE_PRODUCTION_KEYS`をGitHub Actionsへ渡す設定
+（手順のみ、未実装 — Yuheiの手作業）
+
+> 2026-12-21のAstraレビュー対応で明示的に指示された範囲: 本節は**手順の文書化のみ**
+> であり、ワークフローファイルの変更そのものは行っていない。理由は、GitHub Actionsの
+> リポジトリ変数（`vars.*`）の設定はGitHubのWeb UI上の操作であり、Yuhei自身が
+> 行うべき管理操作であるため（本タスクの他の全ての切替フラグ同様、「本番切替・フラグ
+> 変更はしない」という制約の一部）。
+
+### 現状（確認済み）
+
+`jobs/compute_forecast.py:301`の`_production_write_enabled()`は環境変数
+`COMPUTE_WRITE_PRODUCTION_KEYS`を見るが、`.github/workflows/compute-forecast-batch.yml`
+の`compute`ジョブ（79-92行目、直接確認済み）の`env:`ブロックには
+`UPSTASH_REDIS_REST_URL`・`UPSTASH_REDIS_REST_TOKEN`・`OPEN_METEO_BASE_URL`の
+3つしか渡されておらず、`COMPUTE_WRITE_PRODUCTION_KEYS`はどこにも渡っていない。
+つまり**このワークフローファイルを変更しない限り、GitHub Actions上でこのフラグを
+trueにする方法が存在しない**（ローカル実行や別の起動経路でなら環境変数を直接
+設定できるが、本番運用上のパスはこのワークフロー経由のみ）。
+
+### 必要なワークフローファイルの変更（Yuheiが手動で実施）
+
+`.github/workflows/compute-forecast-batch.yml`の`compute`ジョブ（89-92行目）の
+`env:`ブロックに、以下の1行を追加する:
+
+```yaml
+    env:
+      UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+      UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+      OPEN_METEO_BASE_URL: ${{ vars.OPEN_METEO_BASE_URL }}
+      COMPUTE_WRITE_PRODUCTION_KEYS: ${{ vars.COMPUTE_WRITE_PRODUCTION_KEYS }}
+```
+
+（`secrets.*`ではなく`vars.*`を使う — トークンやパスワードではなく`"true"`/`"false"`
+程度の設定値なので、リポジトリ変数で十分かつシークレットより扱いが簡単）
+
+### GitHub Web UIでのリポジトリ変数の設定手順
+
+1. GitHubの`famosoyuhei/rishiri-kelp-forecast-system`リポジトリページを開く
+2. **Settings** タブ → 左メニュー **Secrets and variables** → **Actions**
+3. **Variables** タブ（**Secrets** タブではない点に注意）を選択
+4. **New repository variable** をクリック
+5. Name: `COMPUTE_WRITE_PRODUCTION_KEYS`、Value: `true`（本番キー書き込みを
+   有効にする場合）を入力して **Add variable**
+6. 上記のワークフローファイル変更（env行の追加）をコミット・push
+   （このステップもYuhei自身が行う。本PRはこのファイルを変更しない）
+7. 次回`compute-forecast-batch.yml`が実行された時点で、`compute`ジョブに
+   `COMPUTE_WRITE_PRODUCTION_KEYS=true`が渡り、`_production_write_enabled()`が
+   trueを返すようになる
+
+### 切り戻し
+
+リポジトリ変数を削除するか値を`false`に変更すれば、次回のワークフロー実行から
+即座に本番キー書き込みが止まる（ワークフローファイル自体の再変更は不要）。
 
 ## 7. Yuheiの手作業手順まとめ
 

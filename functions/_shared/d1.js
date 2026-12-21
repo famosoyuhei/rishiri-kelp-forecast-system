@@ -17,6 +17,38 @@ export function spotsD1Enabled(env) {
 }
 
 /**
+ * Cloudflare切替前修正3 (2026-12-21, Astraレビュー・ブロッカー②の第一歩):
+ * D1への書き込み（/add・/delete）だけを一時停止できる、読み取りとは独立した
+ * フラグ。`functions/api/spots.js`・`functions/all_spots_array.js.js`の読み取り
+ * 系は従来どおり`spotsD1Enabled(env)`のみを見て判断する -- このフラグは
+ * `functions/add.js`・`functions/delete.js`からのみ参照する。
+ *
+ * 背景（ブロッカー②）: D1とRenderのCSV（`hoshiba_spots.csv`、4ファイル同期・
+ * KML・Google Sheets連携の正規データ源）は独立したストアで、自動的な
+ * 双方向同期はまだ実装されていない（`docs/cloudflare_slice2_d1_spots_setup.md`
+ * §6の手動エクスポート手順が現状の唯一の同期経路）。この状態で`SPOTS_D1_ENABLED`
+ * を本番でONにすると、D1側の`/add`・`/delete`がRenderのCSV・KML・Sheets連携と
+ * 無言で乖離していく（D1に追加/削除された地点がCSV側に反映されない、逆も然り）。
+ *
+ * この乖離は読み取り（`/api/spots`・`/all_spots_array.js`）には影響しない
+ * （D1の内容をそのまま正しく返すだけ）ので、読み取りをD1へ先行移行しつつ
+ * 書き込みはRenderのCSV（既存の4ファイル同期・KML・Sheets連携つき）に留める、
+ * という段階的な移行ができるようにこのフラグを分離した。
+ *
+ * 既定（`SPOTS_D1_WRITES_ENABLED`未設定）は**書き込み停止側**＝`/add`・
+ * `/delete`は`SPOTS_D1_ENABLED`の値に関わらずRenderへプロキシし続ける。
+ * `spotsD1Enabled(env)`がfalseの場合はこちらも常にfalse（読み取り自体が
+ * OFFならこのフラグに意味はない）。
+ *
+ * `/record`側の整合性設計・切り戻し手順は本関数の実装範囲外 --
+ * `docs/cloudflare_slice2_d1_spots_setup.md`の「ブロッカー②: D1書き込みと
+ * Render CSVの整合性（設計メモ、未実装）」節に設計メモとして記載した。
+ */
+export function spotsD1WritesEnabled(env) {
+  return spotsD1Enabled(env) && Boolean(env && env.SPOTS_D1_WRITES_ENABLED === 'true');
+}
+
+/**
  * All spots, ordered by name, as the same {name, lat, lon, town, district,
  * buraku} shape start.py's get_spots() (start.py:2347-2370) returns for
  * GET /api/spots, and the same shape sync_js_array_file() (start.py:464-500)

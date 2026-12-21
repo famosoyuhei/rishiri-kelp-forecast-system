@@ -13,7 +13,7 @@
 //     reproduced with the exact same error shapes, messages and status
 //     codes (403) as start.py:3178-3235.
 //   - The records check (functions/_shared/redis.js's
-//     recordsCsvTextOrNull/recordsCsvContainsSpot) reads Upstash directly,
+//     recordsCsvTextOrThrow/recordsCsvContainsSpot) reads Upstash directly,
 //     which is the SAME authoritative source start.py's own
 //     _load_records()/_records_redis_restore() use since the 2026-08-04
 //     fix (start.py:3204-3205's own comment) -- Render's local file copy
@@ -23,11 +23,16 @@
 //     check (the records check at start.py:3206-3208 has no try/except of
 //     its own, so an exception there is caught only by delete_spot()'s
 //     outer handler at start.py:3273-3274, which returns 500).
-//   - The LINE-subscription check (isSpotLineSubscribed) swallows all
-//     errors and returns false (no block) on failure, exactly matching
+//   - The LINE-subscription check (isSpotLineSubscribed) used to swallow
+//     all errors and return false (no block) on failure, exactly matching
 //     start.py:3213-3226's own bare try/except (the code's own comment:
 //     "Upstash接続失敗時は安全側に倒してスキップ" -- skip the check, don't
-//     block the delete).
+//     block the delete). 2026-12-21 (Astraレビュー・修正2、ユーザー指示に
+//     より意図的にRenderの挙動から分岐): isSpotLineSubscribed() now THROWS
+//     on a genuine Upstash fetch/parse failure instead of swallowing it, so
+//     it is NOT wrapped in its own try/catch here either -- a failure now
+//     propagates to the outer catch below and returns 500, blocking the
+//     delete, rather than silently allowing it through as before.
 //   - edit_locks (start.py:3237-3256, a local-disk 5-minute lock file) has
 //     NO D1 equivalent in this change. A Cloudflare Pages Function has no
 //     shared local disk across invocations/edge locations to replicate
@@ -44,9 +49,9 @@
 //   - KML regeneration (sync_kml_file(), start.py:503-529's kml branch) is
 //     explicitly NOT performed in D1 mode -- see the PR body.
 import { proxyToRender } from './_shared/proxy.js';
-import { spotsD1Enabled, getSpotByName, deleteSpotByName } from './_shared/d1.js';
+import { spotsD1Enabled, spotsD1WritesEnabled, getSpotByName, deleteSpotByName } from './_shared/d1.js';
 import { PROTECTED_SPOT_NAMES } from './_shared/spots.js';
-import { isSpotLineSubscribed, recordsCsvTextOrNull, recordsCsvContainsSpot } from './_shared/redis.js';
+import { isSpotLineSubscribed, recordsCsvTextOrThrow, recordsCsvContainsSpot } from './_shared/redis.js';
 
 const PROTECTED_SPOT_DESCRIPTIONS = {
   A_1783_1383: 'アメダス沓形（公式観測点）',
@@ -59,7 +64,25 @@ export async function onRequest({ request, env }) {
     return proxyToRender(request, env, '/delete');
   }
 
-  if (!spotsD1Enabled(env)) {
+  // 2026-12-21 (ブロッカー②の第一歩、修正3で503化): 読み取り（spotsD1Enabled）
+  // とは独立に、D1への書き込みだけを一時停止できるようspotsD1WritesEnabled()を
+  // 参照する -- functions/_shared/d1.js の spotsD1WritesEnabled() のdocstring参照。
+  // D1読み取り自体がOFF（spotsD1Enabled()がfalse）のときは従来どおりRenderへ
+  // 無言でプロキシ（Slice 1の既定挙動と区別しない）。D1読み取りはONだが書き込み
+  // だけが一時停止中（spotsD1Enabled()がtrue、spotsD1WritesEnabled()がfalse）の
+  // ときは、Renderへのプロキシに回さず503を直接返す -- 呼び出し元が「書き込み
+  // 一時停止」を「通常のSlice 1フォールバック」と混同しないようにするため。
+  if (!spotsD1WritesEnabled(env)) {
+    if (spotsD1Enabled(env)) {
+      return json(
+        {
+          status: 'error',
+          message: 'D1への地点書き込みは現在一時停止中です（SPOTS_D1_WRITES_ENABLEDが未設定）。しばらくしてから再試行するか、管理者に連絡してください。',
+          restriction_type: 'd1_writes_paused',
+        },
+        503,
+      );
+    }
     return proxyToRender(request, env, '/delete');
   }
 
@@ -92,13 +115,15 @@ export async function onRequest({ request, env }) {
     // 制限1 (records) -- not wrapped in try/catch: a Redis failure here
     // propagates to the outer catch below and returns 500, matching
     // start.py's fail-closed behavior for this specific check.
-    const recordsCsv = await recordsCsvTextOrNull(env);
-    if (recordsCsv && recordsCsvContainsSpot(recordsCsv, name)) {
+    const recordsCsv = await recordsCsvTextOrThrow(env);
+    if (recordsCsvContainsSpot(recordsCsv, name)) {
       blockReasons.push('乾燥記録がある');
     }
 
-    // 制限3 (LINE) -- isSpotLineSubscribed() swallows its own errors
-    // (fail-open), matching start.py:3213-3226.
+    // 制限3 (LINE) -- 2026-12-21修正2: isSpotLineSubscribed() is no longer
+    // fail-open; a genuine Upstash failure now throws and propagates to the
+    // outer catch (500), blocking the delete. Not wrapped in its own
+    // try/catch here, same treatment as the records check above.
     if (await isSpotLineSubscribed(env, name)) {
       blockReasons.push('LINE通知に登録しているユーザーがいる');
     }

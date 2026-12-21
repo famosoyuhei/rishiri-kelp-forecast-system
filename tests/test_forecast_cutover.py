@@ -233,6 +233,54 @@ def test_forecast_cache_logger_effective_level_is_info():
     assert start._FORECAST_CACHE_LOGGER.propagate is False
 
 
+def test_forecast_cache_logger_handler_uses_jst_formatter():
+    # Cloudflare切替前修正2 (2026-12-20, Codexレビュー指摘でPR #40未対応だった
+    # 点): asctimeのタイムゾーンが明示されていなかった(Render本番のgunicorn
+    # ワーカーはUTCで動くため、サーバーのローカル時刻をそのまま出していると
+    # 実質UTCになり、JSTだと誤認されかねなかった)。_JstLogFormatterへの切替
+    # を固定するリグレッションテスト。
+    assert len(start._FORECAST_CACHE_LOGGER.handlers) >= 1
+    # pytest's own log-capturing plugin may attach additional handlers of
+    # its own (e.g. live-logging) directly to this logger regardless of
+    # propagate=False -- only the handler _configure_forecast_cache_logger()
+    # itself installed is asserted on here.
+    assert any(
+        isinstance(handler.formatter, start._JstLogFormatter)
+        for handler in start._FORECAST_CACHE_LOGGER.handlers
+    )
+
+
+def test_jst_log_formatter_appends_explicit_jst_offset_regardless_of_local_tz():
+    formatter = start._JstLogFormatter('%(asctime)s %(levelname)s %(message)s')
+    record = start.logging.LogRecord(
+        name='test', level=start.logging.INFO, pathname=__file__, lineno=1,
+        msg='irrelevant', args=(), exc_info=None,
+    )
+    # A known UNIX timestamp: 2026-01-01T00:00:00Z == 2026-01-01T09:00:00+09:00.
+    record.created = start.datetime(2026, 1, 1, 0, 0, 0, tzinfo=start.timezone.utc).timestamp()
+    rendered = formatter.formatTime(record)
+    assert rendered == '2026-01-01 09:00:00,000+09:00'
+
+
+def test_jst_log_formatter_does_not_change_log_line_format_otherwise(monkeypatch):
+    # The required format-preservation check: only asctime's own content
+    # changes (now JST + explicit +09:00 offset); the overall log line
+    # shape ('%(asctime)s %(levelname)s [forecast_cache] <json>') is
+    # unchanged.
+    calls = []
+    monkeypatch.setattr(start._FORECAST_CACHE_LOGGER, 'info', lambda *args: calls.append(args))
+    start._log_forecast_cache_event(layer='reader', spot_name='H_1631_1434', reason='hit')
+    assert len(calls) == 1
+    fmt, payload_json = calls[0]
+    assert fmt == '[forecast_cache] %s'
+    jst_handlers = [
+        h for h in start._FORECAST_CACHE_LOGGER.handlers
+        if isinstance(h.formatter, start._JstLogFormatter)
+    ]
+    assert len(jst_handlers) == 1
+    assert jst_handlers[0].formatter._fmt == '%(asctime)s %(levelname)s %(message)s'
+
+
 def test_read_cutover_cache_logs_no_cache_entry_on_genuine_miss(monkeypatch):
     log_calls = []
     monkeypatch.setattr(start, "_log_forecast_cache_event", lambda **fields: log_calls.append(fields))
