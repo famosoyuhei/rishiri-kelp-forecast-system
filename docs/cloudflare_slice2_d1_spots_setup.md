@@ -307,23 +307,46 @@ D1モードの`/add`・`/delete`がCSV側と無言で乖離し始める:
    ため、設計上はこちらが有力候補だが、Render側（Python）にD1書き込みコードを
    追加する必要があり、これも別タスクでの実装が必要
 
-#### 切り戻し手順（未実装・設計メモ）
+#### 切り戻し手順（未実装・設計メモ、2026-12-21修正3で6手順に拡充）
 
 将来`SPOTS_D1_WRITES_ENABLED=true`を本番投入した後に問題が発覚した場合の
-切り戻し手順（これも設計のみ、実装・検証はしていない）:
+切り戻し手順（これも設計のみ、実装・検証はしていない）。旧版（4手順）に
+対し、停止前の乖離範囲の確定（手順2）と、再発防止のための事後サインオフ
+（手順6）を追加した:
 
 1. Pagesプロジェクトの環境変数`SPOTS_D1_WRITES_ENABLED`を削除 or `false`相当
-   （未設定）に戻す → 即座に`/add`・`/delete`がRenderへのプロキシに戻る
-   （`spotsD1WritesEnabled(env)`が再びfalseを返すため、コードの再デプロイ不要、
-   環境変数変更のみで即時反映）
-2. この時点でD1と実際のCSVの間に生じた乖離（ステップ1以前にD1へ書き込まれて
-   CSVに未反映の地点追加・削除）を、上記6.の手動エクスポート手順
-   （`wrangler d1 execute` → `scripts/export_d1_to_csv.py`）で解消する
-3. 手動エクスポート実行前に`git diff hoshiba_spots.csv`で差分を必ず目視確認し、
-   意図しない地点の追加・削除が含まれていないことを確認してからコミットする
-4. KML・Google Sheets連携は次回の定期ジョブ実行時に自動的に追いつく
+   （未設定）に戻す → `spotsD1WritesEnabled(env)`が再びfalseを返すため、
+   コードの再デプロイ不要、環境変数変更のみで即時反映される設計
+   （`spotsD1Enabled(env)`は引き続きtrueのままなので、本PRの修正3により
+   `/add`・`/delete`はRenderへの無言プロキシではなく503を返すようになる —
+   旧版の「即座にRenderへのプロキシに戻る」という記述はこの修正3以前の
+   挙動であり、現在は不正確。変更後、実際に`curl -X POST .../add`等で
+   503かつ`restriction_type: "d1_writes_paused"`が返ることを**実機で
+   確認する**（Node側のテストが通ることだけでは実際のCloudflareルーティング
+   上の反映を保証しないため。本節末尾「実ルーティング確認」参照）
+2. 環境変数を戻す**前に**、D1の`spots`テーブルを`created_at`/`updated_at`
+   （両カラムとも`d1/migrations/0001_create_spots_table.sql`で定義済み）で
+   書き込みが有効だった時間帯に絞って検索し、その間にD1へ追加・削除された
+   地点の一覧を確定させる（例: `SELECT name, created_at, updated_at FROM
+   spots WHERE updated_at >= '<有効化日時>'`）。これを行わずにいきなり
+   手順3のエクスポートへ進むと、何がいつ乖離したのかの記録が残らず、
+   後から原因調査ができなくなる
+3. 手順2で確定した乖離を、上記6.の手動エクスポート手順
+   （`wrangler d1 execute` → `scripts/export_d1_to_csv.py`）でCSV側へ反映する
+4. 手動エクスポート実行後、`git diff hoshiba_spots.csv`で差分を必ず目視確認し、
+   手順2で確定した一覧と一致すること（意図しない地点の追加・削除が
+   含まれていないこと）を確認してからコミットする
+5. KML・Google Sheets連携は次回の定期ジョブ実行時に自動的に追いつく
    （KML: Renderの`sync_all_files_from_csv()`、Sheets:
-   `.github/workflows/rishiri-sheets-sync.yml`の次回実行）
+   `.github/workflows/rishiri-sheets-sync.yml`の次回実行）。定期ジョブの
+   実行間隔より早く反映させたい場合は手動トリガー（`gh workflow run`）も可
+6. 切り戻し完了後、`scripts/compare_d1_to_csv.py`（上記2.手順4.で使用した
+   ものと同一）を再実行してD1とCSVの件数・内容が完全一致することを確認し、
+   Yuheiへ「いつ・どの地点が・どう乖離し・どう解消したか」を手順2の
+   確定一覧とともに報告する（口頭・Slack等、形式は問わない）。次に同じ
+   問題が起きた際の原因調査・再発防止のため、この報告内容は何らかの形で
+   残すことが望ましい（本リポジトリでは現時点で専用の記録先は未整備 —
+   将来の課題）
 
 ## 7. Yuheiの手作業手順まとめ
 
@@ -351,22 +374,44 @@ D1モードの`/add`・`/delete`がCSV側と無言で乖離し始める:
 
 ## 8. 検証チェックリスト
 
-- [ ] プレビュー環境で地図が表示され、地点数が334のまま変わらないこと
+> **重要（2026-12-21、再レビュー修正4・任意指摘「Preview書き込み禁止の明記」）:
+> 以下のチェックリストのうち、実際に`/add`・`/delete`へPOSTしてPreview環境へ
+> 書き込みを行う項目（往復テスト系の項目）は、本タスク一連の自動化セッション
+> （Claude Codeによる作業）が自ら実行することを今後も禁止する。** この禁止は
+> 今回限りの運用上の制約ではなく、本ドキュメントに記載する以上の継続的な方針
+> として明記するもの: Cloudflare Previewは本番と同じUpstash
+> Redis・（将来的には同じ/類似の）D1リソースに接続される可能性があり、
+> 自動化セッションが実データへ書き込みを行うことは、たとえPreview環境であっても
+> 意図しない本番データ汚染のリスクを伴う。これらの項目は**Yuhei自身が手動で**
+> 実施・確認する（自動化セッションはローカルNode/pytestテストでの検証に留める）。
+
+- [ ] プレビュー環境で地図が表示され、地点数が334のまま変わらないこと（Yuhei確認）
 - [ ] `SPOTS_D1_ENABLED=true`のプレビューで`GET /api/spots`がD1から334件を返すこと
+      （読み取りのみ、Yuhei確認）
 - [ ] 同プレビューで`/add`→`/delete`の往復が正常に完了すること（追加→一覧に反映→削除→一覧から消える）
+      — **書き込みを伴うため、自動化セッションは実行しない。Yuhei自身が手動で実施する**
 - [ ] `SPOTS_D1_ENABLED`未設定の環境で`/add`・`/delete`・`/api/spots`がSlice 1と同じ
       Renderプロキシ挙動のままであること（本PRが何も壊していないことの確認）
 - [ ] `GET /api/spots`のD1版とRender版で、同じ334地点の内容が一致すること
 - [ ] `/all_spots_array.js`が実際にFunction経由で動的に生成されていること
       （静的ファイルではなく）を、D1に一時的にテスト地点を追加して確認
+      — **書き込みを伴うため、自動化セッションは実行しない。Yuhei自身が手動で実施する**
 - [ ] `SPOTS_D1_ENABLED=true`かつ`SPOTS_D1_WRITES_ENABLED`未設定のプレビューで、
-      `/add`・`/delete`が（D1ではなく）Renderへプロキシされること
+      `/add`・`/delete`が503（`restriction_type: "d1_writes_paused"`）を返すこと
       （`scripts/test_pages_functions_spots.mjs`の"write-pause default"テストで
-      ローカル検証済み、2026-12-21追加）
+      ローカル検証済み、2026-12-21追加。**ただしNode側のローカルテストは
+      実際のCloudflare Pagesルーティング上でこの分岐が反映されることまでは
+      保証しない — フラグ変更後は必ずYuhei自身が実際のPreview/Production URLへ
+      `curl -X POST .../add`等で1回リクエストし、ローカルテストと同じ503応答が
+      実際に返ることを目視確認する。これは書き込みを伴わない確認（503で
+      早期リターンするため実際のD1/Renderへのアクセスは発生しない）なので
+      自動化セッションでも安全に実行できるが、本番/Preview URLへの実リクエストは
+      Yuhei環境からの実行を基本とする**）
 - [ ] 同プレビューで`SPOTS_D1_WRITES_ENABLED=true`も設定した場合に、`/add`→`/delete`の
       往復がD1に対して正常動作すること
-- [ ] node scripts/test_pages_functions_*.mjs: 新規失敗ゼロ（2026-12-21時点で
-      spots:17件・delete_records_fix:12件・proxy:9件・forecast:11件、全てPASS）
+      — **書き込みを伴うため、自動化セッションは実行しない。Yuhei自身が手動で実施する**
+- [ ] node scripts/test_pages_functions_*.mjs: 新規失敗ゼロ（2026-12-21再レビュー時点で
+      spots:19件・delete_records_fix:18件・proxy:9件・forecast:11件、全てPASS）
 - [ ] pytest: 新規失敗ゼロ（下記9.参照）
 
 ## 9. pytestベースライン

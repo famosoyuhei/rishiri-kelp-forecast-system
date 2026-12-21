@@ -43,7 +43,25 @@ async function upstashGetRaw(env, key, { timeoutMs } = {}) {
       throw new Error(`Upstash GET ${key} -> HTTP ${resp.status}`);
     }
     const body = await resp.json();
-    return body && Object.prototype.hasOwnProperty.call(body, 'result') ? body.result : null;
+    // 2026-12-21 fix (Astraレビュー・修正2): Upstash's REST API always
+    // returns a `result` field -- `{"result": null}` is its OWN, legitimate
+    // representation of "key does not exist" (confirmed against Upstash's
+    // documented REST contract; it never omits the field for a missing
+    // key). The PREVIOUS version of this line collapsed that genuine
+    // `result: null` and a `result` field that is MISSING ENTIRELY (a
+    // malformed/unexpected response shape -- not real Upstash behavior, but
+    // also not something a caller should silently treat as "key not
+    // found") into the exact same JS `null`, so no caller could ever tell
+    // the two apart. A response with no `result` field at all now THROWS
+    // here instead, so it propagates as a genuine failure (functions using
+    // this -- isSpotLineSubscribed(), recordsCsvTextOrThrow() via
+    // decodeRecordsBlob(), readForecastCutoverCache() -- all fail-closed or
+    // report an error reason on it). An explicit `result: null` still
+    // returns `null`, unchanged from before.
+    if (!body || typeof body !== 'object' || !Object.prototype.hasOwnProperty.call(body, 'result')) {
+      throw new Error(`Upstash GET ${key} -> malformed response (missing "result" field)`);
+    }
+    return body.result;
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -70,16 +88,53 @@ async function upstashGetRaw(env, key, { timeoutMs } = {}) {
  * failure, and this check alone does not require Upstash to be configured
  * (unlike recordsCsvTextOrThrow(), which does). Only a GENUINE failure
  * while actually talking to a configured Upstash -- a non-2xx response, a
- * network error, or a line_subscriptions value that is not valid JSON --
- * now blocks the delete.
+ * missing `result` field (now thrown by upstashGetRaw() itself), a
+ * line_subscriptions value that is not valid JSON, or (2026-12-21修正2)
+ * a value that decodes to something other than a plain object (a bare
+ * string/number/array/boolean, OR a "double-JSON-encoded" value: the
+ * stored value was itself a JSON string containing ANOTHER JSON string,
+ * so after this function's one JSON.parse() the result is still a string,
+ * not the expected dict) or whose `spots`/`spot_nicknames` field is
+ * present but has the wrong type -- now blocks the delete. `raw === null`
+ * is Upstash's OWN legitimate "key does not exist" representation (see
+ * upstashGetRaw()'s updated docstring) and is NOT an error: it still means
+ * "no subscriptions recorded", not "subscribed".
+ *
+ * PREVIOUSLY, a malformed (non-array) `sub.spots` was silently coerced to
+ * an empty array (`Array.isArray(sub.spots) ? sub.spots : []`), which
+ * quietly treated "this subscription's spots field is corrupted" the same
+ * as "this subscription has no spots" -- exactly backwards for corrupted
+ * data, which should block the delete (fail-closed), not silently let it
+ * through. `spot_nicknames` is hardened the same way, for consistency.
  */
 export async function isSpotLineSubscribed(env, name) {
   if (!upstashConfigured(env)) return false;
   const raw = await upstashGetRaw(env, LINE_SUBSCRIPTIONS_KEY);
-  if (!raw) return false;
+  // raw === null is Upstash's own legitimate representation of "key does
+  // not exist" -- a genuinely missing "result" field is now caught earlier,
+  // inside upstashGetRaw() itself, as a malformed response, and throws there.
+  if (raw === null) return false;
+
   const subs = typeof raw === 'string' ? JSON.parse(raw) : raw;
-  for (const sub of Object.values(subs || {})) {
-    if (!sub || !sub.notify_enabled) continue;
+  if (!subs || typeof subs !== 'object' || Array.isArray(subs)) {
+    throw new Error(
+      `line_subscriptions value did not decode to an object (got ${Array.isArray(subs) ? 'array' : typeof subs})`,
+    );
+  }
+
+  for (const sub of Object.values(subs)) {
+    if (!sub || typeof sub !== 'object') continue;
+    if (!sub.notify_enabled) continue;
+    if (sub.spots !== undefined && sub.spots !== null && !Array.isArray(sub.spots)) {
+      throw new Error(`line_subscriptions entry's "spots" field is not an array (got ${typeof sub.spots})`);
+    }
+    if (
+      sub.spot_nicknames !== undefined
+      && sub.spot_nicknames !== null
+      && (typeof sub.spot_nicknames !== 'object' || Array.isArray(sub.spot_nicknames))
+    ) {
+      throw new Error(`line_subscriptions entry's "spot_nicknames" field is not an object (got ${typeof sub.spot_nicknames})`);
+    }
     const registered = Array.isArray(sub.spots) ? sub.spots : [];
     const nicknames = sub.spot_nicknames && typeof sub.spot_nicknames === 'object'
       ? Object.values(sub.spot_nicknames)
@@ -136,20 +191,31 @@ export async function isSpotLineSubscribed(env, name) {
  * A gzip-decompress failure AFTER a successful JSON-unwrap is still
  * CONSIDERED for the known pre-2026-09-10 legacy uncompressed format
  * (matching _redis_blob_decode()'s own fallback intent) -- that is a real,
- * documented historical format for the JSON-wrapped shape. But (2026-12-21,
- * Astraレビュー・ブロッカー① fix) it is no longer returned as-is
- * unconditionally: it must first pass validateLegacyRecordsCsv() below,
- * which checks the exact RECORD_COLUMNS header and every data row's column
- * count, and throws otherwise. A string that merely fails to gzip-decompress
- * is not automatically real CSV -- it could just as easily be corrupted or
- * truncated gzip data, which must NOT be silently treated as "confirmed
- * records text" (see validateLegacyRecordsCsv()'s own docstring for the
- * exact failure mode this closes). There is no equivalent "uncompressed but
- * still a bare blob" legacy format, so a decode failure in the raw-blob
- * branch is NOT given this fallback at all -- it throws instead, consistent
- * with this fix's broader fail-closed direction (2026-12-20/21): only a
- * value that actually decodes to something AND structurally looks like real
- * records CSV is trusted as real records data.
+ * documented historical format for the JSON-wrapped shape. It is no longer
+ * returned as-is unconditionally: it must first pass
+ * validateLegacyRecordsCsv() below, which checks the exact RECORD_COLUMNS
+ * header and every data row's column count, and throws otherwise. A string
+ * that merely fails to gzip-decompress is not automatically real CSV -- it
+ * could just as easily be corrupted or truncated gzip data, which must NOT
+ * be silently treated as "confirmed records text" (see
+ * validateLegacyRecordsCsv()'s own docstring for the exact failure mode this
+ * closes). There is no equivalent "uncompressed but still a bare blob"
+ * legacy format, so a decode failure in the raw-blob branch is not given
+ * this plaintext fallback at all -- it throws instead.
+ *
+ * (2026-12-21, 再レビュー修正1) validateLegacyRecordsCsv() is NOT limited to
+ * this gzip-decompress-FAILURE fallback path: decodeRecordsBlob() below
+ * applies it to every successful decode outcome -- the JSON-wrapped
+ * gzip-SUCCESS path and the raw (non-JSON-wrapped) blob's gzip-SUCCESS path
+ * included, not only this plaintext-fallback case. A value that
+ * successfully gzip-decompresses is still only CSV-shaped bytes, not yet
+ * confirmed to actually BE the RECORD_COLUMNS records CSV; a successful
+ * decompression that happens to produce a wrong header, a row with the
+ * wrong column count, or an empty string must fail the same way a failed
+ * decompression does, not be trusted unconditionally just because
+ * decompression itself did not error. Only a value that actually decodes to
+ * something AND structurally looks like real records CSV, from any of the
+ * three successful-decode paths, is trusted as real records data.
  */
 async function decodeBase64Gzip(base64Text) {
   const binary = atob(base64Text);
@@ -170,27 +236,43 @@ const RECORD_COLUMNS = [
 ];
 
 /**
- * Validates that `text` is structurally a legacy (pre-2026-09-10,
- * uncompressed) hoshiba_records.csv blob: an exact RECORD_COLUMNS header
- * row, followed by zero or more data rows each having exactly
- * RECORD_COLUMNS.length fields. Returns `text` unchanged on success;
- * THROWS on any structural problem -- empty string, missing/wrong header,
- * or any data row with the wrong column count.
+ * Validates that `text` -- the result of ANY successful decode of the
+ * stored hoshiba_records.csv blob, whether that decode was a plaintext
+ * legacy (pre-2026-09-10, uncompressed) fallback or an actual gzip
+ * decompression that completed without error -- is structurally a real
+ * RECORD_COLUMNS records CSV: an exact RECORD_COLUMNS header row, followed
+ * by zero or more data rows each having exactly RECORD_COLUMNS.length
+ * fields. Returns `text` unchanged on success; THROWS on any structural
+ * problem -- empty string, missing/wrong header, or any data row with the
+ * wrong column count.
  *
  * 2026-12-21 fix (Astraレビュー・ブロッカー①): decodeRecordsBlob()'s
- * gzip-decompress-failure fallback below used to return the un-gzipped
- * text AS-IS, with no validation at all, as "legacy plain CSV". That meant
- * ANY string that merely failed to gzip-decompress -- including genuinely
+ * gzip-decompress-failure fallback used to return the un-gzipped text
+ * AS-IS, with no validation at all, as "legacy plain CSV". That meant ANY
+ * string that merely failed to gzip-decompress -- including genuinely
  * corrupted or truncated gzip data that is not valid CSV at all -- was
  * silently trusted as confirmed records text. Garbage text is very
  * unlikely to contain any `H_xxxx_xxxx` row, so recordsCsvContainsSpot()
  * would then report "no record found for this spot" and let a delete
  * through -- exactly backwards for corrupted data, which should block the
- * delete (fail-closed), not permit it. This validator is now required
- * before that fallback value is trusted, so only text with the genuine
- * RECORD_COLUMNS CSV shape is accepted as real legacy records data;
- * anything else throws and propagates to functions/delete.js's outer
- * catch (HTTP 500), blocking the delete.
+ * delete (fail-closed), not permit it. This validator was introduced to
+ * require that fallback value to pass before being trusted.
+ *
+ * 2026-12-21 再レビュー修正1: that first fix left validateLegacyRecordsCsv()
+ * applied ONLY to the gzip-decompress-FAILURE fallback -- a value that
+ * successfully gzip-decompressed (in either decodeRecordsBlob() branch,
+ * JSON-wrapped or raw) was still returned unconditionally, with no
+ * structural check of its own, simply because decompression itself did not
+ * throw. That is the same class of bug the first fix closed, just gated on
+ * decompression succeeding instead of failing: a successfully decompressed
+ * but structurally wrong CSV (bad header, a row with the wrong column
+ * count, or an empty string) was trusted as confirmed records text with no
+ * check at all. decodeRecordsBlob() below now calls this validator on
+ * EVERY successful decode outcome, gzip-success included, so this
+ * function's name ("legacy") now describes its original motivating case,
+ * not the limit of where it applies: any text that does not pass this
+ * check throws and propagates to functions/delete.js's outer catch (HTTP
+ * 500), blocking the delete, no matter which decode path produced it.
  *
  * A CSV with only the header row (zero data rows) is explicitly VALID --
  * it means "the records file exists but has zero entries", not
@@ -232,28 +314,48 @@ async function decodeRecordsBlob(raw) {
     if (typeof unwrapped !== 'string') {
       throw new Error(`records blob JSON did not decode to a string (got ${typeof unwrapped})`);
     }
+    let decoded;
     try {
-      return await decodeBase64Gzip(unwrapped);
+      decoded = await decodeBase64Gzip(unwrapped);
     } catch (_err) {
       // Pre-2026-09-10 records were saved uncompressed -- still json.dumps()-
       // wrapped, since they also went through _obs_redis_set(), just not
-      // gzip-compressed. Matches _redis_blob_decode()'s own fallback intent,
-      // but (2026-12-21, blocker ①) the un-gzipped text must now actually
-      // PASS validateLegacyRecordsCsv() to be trusted as that legacy format
-      // -- a gzip failure alone no longer buys an unvalidated free pass.
-      return validateLegacyRecordsCsv(unwrapped);
+      // gzip-compressed. Matches _redis_blob_decode()'s own fallback intent.
+      // (2026-12-21, blocker ①) This plaintext fallback candidate is NOT
+      // returned directly: it falls through to the shared
+      // validateLegacyRecordsCsv() call below, same as the gzip-SUCCESS
+      // case just above it -- a gzip failure alone no longer buys an
+      // unvalidated free pass.
+      decoded = unwrapped;
     }
+    // (2026-12-21, 再レビュー修正1) validateLegacyRecordsCsv() used to be
+    // applied ONLY in the gzip-decompress-FAILURE branch above, not here on
+    // the gzip-decompress-SUCCESS path. That left a gap: a successfully
+    // decompressed blob whose CSV structure was wrong (bad header, a row
+    // with the wrong column count, or an empty string) was previously
+    // trusted unconditionally, with no structural check at all, simply
+    // because gzip decompression itself did not error. Applying the same
+    // validator to BOTH outcomes closes that gap -- every successfully
+    // decoded JSON-wrapped value, gzip or plaintext, must now actually look
+    // like real RECORD_COLUMNS CSV before it is trusted.
+    return validateLegacyRecordsCsv(decoded);
   }
 
   // Not JSON-wrapped at all: treat as a RAW base64+gzip blob (requirement:
   // support both storage shapes). Unlike the JSON-wrapped branch above,
   // there is no known legacy "uncompressed raw blob" format to fall back
   // to, so a decode failure here is genuinely undecodable and must throw.
+  let decodedRaw;
   try {
-    return await decodeBase64Gzip(raw);
+    decodedRaw = await decodeBase64Gzip(raw);
   } catch (_err) {
     throw new Error('records blob is neither a JSON-wrapped string nor a decodable raw base64+gzip blob');
   }
+  // (2026-12-21, 再レビュー修正1) Same gap as above, for the raw-blob
+  // branch: a successfully gzip-decompressed raw blob used to be returned
+  // as-is with no structural validation at all. Now subject to the same
+  // validateLegacyRecordsCsv() check as every other successful-decode path.
+  return validateLegacyRecordsCsv(decodedRaw);
 }
 
 /**

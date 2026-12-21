@@ -36,7 +36,7 @@
 //   require either changing Render, which is forbidden here, or leaving
 //   Render and Workers with two different naming rules, which is worse).
 import { proxyToRender } from './_shared/proxy.js';
-import { spotsD1WritesEnabled, getSpotByName, insertSpot } from './_shared/d1.js';
+import { spotsD1Enabled, spotsD1WritesEnabled, getSpotByName, insertSpot } from './_shared/d1.js';
 import { generateSpotName, validateTerrainForSpot, sanitizeCsvField } from './_shared/spots.js';
 
 export async function onRequest({ request, env }) {
@@ -44,11 +44,25 @@ export async function onRequest({ request, env }) {
     return proxyToRender(request, env, '/add');
   }
 
-  // 2026-12-21 (ブロッカー②の第一歩): 読み取り（spotsD1Enabled）とは独立に、
-  // D1への書き込みだけを一時停止できるようspotsD1WritesEnabled()を参照する。
-  // 既定（未設定）では常にRenderへプロキシ -- functions/_shared/d1.js の
-  // spotsD1WritesEnabled() のdocstring参照。
+  // 2026-12-21 (ブロッカー②の第一歩、修正3で503化): 読み取り（spotsD1Enabled）
+  // とは独立に、D1への書き込みだけを一時停止できるようspotsD1WritesEnabled()を
+  // 参照する -- functions/_shared/d1.js の spotsD1WritesEnabled() のdocstring参照。
+  // D1読み取り自体がOFF（spotsD1Enabled()がfalse）のときは従来どおりRenderへ
+  // 無言でプロキシ（Slice 1の既定挙動と区別しない）。D1読み取りはONだが書き込み
+  // だけが一時停止中（spotsD1Enabled()がtrue、spotsD1WritesEnabled()がfalse）の
+  // ときは、Renderへのプロキシに回さず503を直接返す -- 呼び出し元が「書き込み
+  // 一時停止」を「通常のSlice 1フォールバック」と混同しないようにするため。
   if (!spotsD1WritesEnabled(env)) {
+    if (spotsD1Enabled(env)) {
+      return new Response(
+        JSON.stringify({
+          status: 'error',
+          message: 'D1への地点書き込みは現在一時停止中です（SPOTS_D1_WRITES_ENABLEDが未設定）。しばらくしてから再試行するか、管理者に連絡してください。',
+          restriction_type: 'd1_writes_paused',
+        }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
     return proxyToRender(request, env, '/add');
   }
 

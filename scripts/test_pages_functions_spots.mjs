@@ -170,8 +170,9 @@ async function run() {
     });
   }
 
-  // --- 2026-12-21 (ブロッカー②の第一歩修正3): 読み取りフラグだけON、書き込み
-  // フラグが未設定のときは add/delete が常にRenderへプロキシすること ---
+  // --- 2026-12-21 (ブロッカー②の第一歩修正3): 読み取りフラグ(SPOTS_D1_ENABLED)
+  // はON、書き込みフラグ(SPOTS_D1_WRITES_ENABLED)が未設定のときは、add/delete は
+  // Renderへプロキシせず503を直接返すこと（通常のSlice 1フォールバックと区別する） ---
   await withMockFetch(
     async () => new Response(JSON.stringify({ status: 'success' }), { status: 200 }),
     async (calls) => {
@@ -181,9 +182,12 @@ async function run() {
         method: 'POST',
         body: JSON.stringify({ lat: 45.3, lon: 141.3 }),
       });
-      await addOnRequest({ request, env });
-      check('add.js proxies to Render when SPOTS_D1_ENABLED is on but SPOTS_D1_WRITES_ENABLED is unset (write-pause default)', () => {
-        assert.equal(calls[0].url, 'https://rishiri-kelp-forecast-system.onrender.com/add');
+      const response = await addOnRequest({ request, env });
+      const body = await response.json();
+      check('add.js returns 503 (not a Render proxy) when SPOTS_D1_ENABLED is on but SPOTS_D1_WRITES_ENABLED is unset (write-pause default)', () => {
+        assert.equal(response.status, 503);
+        assert.equal(body.restriction_type, 'd1_writes_paused');
+        assert.equal(calls.length, 0); // no outbound fetch to Render at all
         assert.equal(fakeD1._rows.size, 1); // D1 untouched
       });
     },
@@ -198,10 +202,48 @@ async function run() {
         method: 'POST',
         body: JSON.stringify({ name: 'H_1631_1434' }),
       });
-      await deleteOnRequest({ request, env });
-      check('delete.js proxies to Render when SPOTS_D1_ENABLED is on but SPOTS_D1_WRITES_ENABLED is unset (write-pause default)', () => {
-        assert.equal(calls[0].url, 'https://rishiri-kelp-forecast-system.onrender.com/delete');
+      const response = await deleteOnRequest({ request, env });
+      const body = await response.json();
+      check('delete.js returns 503 (not a Render proxy) when SPOTS_D1_ENABLED is on but SPOTS_D1_WRITES_ENABLED is unset (write-pause default)', () => {
+        assert.equal(response.status, 503);
+        assert.equal(body.restriction_type, 'd1_writes_paused');
+        assert.equal(calls.length, 0); // no outbound fetch to Render at all
         assert.equal(fakeD1._rows.has('H_1631_1434'), true); // D1 untouched
+      });
+    },
+  );
+
+  // --- Complementary: when SPOTS_D1_ENABLED itself is off (reads off entirely),
+  // add/delete must still silently proxy to Render as before (Slice 1 fallback),
+  // not return 503 ---
+  await withMockFetch(
+    async () => new Response(JSON.stringify({ status: 'success' }), { status: 200 }),
+    async (calls) => {
+      const env = {}; // SPOTS_D1_ENABLED not set at all, no SPOTS_DB binding
+      const request = new Request('https://example.pages.dev/add', {
+        method: 'POST',
+        body: JSON.stringify({ lat: 45.3, lon: 141.3 }),
+      });
+      const response = await addOnRequest({ request, env });
+      check('add.js still proxies to Render (200, not 503) when SPOTS_D1_ENABLED is off entirely', () => {
+        assert.equal(calls[0].url, 'https://rishiri-kelp-forecast-system.onrender.com/add');
+        assert.equal(response.status, 200);
+      });
+    },
+  );
+
+  await withMockFetch(
+    async () => new Response(JSON.stringify({ status: 'success' }), { status: 200 }),
+    async (calls) => {
+      const env = {}; // SPOTS_D1_ENABLED not set at all, no SPOTS_DB binding
+      const request = new Request('https://example.pages.dev/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'H_1631_1434' }),
+      });
+      const response = await deleteOnRequest({ request, env });
+      check('delete.js still proxies to Render (200, not 503) when SPOTS_D1_ENABLED is off entirely', () => {
+        assert.equal(calls[0].url, 'https://rishiri-kelp-forecast-system.onrender.com/delete');
+        assert.equal(response.status, 200);
       });
     },
   );

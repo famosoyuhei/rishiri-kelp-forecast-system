@@ -86,7 +86,8 @@ Upstashのレスポンス本文やエラーメッセージの生テキストは�
   というCloudflareの文書上の挙動に依存）。
 - `functions/_shared/redis.js`（既存ファイルを拡張）: `readForecastCutoverCache(env, name)`を追加。
   既存の`upstashGetRaw()`を再利用し、タイムアウト対応（`timeoutMs`オプション引数、デフォルト未指定で
-  既存呼び出し元`isSpotLineSubscribed()`/`recordsCsvTextOrNull()`の挙動は変えない）を追加した上で、
+  既存呼び出し元`isSpotLineSubscribed()`/`recordsCsvTextOrThrow()`の挙動は変えない —
+  2026-12-21修正で`recordsCsvTextOrNull()`から改名済み）を追加した上で、
   キー組み立て＋JSONパース＋ステータス検証のみを行う薄いラッパーとして実装。
 
 ### `cloudflare/_routes.json`への変更とその理由（確認済みのバグ、Slice 2から持ち越し）

@@ -190,17 +190,68 @@ const JSON_WRAPPED_VALID_HEADER_ONLY_CSV = JSON.stringify(
   'date,name,result,stop_cause,did_dry,collection_time,recorded_at,correction_count,correction_reason\n',
 );
 
+// ── 再レビュー修正1 (2026-12-21) fixtures: validateLegacyRecordsCsv() is now
+// applied to EVERY successful decode outcome, not only the gzip-FAILURE
+// fallback (test_7/test_8/test_9 above all exercise decode-FAILURE cases).
+// These three fixtures all decompress successfully via real gzip -- computed
+// directly with Python's gzip.compress() + base64.b64encode(), then verified
+// by actually running decodeBase64Gzip() against them with Node's own
+// DecompressionStream in this task's session (not guessed) -- and prove the
+// gzip-SUCCESS path is now validated too. ──
+
+// (a) JSON-wrapped, valid gzip, decompresses successfully to CSV with the
+// correct header but a data row with the WRONG column count ("too many
+// columns" row). Must block the delete (500), not be trusted just because
+// decompression itself did not throw.
+const JSON_WRAPPED_VALID_GZIP_BAD_ROW_COUNT =
+  '"H4sIAK4rKWsC/1VOQQoCMRC771sidPcg6At8gPdSpoMWdjsyM2Xd31tXQQwhhySQ5OSMmhaGsrXZYS6PSKkZI5ccs24gmWcmL1Kjl71JoplzTN4z1W9G0uqfoZxM6jCF6XgIYycu8dSxC6wRsRmwsWEM5xDwa14/RsDAT9cElRVr8TtWlXp7P2pLxb44vAD8iWekwwAAAA=="';
+
+// (b) RAW (non-JSON-wrapped) blob, valid gzip, decompresses successfully but
+// to a WRONG HEADER entirely ("wrong,header,here" -- a different
+// malformation from (a), exercising the header check instead of the row
+// check, and exercising the raw-blob branch instead of the JSON-wrapped
+// branch, so both decodeRecordsBlob() branches' gzip-SUCCESS paths are
+// covered). Must block the delete (500).
+const RAW_VALID_GZIP_BAD_HEADER =
+  'H4sIAK4rKWsC/ysvys9L18lITUxJLQJSRalciTpJOslcADWJl+kYAAAA';
+
+// (c) JSON-wrapped, valid gzip of an EMPTY string -- decompresses
+// successfully to "" (zero bytes), which validateLegacyRecordsCsv() must
+// still reject as empty, not treat as some degenerate valid CSV.
+const JSON_WRAPPED_VALID_GZIP_EMPTY_RESULT = '"H4sIAK4rKWsC/wMAAAAAAAAAAAA="';
+
+// ── 再レビュー修正2 (2026-12-21) fixtures: isSpotLineSubscribed() hardening ──
+
+// A line_subscriptions value whose decoded object has a subscription entry
+// with `spots` as a STRING instead of an array -- must throw (and therefore
+// block the delete, 500), not be silently coerced to an empty array.
+const LINE_SPOTS_IS_A_STRING = JSON.stringify({
+  user1: { notify_enabled: true, spots: 'H_1631_1434' },
+});
+
+// A "double-JSON-encoded" line_subscriptions value: the stored string is
+// itself a JSON-encoded STRING containing another JSON string, so after
+// isSpotLineSubscribed()'s one JSON.parse() the result is still a string
+// (not the expected dict) -- must throw.
+const LINE_DOUBLE_JSON_ENCODED = JSON.stringify(JSON.stringify({ user1: { notify_enabled: true, spots: [] } }));
+
 function upstashEnv() {
   return { UPSTASH_REDIS_REST_URL: 'https://fake-upstash.example', UPSTASH_REDIS_REST_TOKEN: 'fake-token' };
 }
 
-function mockUpstash({ recordsResult, lineResult = null }) {
+function mockUpstash({ recordsResult, lineResult = null, omitRecordsResultField = false, omitLineResultField = false }) {
   return async (url) => {
     const u = String(url);
     if (u.includes('/get/hoshiba_records%3Acsv')) {
+      if (omitRecordsResultField) {
+        return { ok: true, json: async () => ({}) }; // no "result" key at all
+      }
       return { ok: true, json: async () => ({ result: recordsResult }) };
     }
     if (u.includes('/get/line_subscriptions')) {
+      if (omitLineResultField) {
+        return { ok: true, json: async () => ({}) }; // no "result" key at all
+      }
       return { ok: true, json: async () => ({ result: lineResult }) };
     }
     throw new Error(`mockUpstash: unexpected URL ${u}`);
@@ -482,6 +533,148 @@ async function run() {
       assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
     });
   }
+
+  // ── 再レビュー修正1 (2026-12-21): required test (展開後列数不正 #1) --
+  //    JSON-wrapped, VALID gzip that decompresses successfully to CSV with
+  //    a data row of the wrong column count. Before this fix, a
+  //    gzip-SUCCESS path returned the decompressed text unconditionally,
+  //    with no structural check at all; this proves it is now validated
+  //    the same as a gzip-FAILURE fallback would be. ──
+  await withMockFetch(
+    mockUpstash({ recordsResult: JSON_WRAPPED_VALID_GZIP_BAD_ROW_COUNT }),
+    async () => {
+      const fakeD1 = makeFakeD1([SPOT]);
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const request = new Request('https://example.pages.dev/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'H_1631_1434' }),
+      });
+      const response = await deleteOnRequest({ request, env });
+      const body = await response.json();
+      check('test_13_json_wrapped_gzip_success_bad_row_count_fails_closed: a successfully-decompressed CSV with a wrong-column-count row must block the delete, not be trusted just because gzip decompression itself succeeded', () => {
+        assert.equal(response.status, 500);
+        assert.equal(body.status, 'error');
+        assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+      });
+    },
+  );
+
+  // ── Required test (展開後列数不正 #2): RAW (non-JSON-wrapped) blob, VALID
+  //    gzip that decompresses successfully but to a WRONG HEADER. Exercises
+  //    the other decodeRecordsBlob() branch (raw blob, not JSON-wrapped). ──
+  await withMockFetch(
+    mockUpstash({ recordsResult: RAW_VALID_GZIP_BAD_HEADER }),
+    async () => {
+      const fakeD1 = makeFakeD1([SPOT]);
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const request = new Request('https://example.pages.dev/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'H_1631_1434' }),
+      });
+      const response = await deleteOnRequest({ request, env });
+      const body = await response.json();
+      check('test_14_raw_blob_gzip_success_bad_header_fails_closed: a successfully-decompressed raw blob with the wrong CSV header must block the delete', () => {
+        assert.equal(response.status, 500);
+        assert.equal(body.status, 'error');
+        assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+      });
+    },
+  );
+
+  // ── Required test (展開後空文字列): JSON-wrapped, VALID gzip of an empty
+  //    string -- decompresses successfully to "". Must block the delete. ──
+  await withMockFetch(
+    mockUpstash({ recordsResult: JSON_WRAPPED_VALID_GZIP_EMPTY_RESULT }),
+    async () => {
+      const fakeD1 = makeFakeD1([SPOT]);
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const request = new Request('https://example.pages.dev/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'H_1631_1434' }),
+      });
+      const response = await deleteOnRequest({ request, env });
+      const body = await response.json();
+      check('test_15_json_wrapped_gzip_success_empty_string_fails_closed: a successfully-decompressed empty string must block the delete, not be treated as a degenerate valid CSV', () => {
+        assert.equal(response.status, 500);
+        assert.equal(body.status, 'error');
+        assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+      });
+    },
+  );
+
+  // ── 再レビュー修正2 (2026-12-21): required test (spots文字列) --
+  //    a subscription entry whose `spots` field is a STRING, not an array,
+  //    must now throw and block the delete (500), not be silently coerced
+  //    to an empty array as before. Uses a records value that by itself
+  //    would ALLOW the delete (header-only legacy CSV) so the LINE check is
+  //    unambiguously what causes the 500 here. ──
+  await withMockFetch(
+    mockUpstash({ recordsResult: JSON_WRAPPED_VALID_HEADER_ONLY_CSV, lineResult: LINE_SPOTS_IS_A_STRING }),
+    async () => {
+      const fakeD1 = makeFakeD1([SPOT]);
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const request = new Request('https://example.pages.dev/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'H_1631_1434' }),
+      });
+      const response = await deleteOnRequest({ request, env });
+      const body = await response.json();
+      check('test_16_line_subscription_spots_field_is_a_string_fails_closed: a subscription entry whose "spots" field is a string, not an array, must block the delete rather than being silently coerced to an empty array', () => {
+        assert.equal(response.status, 500);
+        assert.equal(body.status, 'error');
+        assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+      });
+    },
+  );
+
+  // ── Required test (二重JSON): a line_subscriptions value that is itself a
+  //    JSON-encoded string of ANOTHER JSON string, so after
+  //    isSpotLineSubscribed()'s one JSON.parse() the result is still a
+  //    string (not a dict) -- must throw and block the delete. ──
+  await withMockFetch(
+    mockUpstash({ recordsResult: JSON_WRAPPED_VALID_HEADER_ONLY_CSV, lineResult: LINE_DOUBLE_JSON_ENCODED }),
+    async () => {
+      const fakeD1 = makeFakeD1([SPOT]);
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const request = new Request('https://example.pages.dev/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'H_1631_1434' }),
+      });
+      const response = await deleteOnRequest({ request, env });
+      const body = await response.json();
+      check('test_17_line_subscriptions_double_json_encoded_fails_closed: a double-JSON-encoded line_subscriptions value (still a string after one JSON.parse) must block the delete', () => {
+        assert.equal(response.status, 500);
+        assert.equal(body.status, 'error');
+        assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+      });
+    },
+  );
+
+  // ── Required test (result欠落): the Upstash response for
+  //    line_subscriptions omits the "result" field ENTIRELY -- distinct
+  //    from an explicit `result: null` (Upstash's own legitimate "key does
+  //    not exist" representation, exercised by test_12's "not configured"
+  //    case and by ordinary no-subscription responses elsewhere). A
+  //    genuinely missing "result" field is a malformed response and must
+  //    now throw inside upstashGetRaw() itself, blocking the delete (500). ──
+  await withMockFetch(
+    mockUpstash({ recordsResult: JSON_WRAPPED_VALID_HEADER_ONLY_CSV, omitLineResultField: true }),
+    async () => {
+      const fakeD1 = makeFakeD1([SPOT]);
+      const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1, ...upstashEnv() };
+      const request = new Request('https://example.pages.dev/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'H_1631_1434' }),
+      });
+      const response = await deleteOnRequest({ request, env });
+      const body = await response.json();
+      check('test_18_line_subscriptions_missing_result_field_fails_closed: a malformed Upstash response with no "result" field at all (distinct from an explicit result:null) must block the delete', () => {
+        assert.equal(response.status, 500);
+        assert.equal(body.status, 'error');
+        assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+      });
+    },
+  );
 
   console.log(`\n${passed} passed, ${failures} failed`);
   if (failures > 0) {
