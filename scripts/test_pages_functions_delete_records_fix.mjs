@@ -283,6 +283,26 @@ const JSON_WRAPPED_UNTERMINATED_QUOTE = JSON.stringify(
   + '2026-01-01,H_1631_1434,stopped,"風が強くて止めた,no,,,0,\n',
 );
 
+// ── 2026-12-22 fixture (embedded-newline fix, found by Astra/Codex review
+// of the PR that introduced JSON_WRAPPED_UNTERMINATED_QUOTE above): a
+// record for an UNRELATED spot (H_9999_9999, not the H_1631_1434 being
+// deleted) whose "collection_time" field is a PROPERLY quoted value that
+// genuinely contains an embedded newline -- exactly what pandas'
+// df.to_csv() produces for such a value (start.py's add_record(),
+// start.py:4247, accepts collection_time from the request body with no
+// restriction on its characters). Before the embedded-newline fix, the
+// old split-the-whole-text-on-\n-first design would cut this quoted
+// field's physical line in half mid-value, which parseCsvLine() (the old
+// per-line parser) would then misreport as an unterminated quoted field --
+// throwing and blocking EVERY D1-mode delete, not just one for this
+// unrelated spot. This fixture is still valid (non-base64) JSON-wrapped
+// plain text, so it goes through the same legacy-plaintext fallback path
+// as JSON_WRAPPED_VALID_HEADER_ONLY_CSV above.
+const JSON_WRAPPED_RECORD_WITH_EMBEDDED_NEWLINE_IN_COLLECTION_TIME = JSON.stringify(
+  'date,name,result,stop_cause,did_dry,collection_time,recorded_at,correction_count,correction_reason\n'
+  + '2026-01-01,H_9999_9999,success,,yes,"10:00\n追記あり",2026-01-01T10:00:00+09:00,0,\n',
+);
+
 function upstashEnv() {
   return { UPSTASH_REDIS_REST_URL: 'https://fake-upstash.example', UPSTASH_REDIS_REST_TOKEN: 'fake-token' };
 }
@@ -821,6 +841,24 @@ async function run() {
       assert.equal(response.status, 500);
       assert.equal(body.status, 'error');
       assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+    });
+  }
+
+  // ── 2026-12-22 required test (embedded-newline fix): a records CSV
+  //    containing a record for an UNRELATED spot whose "collection_time"
+  //    field has a properly-quoted embedded newline must NOT block the
+  //    delete of a different spot with no records of its own. Before this
+  //    fix, parsing that embedded newline would corrupt the whole file's
+  //    row-splitting and block every delete request, regardless of which
+  //    spot was being deleted. ──
+  {
+    const { response, body, fakeD1 } = await runDelete({
+      recordsResult: JSON_WRAPPED_RECORD_WITH_EMBEDDED_NEWLINE_IN_COLLECTION_TIME,
+    });
+    check('test_24_records_csv_embedded_newline_in_unrelated_record_allows_delete: a record with an embedded newline in "collection_time" for an unrelated spot must not block deletion of a different spot with no records', () => {
+      assert.equal(response.status, 207);
+      assert.equal(body.status, 'success');
+      assert.equal(fakeD1._rows.has('H_1631_1434'), false, 'spot must have been deleted');
     });
   }
 
