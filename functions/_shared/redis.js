@@ -329,26 +329,35 @@ const RECORDS_NAME_COLUMN_INDEX = 1;
  * then simply never match it against any real spot name (an empty string
  * is never a valid `H_xxxx_xxxx` name), silently treating a row that is
  * arguably still corrupted data as if it just belonged to no one in
- * particular. Also newly enforced: parseCsvLine()'s own malformed-quoting
+ * particular. Also newly enforced: parseCsvRows()'s own malformed-quoting
  * detection (an invalid character right after a closing quote, or an
  * unterminated quoted field) now propagates as a thrown error from this
- * function too, since parseCsvLine() itself throws on those cases.
+ * function too, since parseCsvRows() itself throws on those cases.
+ *
+ * 2026-12-22 fix (embedded-newline bug): previously this function split
+ * `text` into "lines" with `text.split(/\r\n|\n/)` BEFORE parsing each line
+ * -- which incorrectly treated a literal newline INSIDE a quoted field
+ * (e.g. a `collection_time` value, which start.py's add_record() accepts
+ * with no restriction on its characters -- see parseCsvRows()'s docstring
+ * for the full chain of evidence) as a row boundary, corrupting that row
+ * and the one after it. Now uses parseCsvRows() below, which tokenizes the
+ * whole text in one pass and only treats a newline as a row boundary when
+ * it is OUTSIDE an open quoted field.
  */
 function validateLegacyRecordsCsv(text) {
   if (typeof text !== 'string' || text.length === 0) {
     throw new Error('records CSV text is empty');
   }
-  const lines = text.split(/\r\n|\n/);
-  const header = parseCsvLine(lines[0]);
+  const rows = parseCsvRows(text);
+  const header = rows[0] || [];
   const headerValid = header.length === RECORD_COLUMNS.length
     && RECORD_COLUMNS.every((col, i) => header[i] === col);
   if (!headerValid) {
     throw new Error(`records CSV header does not match RECORD_COLUMNS (got: ${JSON.stringify(header)})`);
   }
-  for (let i = 1; i < lines.length; i++) {
-    const line = lines[i];
-    if (!line) continue; // tolerate a single trailing blank line from a final newline
-    const fields = parseCsvLine(line);
+  for (let i = 1; i < rows.length; i++) {
+    const fields = rows[i];
+    if (fields.length === 1 && fields[0] === '') continue; // blank line, see parseCsvRows()
     if (fields.length !== RECORD_COLUMNS.length) {
       throw new Error(`records CSV row ${i} has ${fields.length} fields, expected ${RECORD_COLUMNS.length}`);
     }
@@ -472,45 +481,92 @@ export async function recordsCsvTextOrThrow(env) {
 }
 
 /**
- * Minimal RFC4180-style CSV line splitter: handles double-quoted fields
- * with embedded commas and "" escaped quotes, which is what pandas'
- * to_csv() produces for any field containing a comma, quote or newline
- * (e.g. a stop_cause or correction_reason value, in principle -- those
- * are drawn from fixed Japanese phrase lists with no commas today, but
- * this parser does not rely on that staying true).
+ * Minimal RFC4180-style CSV tokenizer: handles double-quoted fields with
+ * embedded commas, "" escaped quotes, AND embedded newlines, which is what
+ * pandas' to_csv() produces for any field containing a comma, quote or
+ * newline (e.g. a stop_cause or correction_reason value, in principle --
+ * those are drawn from fixed Japanese phrase lists with no commas today,
+ * but this parser does not rely on that staying true -- and, confirmed
+ * directly against start.py, `collection_time` in particular: start.py's
+ * add_record() (start.py:4247) reads `collection_time` straight from the
+ * request body with no restriction on its characters).
  *
- * 2026-12-21 再々レビュー修正1: the PREVIOUS version silently tolerated two
- * malformed-quoting shapes instead of rejecting them:
- *   - A closing quote not immediately followed by a comma or end-of-line
- *     (e.g. `"foo"bar,next`) -- the old code simply fell through to the
- *     plain `field += ch` branch once `inQuotes` became false, silently
- *     appending the stray trailing text ("bar") onto the already-closed
- *     field's value instead of flagging the row as malformed.
- *   - An unterminated quoted field (e.g. `a,"never closed`) -- the old
- *     loop just ended with `inQuotes` still `true` and returned whatever
- *     had been accumulated, with no indication that the line was actually
- *     corrupt (the rest of the file's content, if this were naively
- *     applied across embedded newlines, could have been silently
- *     swallowed into one field).
- * Both cases now THROW instead, propagating up through
+ * Returns an array of rows, each row an array of field strings. Unlike a
+ * naive "split the whole text on \n, then parse each resulting line"
+ * design, a newline is only treated as a ROW boundary when it occurs
+ * OUTSIDE an open quoted field -- a newline INSIDE a quoted field stays
+ * part of that field's value, exactly as RFC4180 (and pandas' own CSV
+ * writer/reader) intend.
+ *
+ * 2026-12-22 fix (embedded-newline bug, found by Astra/Codex review):
+ * the PREVIOUS design (two functions: this file's old parseCsvLine(),
+ * fed one "line" at a time by validateLegacyRecordsCsv() and
+ * recordsCsvContainsSpot() each independently calling
+ * `text.split(/\r\n|\n/)` BEFORE any CSV-aware parsing) was wrong for any
+ * field that legitimately contains an embedded newline. Confirmed
+ * directly against start.py: `_records_redis_save()` (start.py:3396)
+ * persists records via `df.to_csv(index=False)`, and pandas' default CSV
+ * quoting (QUOTE_MINIMAL) correctly wraps a field containing a literal
+ * newline in quotes -- producing a valid, RFC4180-correct multi-line
+ * quoted field in the real stored CSV whenever a `collection_time` value
+ * (or, in principle, any other field) contains one.
+ *
+ * Splitting on raw newlines BEFORE parsing cuts such a field's physical
+ * line in half: the first half looks to a per-line parser like an
+ * unterminated quoted field -- which this file's parseCsvLine() (per its
+ * own 再々レビュー修正1 hardening, see below) now correctly THROWS on.
+ * Since validateLegacyRecordsCsv() validates the ENTIRE records file
+ * before recordsCsvContainsSpot() ever checks the one specific spot being
+ * deleted, a single such record ANYWHERE in the whole records file would
+ * make every D1-mode /delete request return 500, for every spot, not just
+ * the one with the odd record -- a correctness regression introduced by
+ * the 再々レビュー修正1 "unterminated quote" check interacting with this
+ * pre-existing line-splitting design. This function (parseCsvRows)
+ * replaces that two-step (split-then-parse) design with a single pass
+ * over the WHOLE text, so an embedded newline inside a quoted field is
+ * correctly kept as part of that field's value instead of being
+ * mistaken for a row boundary.
+ *
+ * Malformed-quoting detection (carried over from the old parseCsvLine(),
+ * 2026-12-21 再々レビュー修正1): the PREVIOUS-PREVIOUS version silently
+ * tolerated two malformed-quoting shapes instead of rejecting them -- a
+ * closing quote not immediately followed by a comma or row boundary
+ * (e.g. `"foo"bar,next`), and an unterminated quoted field (e.g.
+ * `a,"never closed`). Both still THROW here, propagating up through
  * validateLegacyRecordsCsv() to functions/delete.js's outer catch (HTTP
- * 500) the same way a wrong header or wrong column count already does --
- * malformed quoting is exactly the kind of corrupted-but-superficially-
- * parseable data this whole fail-closed validation chain exists to catch.
+ * 500), the same as a wrong header or wrong column count already does.
+ *
+ * A row consisting of exactly one empty-string field (`['']`) represents
+ * a blank physical line (whether at the very end of the text, from a
+ * single trailing newline, or anywhere in the middle) -- callers below
+ * explicitly skip such rows, reproducing the old per-line design's
+ * `if (!line) continue;` tolerance exactly.
  */
-function parseCsvLine(line) {
-  const fields = [];
+function parseCsvRows(text) {
+  const rows = [];
+  let fields = [];
   let field = '';
   let inQuotes = false;
   // True for the one iteration right after a quoted field's closing quote,
   // before the next character is consumed -- used to detect "closing quote
-  // immediately followed by something other than a comma or end-of-line".
+  // immediately followed by something other than a comma or row boundary".
   let justClosedQuote = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
+
+  const endField = () => {
+    fields.push(field);
+    field = '';
+  };
+  const endRow = () => {
+    endField();
+    rows.push(fields);
+    fields = [];
+  };
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
     if (inQuotes) {
       if (ch === '"') {
-        if (line[i + 1] === '"') {
+        if (text[i + 1] === '"') {
           field += '"';
           i++;
         } else {
@@ -518,6 +574,8 @@ function parseCsvLine(line) {
           justClosedQuote = true;
         }
       } else {
+        // A literal newline here is part of the quoted field's VALUE, not a
+        // row boundary -- this is the entire point of this function.
         field += ch;
       }
       continue;
@@ -525,8 +583,16 @@ function parseCsvLine(line) {
     if (justClosedQuote) {
       justClosedQuote = false;
       if (ch === ',') {
-        fields.push(field);
-        field = '';
+        endField();
+        continue;
+      }
+      if (ch === '\n') {
+        endRow();
+        continue;
+      }
+      if (ch === '\r') {
+        if (text[i + 1] === '\n') i++;
+        endRow();
         continue;
       }
       throw new Error(
@@ -538,8 +604,16 @@ function parseCsvLine(line) {
       continue;
     }
     if (ch === ',') {
-      fields.push(field);
-      field = '';
+      endField();
+      continue;
+    }
+    if (ch === '\n') {
+      endRow();
+      continue;
+    }
+    if (ch === '\r') {
+      if (text[i + 1] === '\n') i++;
+      endRow();
       continue;
     }
     field += ch;
@@ -547,8 +621,16 @@ function parseCsvLine(line) {
   if (inQuotes) {
     throw new Error('records CSV row has an unterminated quoted field (missing closing quote)');
   }
-  fields.push(field);
-  return fields;
+  // Emit the final row only if something was accumulated since the last row
+  // boundary (a non-empty field buffer, or at least one field already
+  // pushed via a comma) -- this is what makes a single trailing newline at
+  // end-of-text NOT produce one bogus extra empty row, matching the
+  // previous per-line design's tolerance of exactly one trailing blank
+  // line from a final newline.
+  if (field !== '' || fields.length > 0) {
+    endRow();
+  }
+  return rows;
 }
 
 /**
@@ -557,12 +639,11 @@ function parseCsvLine(line) {
  * `csvText`.
  */
 export function recordsCsvContainsSpot(csvText, name) {
-  const lines = csvText.split(/\r\n|\n/);
-  // lines[0] is the header row.
-  for (let i = 1; i < lines.length; i++) {
-    const line = lines[i];
-    if (!line) continue;
-    const fields = parseCsvLine(line);
+  const rows = parseCsvRows(csvText);
+  // rows[0] is the header row.
+  for (let i = 1; i < rows.length; i++) {
+    const fields = rows[i];
+    if (fields.length === 1 && fields[0] === '') continue; // blank line, see parseCsvRows()
     if (fields[RECORDS_NAME_COLUMN_INDEX] === name) return true;
   }
   return false;
