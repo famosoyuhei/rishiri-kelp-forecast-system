@@ -3268,6 +3268,14 @@ def delete_spot():
         # 2026-08-04: RECORD_FILEを直接読むとRedis復元前のデプロイ直後に
         # 空扱いになりうるため、_load_records()経由に統一。
         records_df = _load_records()
+        if _records_restore_blocked:
+            # Redisの記録を確認できず、手元にはgit同梱の古いCSVしかない。
+            # 「記録なし」と誤判定して削除しないよう、確認できるまで断る。
+            return jsonify({
+                "status": "error",
+                "message": "この干場に乾燥記録があるか確認できないため、今は削除できません。少し待ってからもう一度お試しください。",
+                "restriction_type": "records_unavailable",
+            }), 503
         if not records_df.empty and name in records_df["name"].values:
             block_reasons.append("乾燥記録がある")
 

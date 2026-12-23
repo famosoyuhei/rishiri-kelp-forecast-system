@@ -178,3 +178,48 @@ def test_simultaneous_line_and_web_records_are_all_kept(redis):
     for j in jobs:
         j.join()
     assert len(redis.rows()) == 30
+
+
+# ---------------------------------------------------------------------------
+# /delete: "has records" must not be answered from the stale git copy
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def delete(redis, monkeypatch):
+    synced = []
+    monkeypatch.setattr(start, "sync_all_files_from_csv",
+                        lambda: synced.append(1) or {"kml": True, "js": True})
+    monkeypatch.setattr(li, "load_subscriptions", lambda: {})
+
+    def call(name):
+        resp = start.app.test_client().post("/delete", json={"name": name})
+        still_there = name in open(start.CSV_FILE, encoding="utf-8").read()
+        assert bool(synced) is not still_there
+        return resp.status_code, resp.get_json(), still_there
+    return call
+
+
+@pytest.mark.parametrize("break_redis", ["read_fails", "corrupt_value"])
+def test_delete_spot_refused_while_records_cannot_be_checked(redis, delete, break_redis):
+    """SPOT has a record only in Redis; the git copy knows nothing about it."""
+    good = json.dumps(start._redis_blob_encode(HEADER + f"2026-07-01,{SPOT},完全乾燥,,True,,,0,\n"))
+    redis.data[start._RECORDS_REDIS_KEY] = good
+    if break_redis == "read_fails":
+        redis.fail = lambda command: True
+    else:
+        redis.data[start._RECORDS_REDIS_KEY] = json.dumps("broken")
+
+    status, body, still_there = delete(SPOT)
+    assert (status, body["restriction_type"], still_there) == (503, "records_unavailable", True)
+
+    # once Redis is readable again, the real reason is reported
+    redis.fail = lambda command: False
+    redis.data[start._RECORDS_REDIS_KEY] = good
+    status, body, still_there = delete(SPOT)
+    assert (status, body["block_reasons"], still_there) == (403, ["乾燥記録がある"], True)
+
+
+def test_delete_spot_without_records_still_works(redis, delete):
+    redis.data[start._RECORDS_REDIS_KEY] = json.dumps(start._redis_blob_encode(HISTORY))
+    status, _, still_there = delete(SPOT)
+    assert (status, still_there) == (200, False)
