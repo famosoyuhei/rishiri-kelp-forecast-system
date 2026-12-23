@@ -86,6 +86,14 @@ export async function onRequest({ request, env }) {
     return proxyToRender(request, env, '/delete');
   }
 
+  // 2026-12-25 (P0-2): see the identical comment in functions/add.js at
+  // its own write-pause check -- a same-request re-check of
+  // spotsD1WritesEnabled(env) right before deleteSpotByName() below was
+  // considered and deliberately NOT added, for the same reason: it cannot
+  // observe a flag change that happens after this request was already
+  // dispatched. The real mitigation is procedural; see
+  // confirmConvergedSnapshot() in scripts/test_d1_rollback_e2e.mjs and
+  // docs/cloudflare_slice2_d1_spots_setup.md §6.
   try {
     const data = await request.json();
     const name = data && data.name;

@@ -66,6 +66,25 @@ export async function onRequest({ request, env }) {
     return proxyToRender(request, env, '/add');
   }
 
+  // 2026-12-25 (P0-2, Astra必須残条件対応・書き込み停止と切り戻しの競合対策):
+  // this check at function entry is NOT re-run again right before
+  // insertSpot() below. That was considered as the "code-level
+  // mitigation" docs/cloudflare_slice2_d1_spots_setup.md's rollback
+  // section asks about for the race where a request already in flight
+  // when a write-pause takes effect still lands its write after a human
+  // has taken what they believe is the final rollback baseline. It was
+  // NOT added because it cannot work: spotsD1WritesEnabled(env) only reads
+  // env.SPOTS_D1_WRITES_ENABLED (functions/_shared/d1.js:47-49), a plain
+  // string binding Cloudflare Pages Functions bind once per deployment --
+  // it is provably identical for the whole lifetime of one already-
+  // dispatched invocation, so re-reading it later in this SAME function
+  // would always return the exact value it returned here, closing nothing.
+  // The real mitigation for this race is procedural (confirm two
+  // consecutive D1 snapshots agree before trusting a rollback baseline,
+  // not a single snapshot taken right after a 503 is observed) -- see
+  // confirmConvergedSnapshot() and e2e_17/e2e_18/e2e_19 in
+  // scripts/test_d1_rollback_e2e.mjs, and docs/cloudflare_slice2_d1_spots_setup.md
+  // §6's rollback procedure, for the actual fix and its tested boundary.
   try {
     const data = await request.json();
     const lat = Number(data && data.lat !== undefined ? data.lat : 0);

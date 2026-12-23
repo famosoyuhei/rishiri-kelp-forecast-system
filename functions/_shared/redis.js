@@ -707,6 +707,191 @@ export function recordsCsvContainsSpot(csvText, name) {
   return false;
 }
 
+// ── 2026-12-25 (P0-1, Astra必須残条件対応): writing a drying record
+// directly to Upstash, bypassing Render's own CSV-based /record handler --
+// functions/record.js's fallback path for the one case Render's own
+// hoshiba_spots.csv-based existence check gets wrong (a spot that exists in
+// D1 but has not yet been synced to the CSV by the manual export procedure,
+// docs/cloudflare_slice2_d1_spots_setup.md §6). start.py:3342-3345. ──
+export const VALID_RESULTS = ['完全乾燥', '概ね乾燥', '半乾燥', 'ほぼ乾燥なし'];
+export const VALID_STOP_CAUSES = [
+  '雨が降った', '霧が出た・昆布が湿り戻った', '飛散リスク・強風', '曇り続きで乾かなかった', '天候以外',
+];
+export const VALID_CORRECTION_REASONS = ['記録の誤り（日付・干場の選択ミス）', '判断が変わった（再評価）', 'その他'];
+
+// start.py:3347-3348.
+const RECORDS_CSV_TTL_SECONDS = 365 * 24 * 3600;
+
+/**
+ * `datetime.now(jst).strftime("%Y-%m-%dT%H:%M:%S+09:00")` (start.py:4285-4287),
+ * ported directly rather than via Intl/timezone APIs: JST has no DST and a
+ * fixed +9h UTC offset, so adding 9h to the current UTC instant and reading
+ * its UTC fields back out is exact.
+ */
+function nowJstIso() {
+  const jst = new Date(Date.now() + 9 * 60 * 60 * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${jst.getUTCFullYear()}-${pad(jst.getUTCMonth() + 1)}-${pad(jst.getUTCDate())}`
+    + `T${pad(jst.getUTCHours())}:${pad(jst.getUTCMinutes())}:${pad(jst.getUTCSeconds())}+09:00`;
+}
+
+/**
+ * The write-side counterpart of parseCsvRows() above: quotes a field only
+ * when it contains the delimiter, the quotechar, or a newline, doubling any
+ * inner quote -- RFC4180 QUOTE_MINIMAL, the same rule pandas' own to_csv()
+ * (what wrote every record this value will sit alongside) applies.
+ */
+function csvQuoteIfNeeded(value) {
+  const s = value === null || value === undefined ? '' : String(value);
+  if (/["\n\r,]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+function serializeCsvRows(rows) {
+  return `${rows.map((fields) => fields.map(csvQuoteIfNeeded).join(',')).join('\n')}\n`;
+}
+
+/**
+ * The write-side counterpart of decodeBase64Gzip() above: gzip+base64,
+ * matching start.py's _redis_blob_encode() (start.py:3351-3366)
+ * `base64.b64encode(gzip.compress(csv_str.encode('utf-8')))` exactly, via
+ * CompressionStream -- the Web Streams API counterpart of this file's own
+ * DecompressionStream usage, not a new dependency.
+ */
+async function encodeGzipBase64(text) {
+  const bytes = new TextEncoder().encode(text);
+  const cs = new CompressionStream('gzip');
+  const stream = new Blob([bytes]).stream().pipeThrough(cs);
+  const compressed = new Uint8Array(await new Response(stream).arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < compressed.length; i++) binary += String.fromCharCode(compressed[i]);
+  return btoa(binary);
+}
+
+/**
+ * Mirrors start.py's _obs_redis_set() (start.py:4699-4716) exactly: POSTs
+ * a single-command pipeline `['SET', key, JSON.stringify(blob), 'EX', ttl]`
+ * -- the outer pipeline array is the request body (one JSON encoding), and
+ * `blob` is JSON-stringified a SECOND time before being placed in it,
+ * because that is what Python's `json.dumps(data)` (line 4706) followed by
+ * `requests.post(..., json=[...])` (which JSON-encodes the whole list,
+ * including the already-JSON-string `payload` inside it) actually produces
+ * on the wire -- i.e. the raw value Upstash stores for this key is itself a
+ * JSON-quoted string, which is exactly what decodeRecordsBlob() above
+ * expects to `JSON.parse()` off the front on every read. THROWS (does not
+ * return false) on any failure, unlike the Python original -- this
+ * function's only caller (upsertRecordAndPersist() below) treats a failed
+ * persist as a reason to fail the whole request, not as a background
+ * best-effort step the way start.py's own retry-and-log-only treatment
+ * does (start.py:3398-3410) -- see that function's docstring for why.
+ */
+async function upstashSetRecordsCsv(env, blob) {
+  if (!upstashConfigured(env)) {
+    throw new Error('Upstash is not configured; cannot persist the drying record');
+  }
+  const url = String(env.UPSTASH_REDIS_REST_URL).replace(/\/+$/, '');
+  const resp = await fetch(`${url}/pipeline`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${env.UPSTASH_REDIS_REST_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify([['SET', RECORDS_CSV_KEY, JSON.stringify(blob), 'EX', RECORDS_CSV_TTL_SECONDS]]),
+  });
+  if (!resp.ok) {
+    throw new Error(`Upstash SET ${RECORDS_CSV_KEY} -> HTTP ${resp.status}`);
+  }
+  const results = await resp.json();
+  const ok = Array.isArray(results) && results.length > 0 && results[0] && results[0].result === 'OK';
+  if (!ok) {
+    throw new Error(`Upstash SET ${RECORDS_CSV_KEY} did not return OK (got: ${JSON.stringify(results)})`);
+  }
+}
+
+/**
+ * Upserts one drying record into hoshiba_records.csv (as stored in
+ * Upstash) and persists the result, reproducing add_record()'s
+ * update-or-append logic (start.py:4289-4323) exactly, INCLUDING the
+ * same-looking quirk at start.py:4313 where a brand-new record's
+ * `correction_reason` is always written as empty regardless of what the
+ * request supplied (only an UPDATE of an existing record applies
+ * `correction_reason` from the request) -- ported as-is, not "fixed",
+ * same as functions/add.js's documented treatment of generate_spot_name()'s
+ * own pre-existing quirk.
+ *
+ * Caller's responsibility (functions/record.js): validate `name`/`date`/
+ * `result` presence, the protected-spot check, and that `result`/
+ * `stop_cause`/`correction_reason` are each in their VALID_* list above --
+ * this function assumes all of that already passed, mirroring exactly
+ * where those checks sit relative to the existence check in start.py's own
+ * add_record() (the VALID_* checks, lines 4276-4283, run AFTER the
+ * existence check this whole P0-1 fix is about, lines 4265-4274 -- so by
+ * the time functions/record.js's fallback decides to call this function at
+ * all, Render itself never reached its own VALID_* checks for this
+ * request, and this function must perform them itself to not accept data
+ * Render would have rejected).
+ *
+ * NOT replicated here (documented, accepted gap -- same precedent as
+ * functions/delete.js's KML/JS-sync gap, docs/cloudflare_slice2_d1_spots_setup.md
+ * §5 "KML再生成について"): start.py's `_record_forecast_feedback()`
+ * (start.py:4331, forecast-accuracy auto-feedback bookkeeping) is NOT
+ * called from this path. This function only ever runs as
+ * functions/record.js's narrow fallback (D1 confirms the spot exists, but
+ * Render's own CSV-based check rejected the request anyway because the
+ * spot has not yet been synced to the CSV) -- the common case (a spot
+ * already present in both D1 and the CSV) is still handled by Render
+ * itself, feedback bookkeeping included.
+ *
+ * THROWS on any failure (decode, Upstash read, Upstash write) --
+ * functions/record.js wraps this in try/catch and returns 500, matching
+ * the "検証不能時はfail-closed" requirement for this whole fix.
+ *
+ * Returns `{ message, redisPersisted: true }` on success (`redisPersisted`
+ * is always true here since this function throws instead of returning
+ * false on a failed persist, unlike start.py's own `redis_persisted` field
+ * which can legitimately be `false` after a logged, swallowed retry
+ * failure -- this function has no such local-disk fallback to fall back
+ * to, so a failed persist is a hard failure, not a soft one).
+ */
+export async function upsertRecordAndPersist(env, { name, date, result, stop_cause, did_dry, collection_time, correction_reason }) {
+  const csvText = await recordsCsvTextOrThrow(env);
+  const rows = parseCsvRows(csvText).filter((fields) => !(fields.length === 1 && fields[0] === ''));
+
+  let matchIndex = -1;
+  for (let i = 1; i < rows.length; i++) {
+    if (rows[i][0] === date && rows[i][RECORDS_NAME_COLUMN_INDEX] === name) {
+      matchIndex = i;
+      break;
+    }
+  }
+
+  const didDryCell = did_dry === true ? 'True' : did_dry === false ? 'False' : (did_dry ?? '');
+  let message;
+
+  if (matchIndex !== -1) {
+    const existing = rows[matchIndex];
+    const currentCount = parseInt(existing[7], 10) || 0;
+    rows[matchIndex] = [
+      date, name, result, stop_cause ?? '', didDryCell, collection_time ?? '',
+      nowJstIso(), String(currentCount + 1), correction_reason ?? '',
+    ];
+    message = `記録が更新されました: ${name} (${date}) - ${result}`;
+  } else {
+    // start.py:4304-4314: correction_reason is always empty for a brand-new
+    // record -- see this function's docstring.
+    rows.push([date, name, result, stop_cause ?? '', didDryCell, collection_time ?? '', nowJstIso(), '0', '']);
+    message = `記録が追加されました: ${name} (${date}) - ${result}`;
+  }
+
+  const newCsvText = serializeCsvRows(rows);
+  const blob = await encodeGzipBase64(newCsvText);
+  await upstashSetRecordsCsv(env, blob);
+
+  return { message, redisPersisted: true };
+}
+
 // ── Cloudflare Slice 3 (docs/cloudflare_slice3_forecast_setup.md §1-§3) ──
 //
 // Reads start.py's forecast cutover cache entry for one spot:
