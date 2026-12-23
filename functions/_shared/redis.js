@@ -913,6 +913,61 @@ export async function archiveOverlayEntry(env, { field, raw }) {
   return Number(moved) === 1;
 }
 
+// ── Per-spot lock ──
+//
+// /delete checks "no records" and then deletes; /record checks "the spot
+// exists" and then saves. Interleaved, both can succeed and leave a record
+// without a spot. Two corrections of one record can likewise both read the
+// same correction_count. Each of these holds this lock for its duration.
+//
+// The TTL only matters if a holder dies: it exceeds D1_WRITE_DEADLINE_MS plus
+// D1's 30 s query limit (functions/_shared/d1.js). Requests sent directly to
+// Render do not take the lock.
+const SPOT_LOCK_TTL_SECONDS = 120;
+const SPOT_LOCK_WAIT_MS = 5000;
+const SPOT_LOCK_RETRY_MS = 150;
+const RELEASE_LOCK_LUA = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0";
+
+/**
+ * Waits up to 5 s for the lock on `name`. Returns `{ release }`, or null if
+ * someone else still holds it. THROWS if Upstash cannot be reached.
+ * release() never throws; an unreleased lock expires on its own.
+ */
+export async function acquireSpotLock(env, name) {
+  const key = `lock:spot:${name}`;
+  const token = crypto.randomUUID();
+  const giveUpAt = Date.now() + SPOT_LOCK_WAIT_MS;
+  for (;;) {
+    // eslint-disable-next-line no-await-in-loop
+    const [reply] = await upstashPipeline(env, [['SET', key, token, 'NX', 'EX', String(SPOT_LOCK_TTL_SECONDS)]]);
+    if (reply === 'OK') {
+      return {
+        async release() {
+          try {
+            await upstashPipeline(env, [['EVAL', RELEASE_LOCK_LUA, '1', key, token]]);
+          } catch (err) {
+            console.log(`[spot-lock] release failed, will expire: ${err}`);
+          }
+        },
+      };
+    }
+    if (Date.now() >= giveUpAt) return null;
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((resolve) => { setTimeout(resolve, SPOT_LOCK_RETRY_MS * (0.5 + Math.random())); });
+  }
+}
+
+export function spotBusyResponse() {
+  return new Response(
+    JSON.stringify({
+      status: 'error',
+      message: 'この干場は別の操作を処理中です。少し待ってからもう一度お試しください。',
+      restriction_type: 'spot_busy',
+    }),
+    { status: 409, headers: { 'Content-Type': 'application/json' } },
+  );
+}
+
 export function overlayConfigured(env) {
   return upstashConfigured(env);
 }

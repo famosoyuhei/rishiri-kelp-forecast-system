@@ -58,7 +58,7 @@
 // scripts/test_pages_functions_record_overlay.mjs for the reproductions.
 import { proxyToRender } from './_shared/proxy.js';
 import { spotsD1Enabled, spotsD1Misconfigured, getSpotByName } from './_shared/d1.js';
-import { upsertRecordAndPersist, VALID_RESULTS, VALID_STOP_CAUSES, VALID_CORRECTION_REASONS } from './_shared/redis.js';
+import { upsertRecordAndPersist, acquireSpotLock, spotBusyResponse, VALID_RESULTS, VALID_STOP_CAUSES, VALID_CORRECTION_REASONS } from './_shared/redis.js';
 import { mergeOverlayRecord } from './_shared/records_overlay.js';
 
 // Python's default repr() of a list of str -- single-quoted, comma-space
@@ -117,6 +117,27 @@ export async function onRequest({ request, env }) {
     return proxyToRender(forwardRequest, env, '/record');
   }
 
+  const name = data && data.name;
+  if (typeof name !== 'string' || !name) return saveRecord(env, data, forwardRequest);
+
+  let lock;
+  try {
+    lock = await acquireSpotLock(env, name);
+  } catch (err) {
+    // Without Upstash, recording through Render must keep working. This stays
+    // safe because /delete refuses to run when it cannot take the lock.
+    console.log(`[record] continuing without the spot lock: ${err}`);
+    return saveRecord(env, data, forwardRequest);
+  }
+  if (!lock) return spotBusyResponse();
+  try {
+    return await saveRecord(env, data, forwardRequest);
+  } finally {
+    await lock.release();
+  }
+}
+
+async function saveRecord(env, data, forwardRequest) {
   const name = data && data.name;
   if (typeof name === 'string' && name) {
     let spot;

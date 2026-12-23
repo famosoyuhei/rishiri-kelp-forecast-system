@@ -440,6 +440,14 @@ fail-closedで500を返し、Renderへはプロキシしない（判定不能な
 `_record_forecast_feedback()`は動かない。下記の統合時にRenderの`/record`を
 通すため、そこで実行される。
 
+###### 同じ地点への同時操作
+
+`/record`と`/delete`は、同じ地点についてRedisのロック（`lock:spot:<name>`、
+120秒で失効）を取って順番に処理する。地点のない記録が残ることと、同時訂正で
+訂正回数が欠けることを防ぐ。5秒待っても取れなければ409（`spot_busy`）を返す。
+Upstashに接続できないとき、`/delete`は中止し、`/record`はロックなしで続行する。
+Renderへ直接送られたリクエストはこのロックの対象外（W2の停止が前提）。
+
 ###### フォールバック記録の読み取り・訂正・削除・統合
 
 Renderはフォールバック記録を参照できない。`SPOTS_D1_ENABLED=true`の間は
@@ -460,8 +468,9 @@ Pages側が次のように補う。
 
 1. `UPSTASH_REDIS_REST_URL`・`UPSTASH_REDIS_REST_TOKEN`を設定した端末で
    `node scripts/merge_records_overlay.mjs`を実行する（何も書き込まない）
-2. 内容を確認し、`--apply`を付けて実行する。記録の入力が少ない時間帯に行う
-   （実行中に同じ地点・日付がRenderで訂正されると、古い値で上書きし得る）
+2. 内容を確認し、`--apply`を付けて実行する。Pages経由の同時訂正とは地点ごとの
+   ロックで排他されるが、Renderへ直接送られた訂正は対象外なので、記録の入力が
+   少ない時間帯に行う。`spot_busy`は処理中の地点で、再実行すればよい
 3. 残件0で終了コード0になる。`pending_csv_export`はRenderのCSVに地点がまだ
    ない記録で、エクスポート後に再実行する。地点自体が削除済みなら、管理者の
    `DELETE /record/<name>/<date>`で消す
@@ -601,8 +610,8 @@ Yuhei自身が初回実行時に本節の各手順を1つずつ確認しなが�
    - `/add`・`/delete`は、受付から20秒（`functions/_shared/d1.js`の
      `D1_WRITE_DEADLINE_MS`）を過ぎると、D1へ書き込まず503
      （`d1_write_deadline_exceeded`）を返す。`/delete`は停止フラグの判定から
-     D1の`DELETE`までにUpstashを3回読むため（記録CSV・フォールバック記録・
-     LINE登録）、この上限がないと遅延がそのまま書き込みの遅れになる。
+     D1の`DELETE`までにロック待ち（最長5秒程度）とUpstashの読み取り3回
+     （記録CSV・フォールバック記録・LINE登録）を行うため、この上限がないと遅延がそのまま書き込みの遅れになる。
      各読み取りにも5秒のタイムアウトがある
    - 発行済みのD1クエリは最長30秒（Cloudflare公式ドキュメント「D1 Limits」の
      Maximum SQL query duration）

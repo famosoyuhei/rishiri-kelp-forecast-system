@@ -7,7 +7,7 @@
 // through Render also runs its forecast-accuracy feedback, which the fallback
 // skips.
 import { DEFAULT_RENDER_ORIGIN } from './proxy.js';
-import { archiveOverlayEntry, overlayConfigured, readOverlayEntries, readOverlayEntry } from './redis.js';
+import { acquireSpotLock, archiveOverlayEntry, overlayConfigured, readOverlayEntries, readOverlayEntry } from './redis.js';
 
 const RENDER_TIMEOUT_MS = 60_000; // Render may be cold-starting.
 
@@ -57,11 +57,26 @@ async function mergeEntry(env, entry, { apply }) {
   return (await archiveOverlayEntry(env, entry)) ? 'merged' : 'changed_meanwhile';
 }
 
-/** Merges one spot/day if the overlay holds it. Returns null if it does not. */
+/**
+ * Merges one spot/day if the overlay holds it. Returns null if it does not.
+ * The caller holds the spot's lock where possible (functions/record.js).
+ */
 export async function mergeOverlayRecord(env, name, date) {
   if (!overlayConfigured(env)) return null;
   const entry = await readOverlayEntry(env, name, date);
   return entry ? mergeEntry(env, entry, { apply: true }) : null;
+}
+
+// Re-reads the entry under the lock, so a correction made through Pages since
+// the listing is neither missed nor overwritten with the older value.
+async function mergeLocked(env, { name, date }) {
+  const lock = await acquireSpotLock(env, name);
+  if (!lock) return 'spot_busy';
+  try {
+    return (await mergeOverlayRecord(env, name, date)) ?? 'already_merged';
+  } finally {
+    await lock.release();
+  }
 }
 
 /**
@@ -73,8 +88,11 @@ export async function mergeAllOverlayRecords(env, { apply = false } = {}) {
   for (const entry of await readOverlayEntries(env)) {
     let outcome;
     try {
-      // eslint-disable-next-line no-await-in-loop
-      outcome = await mergeEntry(env, entry, { apply });
+      outcome = apply && entry.row && entry.row.name && entry.row.date
+        // eslint-disable-next-line no-await-in-loop
+        ? await mergeLocked(env, entry.row)
+        // eslint-disable-next-line no-await-in-loop
+        : await mergeEntry(env, entry, { apply });
     } catch (err) {
       outcome = `error: ${err.message}`;
     }

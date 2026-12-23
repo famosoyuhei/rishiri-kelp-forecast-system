@@ -1,10 +1,11 @@
 // Lifecycle of records held in the D1-fallback overlay: visible, correctable,
-// deletable and mergeable (PR #43 read-only review, blocker 1), and a bounded
-// gate -> D1-write interval for /add and /delete (blocker 2).
+// deletable and mergeable (PR #43 read-only review, blocker 1), a bounded
+// gate -> D1-write interval for /add and /delete (blocker 2), and mutual
+// exclusion of operations on the same spot.
 //
 // Everything runs through the real route handlers against one stateful fake
-// of Upstash + Render. The fake's EVAL reproduces the compare-and-archive
-// semantics of the one Lua script in functions/_shared/redis.js.
+// of Upstash + Render. The fake's EVAL reproduces the semantics of the two Lua
+// scripts in functions/_shared/redis.js (archive entry, release lock).
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
 import { onRequest as recordPost } from '../functions/record.js';
@@ -27,10 +28,18 @@ const nowJst = () => `${new Date(Date.now() + 9 * 36e5).toISOString().slice(0, 1
 function world({ d1 = [], csv = [] } = {}) {
   const w = {
     d1: new Set(d1), csv: new Set(csv), render: new Map(), hashes: { [OVERLAY]: new Map(), [ARCHIVE]: new Map() },
-    persisted: true, hashDown: false, hangKey: null, beforeInsert: null,
+    locks: new Map(), persisted: true, hashDown: false, hangKey: null, beforeInsert: null,
   };
   const reply = (body, status = 200) => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status });
   const redis = ([op, ...a]) => {
+    if (op === 'SET' && a.includes('NX')) {
+      if (w.locks.has(a[0])) return null;
+      w.locks.set(a[0], a[1]);
+      return 'OK';
+    }
+    if (op === 'EVAL' && a[1] === '1') {
+      return w.locks.get(a[2]) === a[3] && w.locks.delete(a[2]) ? 1 : 0;
+    }
     if (op === 'EVAL') {
       const [, , from, to, field, expected] = a;
       if (w.hashes[from].get(field) !== expected) return 0;
@@ -51,9 +60,11 @@ function world({ d1 = [], csv = [] } = {}) {
       if (w.hangKey && decodeURIComponent(u.pathname).includes(w.hangKey)) {
         return new Promise((_res, rej) => init.signal?.addEventListener('abort', () => rej(new Error('aborted'))));
       }
+      if (w.onUpstash) await w.onUpstash(u, init);
       if (u.pathname.startsWith('/get/')) {
         if (u.pathname.includes('line_subscriptions')) return reply({ result: null });
-        const blob = zlib.gzipSync(`${HEADER}\n`).toString('base64');
+        const rows = w.csvKeyFollowsRender ? [...w.render.values()].map((r) => `${r.date},${r.name},${r.result},,,,,0,\n`) : [];
+        const blob = zlib.gzipSync(`${HEADER}\n${rows.join('')}`).toString('base64');
         return reply({ result: JSON.stringify(blob) });
       }
       if (w.hashDown) return reply({ error: 'down' }, 500);
@@ -278,6 +289,76 @@ for (const [label, route, body, spots] of [
     assert.equal((await r.json()).restriction_type, 'd1_write_deadline_exceeded');
   });
 }
+
+// ── Same-spot mutual exclusion ──
+await check('record_during_delete_cannot_leave_an_orphan_record', async (use) => {
+  const w = use(world({ d1: ['H_C'] }));
+  let recording;
+  // /delete has already seen "no records" when the record request arrives.
+  w.onUpstash = async (u) => {
+    if (!u.pathname.includes('line_subscriptions') || recording) return;
+    recording = record(w, 'H_C', '完全乾燥');
+    await new Promise((res) => { setTimeout(res, 300); });
+  };
+  const deleted = await post(w, deleteSpot, '/delete', { name: 'H_C' });
+  const recorded = await recording;
+  assert.equal(deleted.status, 207);
+  assert.equal(recorded.status, 400, 'the record must be refused, not acknowledged');
+  assert.equal(w.hashes[OVERLAY].size, 0);
+});
+
+await check('delete_during_record_is_refused', async (use) => {
+  const w = use(world({ d1: ['H_B'], csv: ['H_B'] }));
+  const inner = w.fetch;
+  let deleting;
+  // The record is on its way to Render when /delete starts its checks.
+  globalThis.fetch = async (url, init) => {
+    if (String(url) === 'http://render.test/record') {
+      deleting = post(w, deleteSpot, '/delete', { name: 'H_B' });
+      await Promise.race([deleting, new Promise((res) => { setTimeout(res, 300); })]);
+    }
+    return inner(url, init);
+  };
+  // Render's save is reflected in the CSV key that /delete reads.
+  w.csvKeyFollowsRender = true;
+  assert.equal((await record(w, 'H_B', '完全乾燥')).status, 200);
+  assert.equal((await deleting).status, 403);
+  assert.ok(w.d1.has('H_B'));
+});
+
+await check('concurrent_corrections_count_every_correction', async (use) => {
+  const w = use(world({ d1: ['H_C'] }));
+  w.onUpstash = () => new Promise((res) => { setTimeout(res, 5); });
+  const all = await Promise.all(Array.from({ length: 8 }, () => record(w, 'H_C', '完全乾燥')));
+  assert.ok(all.every((r) => r.status === 200));
+  assert.equal(JSON.parse(w.hashes[OVERLAY].get(field('H_C'))).correction_count, 7);
+});
+
+await check('lock_is_released_after_every_outcome', async (use) => {
+  const w = use(world({ d1: ['H_C'] }));
+  await record(w, 'H_C', '完全乾燥');
+  await record(w, 'H_NONE', '完全乾燥');
+  await record(w, 'H_C', '無効な値');
+  await post(w, deleteSpot, '/delete', { name: 'H_C' }); // 403
+  assert.equal(w.locks.size, 0);
+});
+
+await check('held_lock_yields_409_and_changes_nothing', async (use) => {
+  const w = use(world({ d1: ['H_C'] }));
+  w.locks.set('lock:spot:H_C', 'someone-else');
+  const [r, d] = await Promise.all([record(w, 'H_C', '完全乾燥'), post(w, deleteSpot, '/delete', { name: 'H_C' })]);
+  assert.deepEqual([r.status, d.status], [409, 409]);
+  assert.equal(w.hashes[OVERLAY].size, 0);
+  assert.ok(w.d1.has('H_C'));
+  assert.equal(w.locks.get('lock:spot:H_C'), 'someone-else');
+});
+
+await check('upstash_outage_does_not_stop_normal_recording', async (use) => {
+  const w = use(world({ d1: ['H_B'], csv: ['H_B'] }));
+  w.hashDown = true;
+  assert.equal((await record(w, 'H_B', '半乾燥')).status, 200);
+  assert.equal((await post(w, deleteSpot, '/delete', { name: 'H_B' })).status, 500, 'but deleting stays blocked');
+});
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

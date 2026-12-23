@@ -397,6 +397,9 @@ function mockUpstash({ recordsResult, lineResult = null, omitRecordsResultField 
     // empty, so these pre-existing CSV/LINE-focused tests are unaffected.
     if (u.endsWith('/pipeline')) {
       const body = JSON.parse(init.body);
+      // The per-spot lock: always free here.
+      if (body[0][0] === 'SET' && body[0][1].startsWith('lock:spot:')) return { ok: true, json: async () => ([{ result: 'OK' }]) };
+      if (body[0][0] === 'EVAL') return { ok: true, json: async () => ([{ result: 1 }]) };
       if (body.length === 1 && body[0][0] === 'HGETALL' && body[0][1] === 'hoshiba_records:d1_fallback_overlay') {
         return { ok: true, json: async () => ([{ result: [] }]) };
       }

@@ -51,7 +51,7 @@
 import { proxyToRender } from './_shared/proxy.js';
 import { spotsD1Enabled, spotsD1Misconfigured, spotsD1WritesEnabled, getSpotByName, deleteSpotByName, d1WriteDeadlineResponse } from './_shared/d1.js';
 import { PROTECTED_SPOT_NAMES } from './_shared/spots.js';
-import { isSpotLineSubscribed, recordsCsvTextOrThrow, recordsCsvContainsSpot, overlayContainsSpot } from './_shared/redis.js';
+import { isSpotLineSubscribed, recordsCsvTextOrThrow, recordsCsvContainsSpot, overlayContainsSpot, acquireSpotLock, spotBusyResponse } from './_shared/redis.js';
 
 const PROTECTED_SPOT_DESCRIPTIONS = {
   A_1783_1383: 'アメダス沓形（公式観測点）',
@@ -61,6 +61,7 @@ const PROTECTED_SPOT_DESCRIPTIONS = {
 
 export async function onRequest({ request, env }) {
   const startedAtMs = Date.now();
+  let lock = null;
   if (request.method !== 'POST') {
     return proxyToRender(request, env, '/delete');
   }
@@ -143,6 +144,12 @@ export async function onRequest({ request, env }) {
       );
     }
 
+    // Held from before the checks until after the write, so that no /record
+    // can slip in between. If Upstash is unreachable this throws, like the
+    // checks below: no lock, no delete.
+    lock = await acquireSpotLock(env, name);
+    if (!lock) return spotBusyResponse();
+
     const spot = await getSpotByName(env, name);
     if (!spot) {
       return json({ status: 'error', message: '指定された干場が見つかりません' }, 404);
@@ -193,7 +200,15 @@ export async function onRequest({ request, env }) {
     const tooLate = d1WriteDeadlineResponse(startedAtMs);
     if (tooLate) return tooLate;
 
-    const deleted = await deleteSpotByName(env, name);
+    let deleted;
+    try {
+      deleted = await deleteSpotByName(env, name);
+    } catch (err) {
+      // The DELETE may still take effect in D1: let the lock expire instead of
+      // letting a /record in now.
+      lock = null;
+      throw err;
+    }
     if (!deleted) {
       return json({ status: 'error', message: '指定された干場が見つかりません' }, 404);
     }
@@ -209,6 +224,8 @@ export async function onRequest({ request, env }) {
     );
   } catch (err) {
     return json({ status: 'error', message: String(err) }, 500);
+  } finally {
+    if (lock) await lock.release();
   }
 }
 

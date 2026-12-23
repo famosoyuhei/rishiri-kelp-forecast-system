@@ -138,6 +138,9 @@ function makeMockFetch({ initialRecordsCsv, renderHandler }) {
           for (const [field, value] of overlay.entries()) flat.push(field, value);
           return { result: flat };
         }
+        // The per-spot lock: always free here.
+        if (name === 'SET' && key.startsWith('lock:spot:')) return { result: 'OK' };
+        if (name === 'EVAL') return { result: 1 };
         if (name === 'HGET' && key === OVERLAY_KEY) {
           return { result: overlay.get(rest[0]) ?? null };
         }
@@ -375,7 +378,7 @@ async function run() {
         renderHandler: renderStaleCsvRejection('H_0006_0006'),
       });
       const wrappedFn = async (url, init) => {
-        if (String(url).endsWith('/pipeline') && /"(HSET|SET|EVAL)"/.test(init.body)) setCalled = true;
+        if (String(url).endsWith('/pipeline') && /"(HSET|SET)","hoshiba_records:/.test(init.body)) setCalled = true;
         return fn(url, init);
       };
       await withMockFetch(wrappedFn, async () => {

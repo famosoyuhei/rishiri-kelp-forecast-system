@@ -16,6 +16,7 @@ import { onRequest as addOnRequest } from '../functions/add.js';
 import { onRequest as deleteOnRequest } from '../functions/delete.js';
 import { onRequest as recordOnRequest } from '../functions/record.js';
 import { onRequest as spotsOnRequest } from '../functions/api/spots.js';
+import { onRequest as arrayJsOnRequest } from '../functions/all_spots_array.js.js';
 
 let passed = 0;
 let failures = 0;
@@ -75,6 +76,13 @@ async function run() {
         env,
       }),
     },
+    {
+      name: 'all_spots_array',
+      call: (env) => arrayJsOnRequest({
+        request: new Request('https://example.pages.dev/all_spots_array.js', { method: 'GET' }),
+        env: { ...env, ASSETS: { fetch: (request) => fetch(request.url) } },
+      }),
+    },
   ];
 
   for (const { name, call } of cases) {
@@ -86,7 +94,7 @@ async function run() {
           // misconfiguration this fix targets.
           const env = { SPOTS_D1_ENABLED: 'true' };
           const response = await call(env);
-          const body = await response.json();
+          const body = await response.text();
           assert.equal(response.status, 500, `${name}.js must return 500, got ${response.status} / ${JSON.stringify(body)}`);
           assert.match(
             JSON.stringify(body),

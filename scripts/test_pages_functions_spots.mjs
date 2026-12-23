@@ -350,6 +350,9 @@ async function run() {
       // about the overlay.
       if (String(url).endsWith('/pipeline')) {
         const body = JSON.parse(init.body);
+        // The per-spot lock: always free here.
+        if (body[0][0] === 'SET' && body[0][1].startsWith('lock:spot:')) return { ok: true, json: async () => ([{ result: 'OK' }]) };
+        if (body[0][0] === 'EVAL') return { ok: true, json: async () => ([{ result: 1 }]) };
         if (body.length === 1 && body[0][0] === 'HGETALL' && body[0][1] === 'hoshiba_records:d1_fallback_overlay') {
           return { ok: true, json: async () => ([{ result: [] }]) };
         }
@@ -397,7 +400,12 @@ async function run() {
   }
 
   await withMockFetch(
-    async (url) => {
+    async (url, init) => {
+      if (String(url).endsWith('/pipeline')) {
+        // The per-spot lock: always free here.
+        const [[op]] = JSON.parse(init.body);
+        return { ok: true, json: async () => ([{ result: op === 'SET' ? 'OK' : op === 'HGETALL' ? [] : 1 }]) };
+      }
       if (String(url).includes('/get/hoshiba_records%3Acsv')) {
         // 2026-12-20 fix: this used to be the BARE gzip+base64 blob (no
         // surrounding JSON-string quoting), which is NOT what start.py's
