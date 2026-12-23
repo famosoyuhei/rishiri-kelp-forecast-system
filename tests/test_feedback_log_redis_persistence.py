@@ -56,7 +56,7 @@ def feedback_file(tmp_path, monkeypatch):
     return path
 
 
-def test_feedback_log_redis_save_sends_compressed_blob_not_raw_csv(monkeypatch):
+def test_feedback_log_redis_save_sends_compressed_blob_not_raw_csv(feedback_file, monkeypatch):
     """The exact fix: the Redis payload must be the gzip+base64 blob, not
     the raw CSV text, so a large feedback_log.csv doesn't hit Upstash's
     10MB request-size cap the way it did from 2026-09-01 onward."""
@@ -65,16 +65,16 @@ def test_feedback_log_redis_save_sends_compressed_blob_not_raw_csv(monkeypatch):
         start, "_obs_redis_set",
         lambda key, data, ttl=None: calls.append((key, data, ttl)) or True,
     )
-    df = pd.read_csv(StringIO(SAMPLE_FEEDBACK_CSV))
+    feedback_file.write_text(SAMPLE_FEEDBACK_CSV, encoding="utf-8")
 
-    ok = start._feedback_log_redis_save(df)
+    ok = start._feedback_log_redis_save(str(feedback_file))
 
     assert ok is True
     assert len(calls) == 1
     key, data, ttl = calls[0]
     assert key == start._FEEDBACK_REDIS_KEY
-    assert data != df.to_csv(index=False)  # not the raw CSV -- it's compressed
-    assert "H_2480_2198" in start._redis_blob_decode(data)
+    assert data != SAMPLE_FEEDBACK_CSV  # not the raw CSV -- it's compressed
+    assert start._redis_blob_decode(data) == SAMPLE_FEEDBACK_CSV
     assert ttl == start._FEEDBACK_REDIS_TTL
 
 
@@ -171,7 +171,8 @@ def test_prune_archives_then_removes_rows_older_than_365_days(feedback_file, mon
         lambda key, data, ttl=None: archive_calls.append((key, data, ttl)) or True,
     )
     saved = []
-    monkeypatch.setattr(start, "_feedback_log_redis_save", lambda df: saved.append(df) or True)
+    monkeypatch.setattr(start, "_feedback_log_redis_save",
+                        lambda path: saved.append(open(path, encoding="utf-8").read()) or True)
 
     result = start._archive_and_prune_old_feedback_rows()
 
@@ -187,7 +188,7 @@ def test_prune_archives_then_removes_rows_older_than_365_days(feedback_file, mon
     assert "H_OLD_SPOT" in start._redis_blob_decode(archive_blob)
 
     assert len(saved) == 1  # feedback_log.csv re-saved to Redis with the trimmed rows
-    assert "H_OLD_SPOT" not in saved[0].to_csv(index=False)
+    assert "H_OLD_SPOT" not in saved[0]
 
 
 def test_prune_merges_into_existing_archive_without_duplicating(feedback_file, monkeypatch):

@@ -130,7 +130,8 @@ def test_persists_to_redis_after_writing(feedback_env, monkeypatch):
     monkeypatch.setattr(start, "_obs_redis_get",
                          lambda key: [SAMPLE_FC] if key == "forecast:hist:H_1631_1434:20260702" else None)
     saved = []
-    monkeypatch.setattr(start, "_feedback_log_redis_save", lambda df: saved.append(df) or True)
+    monkeypatch.setattr(start, "_feedback_log_redis_save",
+                        lambda path: saved.append(start.pd.read_csv(path)) or True)
 
     start._record_forecast_feedback("H_1631_1434", "2026-07-02", "完全乾燥")
 

@@ -10,6 +10,7 @@ import csv
 import math
 import functools
 import gzip
+import shutil
 import base64
 import hmac
 import logging
@@ -3771,15 +3772,103 @@ _FEEDBACK_REDIS_KEY = 'feedback_log:csv'
 _FEEDBACK_REDIS_TTL = 365 * 24 * 3600  # 1年（デプロイをまたいで恒久保持）
 
 
-def _feedback_log_redis_save(df) -> bool:
-    """feedback_log DataFrame を CSV 文字列として Redis に永続保存する。
+# feedback_log.csv は1日に約2,300行増え、365日分残る（数十万行）。全行をDataFrameや
+# 1本の文字列にすると、照合のたびに512MBの上限へ近づきOOMになるため、書き換える日の行
+# だけをメモリに載せ、残りは1行ずつ書き写す。読み取りから保存までの間に別の書き込みが
+# 入ると行がずれるので、書き換えは必ずこのロックの中で行う。
+# 順序は _records_lock → _feedback_lock。この中で _records_lock を取らないこと。
+_feedback_lock = threading.RLock()
+
+
+def _with_feedback_lock(func):
+    @functools.wraps(func)
+    def locked(*args, **kwargs):
+        with _feedback_lock:
+            return func(*args, **kwargs)
+    return locked
+
+
+def _read_feedback_rows(match) -> pd.DataFrame:
+    """feedback_log.csv のうち match(date文字列) が真の行だけを、元の順番で返す。
+
+    列はすべてobject型にする。1日分だけ読むと全行が空の列がfloat型になり、
+    そこへ文字列を書き込めなくなるため。
+    """
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator='\n')
+    if os.path.exists(FEEDBACK_FILE):
+        with open(FEEDBACK_FILE, 'r', encoding='utf-8', newline='') as f:
+            reader = csv.reader(f)
+            header = next(reader, None)
+            if header:
+                writer.writerow(header)
+                date_col = header.index('date') if 'date' in header else None
+                if date_col is not None:
+                    writer.writerows(r for r in reader if r and match(r[date_col]))
+    if not out.tell():
+        return pd.DataFrame(columns=FEEDBACK_COLUMNS)
+    out.seek(0)
+    df = pd.read_csv(out).astype(object)
+    for col in FEEDBACK_COLUMNS:
+        if col not in df.columns:
+            df[col] = None
+    return df
+
+
+def _replace_feedback_rows(match, df) -> int:
+    """match が真の行を df の行で置き換え、ほかの行は書き換えずに残す。残した行数を返す。
+
+    df は _read_feedback_rows(match) の結果に、新しい行を末尾へ足したもの（または、
+    行を取り除くための空のDataFrame）。一時ファイルに書き終えてから差し替えるので、
+    途中で落ちても元のファイルは壊れない。
+    """
+    kept = 0
+    tmp_path = f'{FEEDBACK_FILE}.tmp'
+    new_rows = csv.reader(io.StringIO(df.to_csv(index=False)))
+    header = next(new_rows)
+    with open(tmp_path, 'w', encoding='utf-8', newline='') as dst:
+        writer = csv.writer(dst, lineterminator='\n')
+        old_header = None
+        if os.path.exists(FEEDBACK_FILE):
+            with open(FEEDBACK_FILE, 'r', encoding='utf-8', newline='') as src:
+                reader = csv.reader(src)
+                old_header = next(reader, None)
+                if old_header and 'date' in old_header:
+                    header = old_header + [c for c in header if c not in old_header]
+                    writer.writerow(header)
+                    date_col = old_header.index('date')
+                    padding = [''] * (len(header) - len(old_header))
+                    for row in reader:
+                        if not row:
+                            continue
+                        if match(row[date_col]):
+                            row = next(new_rows, None)
+                            if row is not None:
+                                writer.writerow(row)
+                        else:
+                            writer.writerow(row + padding)
+                            kept += 1
+                else:
+                    old_header = None
+        if not old_header:
+            writer.writerow(header)
+        writer.writerows(new_rows)
+    os.replace(tmp_path, FEEDBACK_FILE)
+    return kept
+
+
+def _feedback_log_redis_save(path) -> bool:
+    """feedback_log.csv（path）を圧縮して Redis に永続保存する。
 
     デプロイごとにエフェメラルファイルが消えても Redis から復元できるようにするため、
-    feedback_log.csv への書き込みと必ずセットで呼ぶこと。
+    feedback_log.csv への書き込みと必ずセットで呼ぶこと。形式は _redis_blob_encode()
+    と同じだが、CSV全体を文字列にせずファイルから少しずつ圧縮する。
     """
     try:
-        csv_str = df.to_csv(index=False)
-        blob = _redis_blob_encode(csv_str)
+        packed = io.BytesIO()
+        with open(path, 'rb') as src, gzip.GzipFile(fileobj=packed, mode='wb') as gz:
+            shutil.copyfileobj(src, gz)
+        blob = base64.b64encode(packed.getbuffer()).decode('ascii')
         ok = _obs_redis_set(_FEEDBACK_REDIS_KEY, blob, ttl=_FEEDBACK_REDIS_TTL)
         if not ok:
             app.logger.warning('[feedback_redis] Redis save returned False')
@@ -3789,6 +3878,20 @@ def _feedback_log_redis_save(df) -> bool:
         return False
 
 
+def _open_redis_blob_text(raw: str):
+    """_redis_blob_decode() と同じ内容を、全体を展開せずに読めるテキストとして開く。"""
+    try:
+        packed = io.BytesIO(base64.b64decode(raw))
+        with gzip.GzipFile(fileobj=packed) as gz:
+            while gz.read(1 << 20):  # 壊れたデータを途中まで書き出さないよう、先に最後まで読む
+                pass
+        packed.seek(0)
+        return io.TextIOWrapper(gzip.GzipFile(fileobj=packed), encoding='utf-8', newline='')
+    except Exception:
+        return io.StringIO(raw, newline='')  # 2026-09-10以前の無圧縮の値
+
+
+@_with_feedback_lock
 def _feedback_log_redis_restore() -> bool:
     """Redis から feedback_log.csv をローカルに復元する。
 
@@ -3801,11 +3904,13 @@ def _feedback_log_redis_restore() -> bool:
     raw = _obs_redis_get(_FEEDBACK_REDIS_KEY)
     if not raw or not isinstance(raw, str):
         return False
-    csv_str = _redis_blob_decode(raw)
     try:
-        with open(FEEDBACK_FILE, 'w', encoding='utf-8') as f:
-            f.write(csv_str)
-        app.logger.info('[feedback_redis] restored feedback_log.csv from Redis (%d chars)', len(csv_str))
+        tmp_path = f'{FEEDBACK_FILE}.tmp'
+        with _open_redis_blob_text(raw) as src, open(tmp_path, 'w', encoding='utf-8', newline='') as dst:
+            shutil.copyfileobj(src, dst, 1 << 20)
+        os.replace(tmp_path, FEEDBACK_FILE)
+        app.logger.info('[feedback_redis] restored feedback_log.csv from Redis (%d bytes)',
+                        os.path.getsize(FEEDBACK_FILE))
         return True
     except Exception as e:
         app.logger.error('[feedback_redis] restore error: %s', e)
@@ -3825,6 +3930,7 @@ _FEEDBACK_ARCHIVE_REDIS_KEY = 'feedback_log:archive:csv'
 _FEEDBACK_ARCHIVE_REDIS_TTL = 10 * 365 * 24 * 3600
 
 
+@_with_feedback_lock
 def _archive_and_prune_old_feedback_rows() -> dict:
     """feedback_log.csv のうち365日より古い（＝どのAPIからも二度と参照されない）
     行を feedback_log:archive:csv （長期TTL）へ退避してから本体から取り除く。
@@ -3835,24 +3941,20 @@ def _archive_and_prune_old_feedback_rows() -> dict:
     """
     if not os.path.exists(FEEDBACK_FILE):
         return {'ok': True, 'archived': 0, 'note': 'feedback_log.csv なし'}
+    cutoff = pd.Timestamp.now(tz=JST).normalize().tz_localize(None) - pd.Timedelta(days=_FEEDBACK_RETENTION_DAYS)
+
+    @functools.lru_cache(maxsize=None)
+    def is_old(date_text):
+        # 日付が壊れている(NaT)行は誤って消さないよう保持側に残す（NaTとの比較は常にFalse）
+        return bool(pd.to_datetime(date_text, errors='coerce') < cutoff)
+
     try:
-        fb_df = pd.read_csv(FEEDBACK_FILE)
+        old_rows = _read_feedback_rows(is_old)
     except Exception as e:
         return {'ok': False, 'archived': 0, 'note': f'feedback_log.csv 読み込み失敗: {e}'}
 
-    if fb_df.empty or 'date' not in fb_df.columns:
-        return {'ok': True, 'archived': 0, 'note': '対象データなし'}
-
-    dates = pd.to_datetime(fb_df['date'], errors='coerce')
-    cutoff = pd.Timestamp.now(tz=JST).normalize() - pd.Timedelta(days=_FEEDBACK_RETENTION_DAYS)
-    # 日付が壊れている(NaT)行は誤って消さないよう保持側に残す
-    is_old = dates.notna() & (dates.dt.tz_localize(JST) < cutoff)
-
-    if not is_old.any():
+    if old_rows.empty:
         return {'ok': True, 'archived': 0, 'note': f'{_FEEDBACK_RETENTION_DAYS}日超の行なし'}
-
-    old_rows = fb_df[is_old]
-    keep_rows = fb_df[~is_old]
 
     existing_raw = _obs_redis_get(_FEEDBACK_ARCHIVE_REDIS_KEY)
     combined = old_rows
@@ -3875,13 +3977,13 @@ def _archive_and_prune_old_feedback_rows() -> dict:
         app.logger.error('[feedback_prune] archive write failed — keeping old rows in place, skipping deletion')
         return {'ok': False, 'archived': 0, 'note': 'アーカイブ書き込み失敗のため削除は見送り'}
 
-    keep_rows.to_csv(FEEDBACK_FILE, index=False)
-    _feedback_log_redis_save(keep_rows)
+    remaining = _replace_feedback_rows(is_old, old_rows.iloc[:0])
+    _feedback_log_redis_save(FEEDBACK_FILE)
     app.logger.info(
         '[feedback_prune] archived %d row(s) older than %d days, %d remain in feedback_log.csv',
-        len(old_rows), _FEEDBACK_RETENTION_DAYS, len(keep_rows),
+        len(old_rows), _FEEDBACK_RETENTION_DAYS, remaining,
     )
-    return {'ok': True, 'archived': len(old_rows), 'remaining': len(keep_rows)}
+    return {'ok': True, 'archived': len(old_rows), 'remaining': remaining}
 
 
 def _load_spot_metadata_map() -> dict:
@@ -4360,6 +4462,7 @@ def get_accuracy_sheet_summaries():
         return jsonify({'status': 'error', 'message': str(e)}), 500
 
 
+@_with_feedback_lock
 def _record_forecast_feedback(name, date_str, result):
     """
     記録追加・更新のたびに呼び出す。
@@ -4408,13 +4511,9 @@ def _record_forecast_feedback(name, date_str, result):
 
         # 既存フィードバックログを読み込み
         _feedback_log_redis_restore()  # デプロイ後にローカルファイルが消えていれば Redis から復元
-        try:
-            fb_df = pd.read_csv(FEEDBACK_FILE)
-            for col in FEEDBACK_COLUMNS:
-                if col not in fb_df.columns:
-                    fb_df[col] = None
-        except FileNotFoundError:
-            fb_df = pd.DataFrame(columns=FEEDBACK_COLUMNS)
+        def same_day(d):
+            return d == date_str
+        fb_df = _read_feedback_rows(same_day)
 
         new_rows = []
         for fc_data in fc_data_list:
@@ -4478,10 +4577,10 @@ def _record_forecast_feedback(name, date_str, result):
         if new_rows:
             fb_df = pd.concat([fb_df, pd.DataFrame(new_rows)], ignore_index=True)
 
-        fb_df.to_csv(FEEDBACK_FILE, index=False, encoding='utf-8')
+        _replace_feedback_rows(same_day, fb_df)
         # 主: デプロイをまたいで永続化（_auto_compare_precip_forecast()の定期実行を待たず、
         # 記録提出のたびに即座に保護する。records/2026-08-08と同じ理由）。
-        _feedback_log_redis_save(fb_df)
+        _feedback_log_redis_save(FEEDBACK_FILE)
         print(f'[feedback] {name} {date_str} → {result} ({len(fc_data_list)} forecast(s) evaluated)')
 
     except Exception as e:
@@ -8247,24 +8346,37 @@ def _daily_amedas_collection():
         time.sleep((next_run - now).total_seconds())
 
         yesterday = (datetime.now(tz=JST) - timedelta(days=1)).strftime('%Y%m%d')
-        ok = _collect_amedas_from_openmeteo(yesterday)
-
-        if not ok:
-            # 30 分後に 1 回だけリトライ（Open-Meteo Archive 一時障害対策）
-            app.logger.warning('[amedas] 03:00 attempt failed for %s — retrying in 30 min', yesterday)
-            time.sleep(30 * 60)
-            ok = _collect_amedas_from_openmeteo(yesterday)
-            if ok:
-                app.logger.info('[amedas] retry succeeded for %s', yesterday)
-            else:
-                app.logger.error('[amedas] retry also failed for %s — feedback_log will be incomplete', yesterday)
-
-        if ok:
-            _auto_compare_precip_forecast(yesterday)
+        try:
+            _collect_and_compare_day(yesterday)
+        except Exception:
+            # ここで止まると、次の再起動まで毎日の照合が動かなくなる
+            app.logger.exception('[amedas] daily collection/compare failed for %s', yesterday)
         _record_nowcast_snapshot()  # 03:00/03:30 JST ナウキャストスナップショット
 
 
-def _auto_compare_precip_forecast(date_str: str, spot_name: str | None = None) -> int:
+def _collect_and_compare_day(yesterday: str) -> None:
+    """1日分のアメダスを取得し、予報と照合する（_daily_amedas_collection() の1回分）。
+
+    アメダスは補助データなので、再試行後も取れなければナウキャストだけで照合する
+    （以前は照合ごと飛ばしていたため、2026-12-12分などの答え合わせが抜けた）。
+    """
+    import time
+    ok = _collect_amedas_from_openmeteo(yesterday)
+    if not ok:
+        # 30 分後に 1 回だけリトライ（Open-Meteo Archive 一時障害対策）
+        app.logger.warning('[amedas] 03:00 attempt failed for %s — retrying in 30 min', yesterday)
+        time.sleep(30 * 60)
+        ok = _collect_amedas_from_openmeteo(yesterday)
+        if ok:
+            app.logger.info('[amedas] retry succeeded for %s', yesterday)
+        else:
+            app.logger.error('[amedas] retry also failed for %s — comparing with nowcast only', yesterday)
+
+    _auto_compare_precip_forecast(yesterday, use_other_station=ok)
+
+
+def _auto_compare_precip_forecast(date_str: str, spot_name: str | None = None,
+                                  use_other_station: bool = True) -> int:
     """実測降水量（04:00-16:00）と予報降水量を自動照合し feedback_log.csv に記録する。
 
     毎日 _daily_amedas_collection() から呼ばれる（03:00 JST）。
@@ -8309,6 +8421,9 @@ def _auto_compare_precip_forecast(date_str: str, spot_name: str | None = None) -
     Args:
         date_str: 対象日 YYYYMMDD
         spot_name: 指定時はその干場1件のみ処理する軽量経路（省略時は既定の全干場走査）
+        use_other_station: ナウキャストも最寄り局もない干場に、もう一方の局を使うか。
+            片方の局の取得に失敗した日はFalseにする（山の反対側の局だけで判定した
+            行を残さないため）。
     Returns:
         新規または更新したフィードバック行数
     """
@@ -8413,27 +8528,32 @@ def _auto_compare_precip_forecast(date_str: str, spot_name: str | None = None) -
     except Exception as re:
         app.logger.warning('[auto_compare] records read error: %s', re)
 
-    # ── 4. 既存 feedback_log を読み込む ──────────────────────────────────
-    _feedback_log_redis_restore()  # デプロイ後にローカルファイルが消えていれば Redis から復元
-    if os.path.exists(FEEDBACK_FILE):
-        try:
-            fb_df = pd.read_csv(FEEDBACK_FILE)
-            for col in FEEDBACK_COLUMNS:
-                if col not in fb_df.columns:
-                    fb_df[col] = None
-        except Exception:
-            fb_df = pd.DataFrame(columns=FEEDBACK_COLUMNS)
-    else:
-        fb_df = pd.DataFrame(columns=FEEDBACK_COLUMNS)
+    updated = _write_feedback_day(date_str, fc_entries, nowcast_by_spot, amedas_by_station,
+                                  records_on_date, use_other_station)
+    app.logger.info(
+        '[auto_compare] %s: %d spot(s) via nowcast, %d AMEDAS station(s) available | %d rows written',
+        date_str, len(nowcast_by_spot), len(amedas_by_station), updated,
+    )
+    return updated
 
-    # 2026-09-26緊急修正: (date, spot_name, days_ahead) → 行indexの辞書を1回だけ
-    # 構築し、干場ごとに fb_df 全体を3列ブール比較でスキャンするO(干場数×既存件数)
-    # だった実装をO(既存件数+干場数)に改善する。
-    # 背景: シーズン終盤でfeedback_log.csvが数十万行規模まで増えており、干場
-    # (最大334件)ごとに全行を毎回スキャンする従来実装がRender Starterプラン
-    # (512MBメモリ上限)を超えてワーカーがOOM再起動する事故が2026-09-24・09-25と
-    # 連日発生（詳細: ai_review_agents/AI_MEMORY.md）。件数列の型混在による
-    # DtypeWarningもobject dtype比較を通じてさらに重くしていた一因。
+
+@_with_feedback_lock
+def _write_feedback_day(date_str: str, fc_entries: list, nowcast_by_spot: dict, amedas_by_station: dict,
+                        records_on_date: dict, use_other_station: bool) -> int:
+    """_auto_compare_precip_forecast() の後半。予報と実測を照合し、対象日の行だけを更新する。"""
+    target_date_fmt = f'{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}'
+
+    def same_day(d):
+        return d == target_date_fmt
+
+    # ── 4. 既存 feedback_log から対象日の行だけを読み込む ─────────────────
+    # 全行（数十万行）を読むと512MBの上限に近づき、照合中のOOM再起動でその日の
+    # 答え合わせが抜ける（2026-09-24・25分、12-15・17分）。
+    _feedback_log_redis_restore()  # デプロイ後にローカルファイルが消えていれば Redis から復元
+    fb_df = _read_feedback_rows(same_day)
+
+    # 干場ごとに全行を比較すると遅いため、(date, spot_name, days_ahead) → 行indexの
+    # 辞書を1回だけ作る（2026-09-26）。
     _fb_index: dict[tuple, list[int]] = {}
     for idx, key in enumerate(zip(fb_df['date'], fb_df['spot_name'], fb_df['days_ahead'])):
         _fb_index.setdefault(key, []).append(idx)
@@ -8479,7 +8599,7 @@ def _auto_compare_precip_forecast(date_str: str, spot_name: str | None = None) -
                 spot_lat, spot_lon = spot_meta.get('lat'), spot_meta.get('lon')
                 nearest = _nearest_amedas_archive_station(spot_lat, spot_lon) if spot_lat and spot_lon else None
                 fb = amedas_by_station.get(nearest['id']) if nearest else None
-                if fb is None:
+                if fb is None and use_other_station:
                     # 最寄り局のデータが無ければ、取得できているもう一方の局を使う
                     fb = next(iter(amedas_by_station.values()), None)
                 if fb is None:
@@ -8557,12 +8677,8 @@ def _auto_compare_precip_forecast(date_str: str, spot_name: str | None = None) -
         fb_df = pd.concat([fb_df, pd.DataFrame(new_rows)], ignore_index=True)
         updated += len(new_rows)
 
-    fb_df.to_csv(FEEDBACK_FILE, index=False, encoding='utf-8')
-    _feedback_log_redis_save(fb_df)  # Render デプロイ後も消えないよう Redis に永続化
-    app.logger.info(
-        '[auto_compare] %s: %d spot(s) via nowcast, %d AMEDAS station(s) available | %d rows written',
-        date_str, len(nowcast_by_spot), len(amedas_by_station), updated,
-    )
+    _replace_feedback_rows(same_day, fb_df)
+    _feedback_log_redis_save(FEEDBACK_FILE)  # Render デプロイ後も消えないよう Redis に永続化
     return updated
 
 
@@ -10283,10 +10399,13 @@ def _check_redis_persistence(date_str: str) -> dict:
     # 2026-09-10: Redisには圧縮済み(gzip+base64)で入っているため、サイズは
     # 解凍後の文字数で測る（過去の基準値と同じ意味を保つため）。
     fb_raw = _obs_redis_get(_FEEDBACK_REDIS_KEY)
-    fb = _redis_blob_decode(fb_raw) if isinstance(fb_raw, str) else None
+    fb_chars = 0
+    if isinstance(fb_raw, str):
+        with _open_redis_blob_text(fb_raw) as f:
+            fb_chars = sum(len(part) for part in iter(lambda: f.read(1 << 20), ''))
     checks['feedback_log_csv'] = {
-        'ok':         fb is not None and isinstance(fb, str) and len(fb) > 50,
-        'size_chars': len(fb) if isinstance(fb, str) else 0,
+        'ok':         fb_chars > 50,
+        'size_chars': fb_chars,
         'note':       'デプロイ後の精度統計が消えないよう必須',
     }
 
@@ -10334,15 +10453,13 @@ def _check_records_have_feedback(hours_back: int = 48) -> dict:
                 'note': '直近の記録なし'}
 
     _feedback_log_redis_restore()
-    try:
-        fb_df = pd.read_csv(FEEDBACK_FILE)
-    except FileNotFoundError:
-        fb_df = pd.DataFrame(columns=FEEDBACK_COLUMNS)
-
     has_feedback = set()
-    if not fb_df.empty and 'has_drying_record' in fb_df.columns:
-        matched = fb_df[fb_df['has_drying_record'] == True]
-        has_feedback = set(zip(matched.get('date', []), matched.get('spot_name', [])))
+    if os.path.exists(FEEDBACK_FILE):
+        wanted = {'date', 'spot_name', 'has_drying_record'}
+        for chunk in pd.read_csv(FEEDBACK_FILE, usecols=lambda c: c in wanted, chunksize=20000):
+            if 'has_drying_record' in chunk.columns:
+                matched = chunk[chunk['has_drying_record'] == True]
+                has_feedback.update(zip(matched.get('date', []), matched.get('spot_name', [])))
 
     cutoff = pd.Timestamp.now(tz='UTC') - pd.Timedelta(hours=hours_back)
     recorded_at = pd.to_datetime(records_df['recorded_at'], errors='coerce', utc=True)
@@ -10394,9 +10511,8 @@ def _daily_data_integrity_check(target_date: str | None = None) -> dict:
     try:
         _feedback_log_redis_restore()
         if os.path.exists(FEEDBACK_FILE):
-            fb_df = pd.read_csv(FEEDBACK_FILE)
             date_fmt = f'{yesterday[:4]}-{yesterday[4:6]}-{yesterday[6:]}'
-            day_rows = fb_df[fb_df['date'] == date_fmt]
+            day_rows = _read_feedback_rows(lambda d: d == date_fmt)
             record_rows = day_rows[day_rows['has_drying_record'] == True]
             if not record_rows.empty:
                 correct = record_rows['judgment_correct'].sum()
