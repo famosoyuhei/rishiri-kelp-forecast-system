@@ -390,3 +390,44 @@ def test_list_recent_records_filters_by_recorded_at(record_file, monkeypatch):
     assert body["status"] == "ok"
     assert body["count"] == 1
     assert body["records"][0]["name"] == "H_1631_1434"
+
+
+# ---------------------------------------------------------------------------
+# 2025 records predate the correction_count column, so it is NaN for them once
+# loaded. `int(NaN or 0)` raises (NaN is truthy), which made every 2025 record
+# answer 500 in production.
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def legacy_client(record_file, monkeypatch, tmp_path):
+    record_file.write_text(
+        SAMPLE_CSV + "2025-07-29,H_1631_1434,完全乾燥,,,,,,\n2025-08-01,H_2480_2198,完全乾燥,,,,,,\n", encoding="utf-8")
+    spots_file = tmp_path / "hoshiba_spots.csv"
+    spots_file.write_text("name,lat,lon\nH_1631_1434,45.1631,141.1434\n", encoding="utf-8")
+    monkeypatch.setattr(start, "CSV_FILE", str(spots_file))
+    monkeypatch.setattr(start, "_records_redis_restore", lambda: False)
+    monkeypatch.setattr(start, "_obs_redis_get", lambda key: "present")
+    monkeypatch.setattr(start, "_records_redis_save", lambda df: True)
+    monkeypatch.setattr(start, "_record_forecast_feedback", lambda *a, **k: None)
+    monkeypatch.setattr(start.limiter, "enabled", False)
+    return start.app.test_client()
+
+
+def test_legacy_record_without_correction_count_is_shown(legacy_client):
+    resp = legacy_client.get("/record/H_1631_1434/2025-07-29")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["exists"] is True
+    assert body["record"]["result"] == "完全乾燥"
+    assert body["record"]["correction_count"] == 0
+
+
+def test_legacy_record_can_be_corrected_repeatedly(legacy_client):
+    for expected, result in ((1, "ほぼ乾燥なし"), (2, "完全乾燥")):
+        resp = legacy_client.post("/record", json={"name": "H_1631_1434", "date": "2025-07-29", "result": result,
+                                                     "correction_reason": start.VALID_CORRECTION_REASONS[0]})
+        assert resp.status_code == 200, resp.get_json()
+        record = legacy_client.get("/record/H_1631_1434/2025-07-29").get_json()["record"]
+        assert (record["result"], record["correction_count"]) == (result, expected)
+    # the other legacy row is untouched
+    assert legacy_client.get("/record/H_2480_2198/2025-08-01").get_json()["record"]["result"] == "完全乾燥"
