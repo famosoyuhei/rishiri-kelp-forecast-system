@@ -7,6 +7,7 @@ import os
 import sys
 import io
 import math
+import functools
 import gzip
 import base64
 import hmac
@@ -3412,9 +3413,38 @@ def _records_redis_save(df) -> bool:
 
 
 _records_restore_attempted = False
+# Redisの記録を確認できていない間はTrue。この状態で書き込むと、git同梱の古いCSVで
+# Redisの全記録を上書きしてしまうため、書き込み側は必ず拒否する（2026-12-23）。
+_records_restore_blocked = False
+# 記録CSVの復元と「読み込み→変更→保存」を1つずつ実行する。LINEのWebhookは別スレッドで
+# 動くため、これがないとWeb側の/recordと同時に書いたとき片方の記録が消える。
+_records_lock = threading.RLock()
 
 
-def _records_redis_restore() -> bool:
+def _records_key_confirmed_absent() -> bool:
+    """Redisに記録が本当に無いか。_obs_redis_get()のNoneは通信失敗と区別できない。"""
+    rest_url = os.environ.get('UPSTASH_REDIS_REST_URL', '').strip().rstrip('/')
+    token    = os.environ.get('UPSTASH_REDIS_REST_TOKEN', '')
+    if not rest_url or not token:
+        return True
+    try:
+        resp = requests.post(
+            f'{rest_url}/pipeline',
+            headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+            json=[['EXISTS', _RECORDS_REDIS_KEY]],
+            timeout=3,
+        )
+        return resp.json()[0].get('result') == 0
+    except Exception:
+        return False
+
+
+def _looks_like_records_csv(csv_str: str) -> bool:
+    header = csv_str.lstrip('\ufeff').split('\n', 1)[0].strip().split(',')
+    return {'date', 'name', 'result'} <= set(header)
+
+
+def _records_redis_restore(path=None) -> bool:
     """Redis から hoshiba_records.csv をローカルに復元する。
 
     2026-08-08修正: 以前は os.path.exists(RECORD_FILE) でスキップ判定していたが、
@@ -3426,24 +3456,51 @@ def _records_redis_restore() -> bool:
     プロセス単位の実行済みフラグに置き換え、Redisにデータがあれば
     ローカルファイルの内容に関わらず必ず1回は上書き復元する。
     _load_records() の先頭で呼ぶことでデプロイ後の記録消失を防ぐ。
+
+    2026-12-23: LINE側（line_integration.py）もこの関数を使う。復元はプロセス全体で
+    1回だけ行い、Redisを確認できなかった場合は実行済みにせず、次の呼び出しで
+    再試行する（その間は _records_restore_blocked が書き込みを止める）。
     Returns True if restored from Redis, False otherwise.
     """
-    global _records_restore_attempted
-    if _records_restore_attempted:
-        return False
-    _records_restore_attempted = True
-    raw = _obs_redis_get(_RECORDS_REDIS_KEY)
-    if not raw or not isinstance(raw, str):
-        return False
-    csv_str = _redis_blob_decode(raw)
-    try:
-        with open(RECORD_FILE, 'w', encoding='utf-8') as f:
-            f.write(csv_str)
+    global _records_restore_attempted, _records_restore_blocked
+    with _records_lock:
+        if _records_restore_attempted:
+            return False
+        raw = _obs_redis_get(_RECORDS_REDIS_KEY)
+        if raw is None and _records_key_confirmed_absent():
+            _records_restore_attempted, _records_restore_blocked = True, False
+            return False
+        csv_str = _redis_blob_decode(raw) if isinstance(raw, str) else ''
+        if not _looks_like_records_csv(csv_str):
+            _records_restore_blocked = True
+            app.logger.error('[records_redis] could not read the stored records — refusing writes until it succeeds')
+            return False
+        try:
+            with open(path or RECORD_FILE, 'w', encoding='utf-8', newline='') as f:
+                f.write(csv_str)
+        except Exception as e:
+            _records_restore_blocked = True
+            app.logger.error('[records_redis] restore error: %s', e)
+            return False
+        _records_restore_attempted, _records_restore_blocked = True, False
         app.logger.info('[records_redis] restored hoshiba_records.csv from Redis (%d chars)', len(csv_str))
         return True
-    except Exception as e:
-        app.logger.error('[records_redis] restore error: %s', e)
-        return False
+
+
+def _load_records_for_update():
+    """変更して保存し直すための読み込み。Redisの記録を確認できなければ例外を投げる。"""
+    df = _load_records()
+    if _records_restore_blocked:
+        raise RuntimeError('保存済みの記録を確認できないため、記録を変更できません。少し待ってからもう一度お試しください。')
+    return df
+
+
+def _with_records_lock(view):
+    @functools.wraps(view)
+    def locked(*args, **kwargs):
+        with _records_lock:
+            return view(*args, **kwargs)
+    return locked
 
 def merge_records_with_spots(records_df, spots_df):
     """
@@ -4230,11 +4287,12 @@ def _load_records():
         if col not in df.columns:
             df[col] = None
     df = df[RECORD_COLUMNS]
-    if len(df) > 0 and _obs_redis_get(_RECORDS_REDIS_KEY) is None:
+    if len(df) > 0 and _obs_redis_get(_RECORDS_REDIS_KEY) is None and _records_key_confirmed_absent():
         _records_redis_save(df)
     return df
 
 @app.route('/record', methods=['POST'])
+@_with_records_lock
 def add_record():
     """記録を追加または更新（v2.6.0: 9カラム拡張版）"""
     try:
@@ -4286,7 +4344,7 @@ def add_record():
         jst = _tz(_td(hours=9))
         now_jst = datetime.now(jst).strftime("%Y-%m-%dT%H:%M:%S+09:00")
 
-        df = _load_records()
+        df = _load_records_for_update()
         mask = (df["name"] == name) & (df["date"] == date)
         existing = df[mask]
 
@@ -4391,13 +4449,14 @@ def _check_admin_secret():
 
 @app.route('/record/<name>/<date>', methods=['DELETE'])
 @limiter.limit("10 per hour")
+@_with_records_lock
 def delete_record(name, date):
     """誤登録された記録を削除する（管理者専用、LINE_ADMIN_NOTIFY_SECRETで保護）。"""
     auth_error = _check_admin_secret()
     if auth_error:
         return auth_error
     try:
-        df = _load_records()
+        df = _load_records_for_update()
         mask = (df["name"] == name) & (df["date"] == date)
         if not mask.any():
             return jsonify({"status": "error", "message": "指定の記録が見つかりません"}), 404
