@@ -45,6 +45,14 @@ class FakeRedis:
         if command[0] == "SET":
             self.data[command[1]] = command[2]
             return "OK"
+        if command[0] == "EVAL":  # start._SAVE_RECORDS_LUA
+            _script, _numkeys, records_key, marks_key, blob, _ttl, *names = command[1:]
+            gone = [n for n in names if n in self.data.get(marks_key, {})]
+            if not gone:
+                self.data[records_key] = blob
+            return gone
+        if command[0] == "HDEL":
+            return int(self.data.get(command[1], {}).pop(command[2], None) is not None)
         raise AssertionError(command)
 
     def rows(self):
@@ -117,7 +125,7 @@ def test_line_sees_the_existing_record_of_that_day(redis):
 
 def test_line_record_keeps_web_row_that_only_reached_the_local_file(redis):
     store(redis, HISTORY)
-    redis.fail = lambda op: op == "SET"
+    redis.fail = lambda op: op in ("SET", "EVAL")
     assert web_record().get_json()["redis_persisted"] is False
     redis.fail = lambda op: False
     li.write_line_record_detailed(SPOT, "2026-08-02", "完全乾燥")

@@ -23,15 +23,17 @@ function upstashConfigured(env) {
   return Boolean(env && env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN);
 }
 
-async function upstashGetRaw(env, key, { timeoutMs } = {}) {
+// Every Upstash call in this file is bounded. /delete performs three of them
+// between its write-pause gate and its D1 DELETE; without a limit, a stalled
+// read could keep an already-dispatched delete alive long after a rollback
+// snapshot had been accepted as converged. A timeout throws, which callers
+// already treat as fail-closed.
+const UPSTASH_TIMEOUT_MS = 5000;
+
+async function upstashGetRaw(env, key, { timeoutMs = UPSTASH_TIMEOUT_MS } = {}) {
   const url = String(env.UPSTASH_REDIS_REST_URL).replace(/\/+$/, '');
   const init = { headers: { Authorization: `Bearer ${env.UPSTASH_REDIS_REST_TOKEN}` } };
   let timer;
-  // timeoutMs is optional and defaults to unset (no AbortController, same
-  // behavior as before this parameter existed) -- isSpotLineSubscribed()
-  // and recordsCsvTextOrThrow() below call this with no third argument, so
-  // this change is a pure addition for readForecastCutoverCache()'s benefit
-  // (Cloudflare Slice 3), not a behavior change for the existing callers.
   if (timeoutMs) {
     const controller = new AbortController();
     init.signal = controller.signal;
@@ -110,17 +112,47 @@ async function upstashGetRaw(env, key, { timeoutMs } = {}) {
  * (2026-12-21, 再々レビュー修正2) Further hardened per follow-up instruction:
  * - A registrant VALUE that is not an object at all (a bare string, number,
  *   or array) now THROWS instead of being silently `continue`'d past.
- *   `sub === null || sub === undefined` is still tolerated as a benign
- *   "no entry" (note `typeof null === 'object'` in JS, so the old
- *   `!sub || typeof sub !== 'object'` combination happened to catch null
- *   via the `!sub` half -- but an array is both truthy AND
- *   `typeof [] === 'object'`, so it used to slip through to the
- *   `notify_enabled` check entirely unflagged; it is now explicitly
- *   rejected alongside strings/numbers).
  * - Each ELEMENT of `sub.spots` (not just the array itself) must be a
  *   string, or this throws.
  * - Each VALUE of `sub.spot_nicknames` (not just the object itself) must be
  *   a string, or this throws.
+ *
+ * (2026-12-23, 再確認対応) Two further gaps closed:
+ * - `sub === null`/`undefined` is NO LONGER tolerated as a benign "no
+ *   entry". Checked directly against the real writer code
+ *   (line_integration.py): every registrant entry is created by
+ *   upsert_subscription() (line_integration.py:274-292), which always
+ *   builds a full dict (`source_id`, `source_type`, `spots: []`,
+ *   `areas: []`, `notify_enabled: True`, timestamps) on first write and
+ *   only ever `.update()`s it afterwards -- no code path in
+ *   line_integration.py ever assigns `None`/`null` to an entry, and there
+ *   is no "unsubscribe"/delete-entry function at all (disabling just sets
+ *   `notify_enabled: False` via upsert_subscription, keeping the dict).
+ *   So a `null` registrant is not a shape this system's own writers ever
+ *   produce. It is also not a shape Render's own reference read handles
+ *   gracefully: start.py's delete_spot() (start.py:3279-3280) does
+ *   `sub.get('notify_enabled')` with NO null-guard at all, so a `null`
+ *   entry there would raise `AttributeError`, caught by the surrounding
+ *   bare `except Exception: pass` (start.py:3287-3289) -- which silently
+ *   disables the WHOLE LINE-subscription check for every registrant on
+ *   that delete request, not just a "skip this one corrupted entry"
+ *   outcome. Since `null` is illegitimate on both sides and the closest
+ *   thing to a "spec" for it (Render's behavior) is itself a known
+ *   fail-open bug this file's design intentionally diverges from (see
+ *   this function's main docstring above), a `null`/`undefined` registrant
+ *   now throws here, the same as any other wrong-shaped value.
+ * - The `spots`/`spot_nicknames` element-type checks used to run AFTER
+ *   `if (!sub.notify_enabled) continue;`, so a DISABLED (or never-enabled,
+ *   i.e. `notify_enabled` missing) registrant's corrupted inner data was
+ *   silently skipped rather than rejected -- the data was validated only
+ *   for registrants that happened to also be enabled. These checks now run
+ *   unconditionally for every well-formed registrant object. The
+ *   notify_enabled gate itself is UNCHANGED in effect: a disabled
+ *   registrant still never blocks a delete (start.py:3280's own
+ *   `if not sub.get('notify_enabled'): continue` has the identical
+ *   semantics) -- what changed is only that corrupted data no longer slips
+ *   through unflagged just because the registrant that held it happened to
+ *   be disabled.
  */
 export async function isSpotLineSubscribed(env, name) {
   if (!upstashConfigured(env)) return false;
@@ -138,12 +170,13 @@ export async function isSpotLineSubscribed(env, name) {
   }
 
   for (const sub of Object.values(subs)) {
-    // A benign "no entry" -- tolerated, same as before.
-    if (sub === null || sub === undefined) continue;
-    if (typeof sub !== 'object' || Array.isArray(sub)) {
-      throw new Error(`line_subscriptions registrant value is not an object (got ${Array.isArray(sub) ? 'array' : typeof sub})`);
+    if (sub === null || sub === undefined || typeof sub !== 'object' || Array.isArray(sub)) {
+      throw new Error(
+        `line_subscriptions registrant value is not an object (got ${
+          sub === null ? 'null' : sub === undefined ? 'undefined' : Array.isArray(sub) ? 'array' : typeof sub
+        })`,
+      );
     }
-    if (!sub.notify_enabled) continue;
     if (sub.spots !== undefined && sub.spots !== null && !Array.isArray(sub.spots)) {
       throw new Error(`line_subscriptions entry's "spots" field is not an array (got ${typeof sub.spots})`);
     }
@@ -168,6 +201,11 @@ export async function isSpotLineSubscribed(env, name) {
         }
       }
     }
+    // Disabled/never-enabled registrants never block a delete (unchanged
+    // spec, start.py:3280) -- but this decision is made only AFTER the
+    // type checks above have already run, so corrupted data on a disabled
+    // registrant is still rejected instead of silently skipped.
+    if (!sub.notify_enabled) continue;
     const registered = Array.isArray(sub.spots) ? sub.spots : [];
     const nicknames = sub.spot_nicknames && typeof sub.spot_nicknames === 'object'
       ? Object.values(sub.spot_nicknames)
@@ -334,6 +372,12 @@ const RECORDS_NAME_COLUMN_INDEX = 1;
  * unterminated quoted field) now propagates as a thrown error from this
  * function too, since parseCsvRows() itself throws on those cases.
  *
+ * 2026-12-23 fix (N1): a data row whose "name" column is not EMPTY but is
+ * WHITESPACE-ONLY (e.g. `"   "`) used to pass this check, since the
+ * previous version only tested `=== ''`. A real `H_xxxx_xxxx`/`A_.../
+ * R_...` spot name is never whitespace, so this is just as corrupted as an
+ * empty name and is now rejected the same way (`.trim() === ''`).
+ *
  * 2026-12-22 fix (embedded-newline bug): previously this function split
  * `text` into "lines" with `text.split(/\r\n|\n/)` BEFORE parsing each line
  * -- which incorrectly treated a literal newline INSIDE a quoted field
@@ -361,8 +405,8 @@ function validateLegacyRecordsCsv(text) {
     if (fields.length !== RECORD_COLUMNS.length) {
       throw new Error(`records CSV row ${i} has ${fields.length} fields, expected ${RECORD_COLUMNS.length}`);
     }
-    if (fields[RECORDS_NAME_COLUMN_INDEX] === '') {
-      throw new Error(`records CSV row ${i} has an empty spot name (column ${RECORDS_NAME_COLUMN_INDEX})`);
+    if (fields[RECORDS_NAME_COLUMN_INDEX].trim() === '') {
+      throw new Error(`records CSV row ${i} has an empty or whitespace-only spot name (column ${RECORDS_NAME_COLUMN_INDEX})`);
     }
   }
   return text;
@@ -603,6 +647,22 @@ function parseCsvRows(text) {
       inQuotes = true;
       continue;
     }
+    if (ch === '"') {
+      // 2026-12-23 fix (N1): a bare, unescaped double-quote appearing
+      // anywhere in a field OTHER than its very first character (e.g.
+      // `B"X`) is malformed RFC4180 -- a field that legitimately contains a
+      // quote must be fully quoted from its first character (`"B""X"`),
+      // with the inner quote doubled, exactly as pandas' to_csv() always
+      // writes it. The PREVIOUS version had no check here at all: this
+      // branch simply fell through to the final `field += ch` below and
+      // silently kept the stray quote as a literal character, which let a
+      // corrupted/truncated-quoting row through unflagged instead of being
+      // rejected the same way the already-handled malformed-quoting shapes
+      // (stray char after a closing quote, unterminated quote) are.
+      throw new Error(
+        `records CSV row has a stray double-quote in the middle of an unquoted field (got ${JSON.stringify(field)} before it)`,
+      );
+    }
     if (ch === ',') {
       endField();
       continue;
@@ -647,6 +707,437 @@ export function recordsCsvContainsSpot(csvText, name) {
     if (fields[RECORDS_NAME_COLUMN_INDEX] === name) return true;
   }
   return false;
+}
+
+// ── 2026-12-25 (P0-1, Astra必須残条件対応): writing a drying record
+// directly to Upstash, bypassing Render's own CSV-based /record handler --
+// functions/record.js's fallback path for the one case Render's own
+// hoshiba_spots.csv-based existence check gets wrong (a spot that exists in
+// D1 but has not yet been synced to the CSV by the manual export procedure,
+// docs/cloudflare_slice2_d1_spots_setup.md §6). start.py:3342-3345. ──
+export const VALID_RESULTS = ['完全乾燥', '概ね乾燥', '半乾燥', 'ほぼ乾燥なし'];
+export const VALID_STOP_CAUSES = [
+  '雨が降った', '霧が出た・昆布が湿り戻った', '飛散リスク・強風', '曇り続きで乾かなかった', '天候以外',
+];
+export const VALID_CORRECTION_REASONS = ['記録の誤り（日付・干場の選択ミス）', '判断が変わった（再評価）', 'その他'];
+
+/**
+ * `datetime.now(jst).strftime("%Y-%m-%dT%H:%M:%S+09:00")` (start.py:4285-4287),
+ * ported directly rather than via Intl/timezone APIs: JST has no DST and a
+ * fixed +9h UTC offset, so adding 9h to the current UTC instant and reading
+ * its UTC fields back out is exact.
+ */
+function nowJstIso() {
+  const jst = new Date(Date.now() + 9 * 60 * 60 * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${jst.getUTCFullYear()}-${pad(jst.getUTCMonth() + 1)}-${pad(jst.getUTCDate())}`
+    + `T${pad(jst.getUTCHours())}:${pad(jst.getUTCMinutes())}:${pad(jst.getUTCSeconds())}+09:00`;
+}
+
+// ── 2026-12-26 (P0-1フォローアップ, Astra再レビュー2026-12-23対応):
+// upsertRecordAndPersist()'s FIRST implementation (2026-12-25) read the
+// WHOLE hoshiba_records:csv blob, modified one row in memory, and wrote
+// the whole blob back -- the exact same key Render's own _records_redis_
+// save() (start.py:3398+) also unconditionally overwrites in full on every
+// /record call, from whatever Render's own ephemeral local-disk CSV holds.
+// Reproduced two real data-loss races against that implementation (see the
+// commit this comment was added in, and scripts/test_pages_functions_
+// record_overlay.mjs's reproduction tests):
+//
+//   1. Render's full-overwrite clobber: Render boots with disk CSV [B].
+//      Pages writes spot C's record directly to Upstash -> Upstash becomes
+//      [B, C]. Render later handles an unrelated /record for B (its own
+//      disk CSV still only knows about B), and _records_redis_save() does
+//      a FULL save of Render's own [B] back to Upstash -- wiping out C,
+//      which had already returned success to its caller. Render's code is
+//      out of scope (no Python changes), and there is no flag or API this
+//      Pages Function can use to make Render's own full-overwrite "merge"
+//      instead of replace -- so the only robust fix available here is to
+//      make sure Render's writes and this fallback's writes NEVER target
+//      the same key in the first place.
+//   2. Lost update between two concurrent Pages-direct writes: both
+//      requests read the same starting blob, each appends its own row in
+//      memory, and whichever write lands second overwrites the first --
+//      the first spot's successfully-acknowledged record is gone.
+//
+// Fix: this fallback now writes to its OWN Redis key, a HASH
+// (RECORDS_FALLBACK_OVERLAY_KEY), never to hoshiba_records:csv itself.
+//   - Fixes race 1 completely: Render has no knowledge of this key's
+//     existence and never reads or writes it, so Render's full-overwrite
+//     of hoshiba_records:csv can never touch anything stored here, no
+//     matter the timing. This is a STRUCTURAL fix (physically separate
+//     keys), not a smaller race window.
+//   - Fixes race 2 completely for the reported scenario (two DIFFERENT
+//     spots' records lost): each write is a single atomic HSET to its own
+//     hash FIELD (`${name}|${date}`), not a read-modify-write of a shared
+//     blob -- two concurrent HSETs to different fields cannot race each
+//     other at all. A genuine double-write to the IDENTICAL (name, date)
+//     field still has one simply overwrite the other, but that is
+//     ordinary last-write-wins semantics for one primary key, not loss of
+//     an unrelated record -- which is what was actually reproduced.
+//
+// Trade-off accepted and documented (not a regression -- the previous
+// implementation already had the accepted _record_forecast_feedback() gap
+// below; this adds one more of the same kind): records written through
+// this fallback live ONLY in this overlay key until a human-run
+// reconciliation merges them into hoshiba_records.csv proper:
+// scripts/merge_records_overlay.mjs, built on ./records_overlay.js.
+// Until then, Pages-side readers MUST consult this overlay in addition to
+// Render: functions/delete.js (overlayContainsSpot()), functions/record/
+// [[path]].js and functions/api/records/recent.js do. Code running inside
+// Render (its own /delete, forecast-accuracy feedback) does not see these
+// records until they are merged.
+const RECORDS_FALLBACK_OVERLAY_KEY = 'hoshiba_records:d1_fallback_overlay';
+// Entries leave the overlay only by being moved here (merged into Render's
+// CSV, superseded by it, or removed by an admin), so the original row --
+// including recorded_at/correction_count, which Render's /record cannot take
+// over -- stays recoverable.
+const RECORDS_FALLBACK_ARCHIVE_KEY = 'hoshiba_records:d1_fallback_overlay:archive';
+const RECORDS_FALLBACK_OVERLAY_TTL_SECONDS = 365 * 24 * 3600;
+
+function overlayFieldKey(name, date) {
+  return `${name}|${date}`;
+}
+
+/**
+ * Runs a full Upstash REST `/pipeline` request (one or more commands,
+ * executed in order) and returns each command's own `result` as an array
+ * in the same order. Generalizes the previous (removed) single-SET-only
+ * upstashSetRecordsCsv() helper, since overlaySetField() below needs two
+ * commands (HSET + EXPIRE) in one request. THROWS on any transport,
+ * HTTP-status, or per-command error -- callers decide what fail-closed
+ * means for them (functions/record.js wraps upsertRecordAndPersist() in
+ * try/catch and returns 500, same as before this change).
+ */
+async function upstashPipeline(env, commands) {
+  if (!upstashConfigured(env)) {
+    throw new Error('Upstash is not configured (UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN)');
+  }
+  const url = String(env.UPSTASH_REDIS_REST_URL).replace(/\/+$/, '');
+  const resp = await fetch(`${url}/pipeline`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${env.UPSTASH_REDIS_REST_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(commands),
+    signal: AbortSignal.timeout(UPSTASH_TIMEOUT_MS),
+  });
+  const commandNames = commands.map((c) => c[0]).join(',');
+  if (!resp.ok) {
+    throw new Error(`Upstash pipeline (${commandNames}) -> HTTP ${resp.status}`);
+  }
+  const results = await resp.json();
+  if (!Array.isArray(results) || results.length !== commands.length || results.some((r) => !r || r.error)) {
+    throw new Error(`Upstash pipeline (${commandNames}) failed (got: ${JSON.stringify(results)})`);
+  }
+  return results.map((r) => r.result);
+}
+
+/**
+ * Every record ever written through the Pages-direct fallback, regardless
+ * of whether Render's own hoshiba_records.csv / the hoshiba_records:csv
+ * Upstash key has caught up with them (it may never, without a human-run
+ * reconciliation -- see the file-level comment above). Returns plain row
+ * objects, never a CSV string -- nothing else needs to round-trip this
+ * through CSV syntax.
+ *
+ * HGETALL on a missing/empty hash key is Upstash's own legitimate
+ * representation of "nothing here yet" (same contract as upstashGetRaw()'s
+ * `result: null` for a missing string key) -- treated as "no fallback
+ * records", not an error, since an empty overlay is the expected common
+ * case (most spots never go through this fallback). UNVERIFIED IN THIS
+ * TASK (no live Upstash access from this environment): Upstash's REST API
+ * is expected to return HGETALL as a flat `[field1, value1, field2,
+ * value2, ...]` array (the raw RESP multi-bulk shape), per its documented
+ * REST command contract, not a JSON object -- confirm this against the
+ * Preview environment before relying on it in production (see the PR
+ * body / verification checklist). A single field that fails to JSON.parse
+ * is skipped rather than failing the whole read, so one corrupted overlay
+ * entry cannot hide every other spot's fallback records. Callers that must
+ * not miss corrupted entries use readOverlayEntries() instead.
+ */
+export async function readRecordsFallbackOverlay(env) {
+  return (await readOverlayEntries(env)).map((entry) => entry.row).filter(Boolean);
+}
+
+function parseOverlayRow(raw) {
+  try {
+    const row = JSON.parse(raw);
+    return row && typeof row === 'object' && !Array.isArray(row) ? row : null;
+  } catch (_err) {
+    return null;
+  }
+}
+
+/**
+ * Every overlay entry as `{ field, raw, row }`; `row` is null when the stored
+ * value is not a JSON object. `raw` is what archiveOverlayEntry() compares
+ * against. A reply that is not the flat HGETALL array THROWS: treating an
+ * unexpected shape as "no records" would let /delete through.
+ */
+export async function readOverlayEntries(env) {
+  const [flat] = await upstashPipeline(env, [['HGETALL', RECORDS_FALLBACK_OVERLAY_KEY]]);
+  if (flat === null) return [];
+  if (!Array.isArray(flat)) {
+    throw new Error(`unexpected HGETALL reply for the records overlay (got ${typeof flat})`);
+  }
+  const entries = [];
+  for (let i = 0; i + 1 < flat.length; i += 2) {
+    entries.push({ field: flat[i], raw: flat[i + 1], row: parseOverlayRow(flat[i + 1]) });
+  }
+  return entries;
+}
+
+/** One overlay entry, or null when there is none. Same shape as above. */
+export async function readOverlayEntry(env, name, date) {
+  const field = overlayFieldKey(name, date);
+  const [raw] = await upstashPipeline(env, [['HGET', RECORDS_FALLBACK_OVERLAY_KEY, field]]);
+  return raw === null ? null : { field, raw, row: parseOverlayRow(raw) };
+}
+
+// Compare-and-move, atomic on the Redis server: if the entry was rewritten
+// after the caller read it, nothing happens and the newer value stays.
+const ARCHIVE_ENTRY_LUA = "if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end "
+  + "redis.call('HSET', KEYS[2], ARGV[1], ARGV[2]) "
+  + "redis.call('HDEL', KEYS[1], ARGV[1]) return 1";
+
+/**
+ * Moves one entry (as read above) from the overlay to the archive. Returns
+ * false if it had changed meanwhile. The archive has no TTL.
+ */
+export async function archiveOverlayEntry(env, { field, raw }) {
+  const [moved] = await upstashPipeline(env, [
+    ['EVAL', ARCHIVE_ENTRY_LUA, '2', RECORDS_FALLBACK_OVERLAY_KEY, RECORDS_FALLBACK_ARCHIVE_KEY, field, raw],
+  ]);
+  return Number(moved) === 1;
+}
+
+// ── Per-spot lock ──
+//
+// /delete checks "no records" and then deletes; /record checks "the spot
+// exists" and then saves. Interleaved, both can succeed and leave a record
+// without a spot. Two corrections of one record can likewise both read the
+// same correction_count. Each of these holds this lock for its duration.
+//
+// The lock is NOT what prevents orphan records: it can expire, fail to be
+// taken, or be released while Render is still saving, and Render and LINE never
+// take it. The deleted-spot mark below does that. The lock keeps correction
+// counts right and keeps two /delete calls for one spot apart.
+//
+// The TTL only matters if a holder dies: it exceeds D1_WRITE_DEADLINE_MS plus
+// D1's 30 s query limit (functions/_shared/d1.js). Requests sent directly to
+// Render do not take the lock.
+const SPOT_LOCK_TTL_SECONDS = 120;
+const SPOT_LOCK_WAIT_MS = 5000;
+const SPOT_LOCK_RETRY_MS = 150;
+const RELEASE_LOCK_LUA = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0";
+
+/**
+ * Waits up to 5 s for the lock on `name`. Returns `{ release }`, or null if
+ * someone else still holds it. THROWS if Upstash cannot be reached.
+ * release() never throws; an unreleased lock expires on its own.
+ */
+export async function acquireSpotLock(env, name) {
+  const key = `lock:spot:${name}`;
+  const token = crypto.randomUUID();
+  const giveUpAt = Date.now() + SPOT_LOCK_WAIT_MS;
+  for (;;) {
+    // eslint-disable-next-line no-await-in-loop
+    const [reply] = await upstashPipeline(env, [['SET', key, token, 'NX', 'EX', String(SPOT_LOCK_TTL_SECONDS)]]);
+    if (reply === 'OK') {
+      return {
+        async release() {
+          try {
+            await upstashPipeline(env, [['EVAL', RELEASE_LOCK_LUA, '1', key, token]]);
+          } catch (err) {
+            console.log(`[spot-lock] release failed, will expire: ${err}`);
+          }
+        },
+      };
+    }
+    if (Date.now() >= giveUpAt) return null;
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((resolve) => { setTimeout(resolve, SPOT_LOCK_RETRY_MS * (0.5 + Math.random())); });
+  }
+}
+
+export function spotBusyResponse() {
+  return new Response(
+    JSON.stringify({
+      status: 'error',
+      message: 'この干場は別の操作を処理中です。少し待ってからもう一度お試しください。',
+      restriction_type: 'spot_busy',
+    }),
+    { status: 409, headers: { 'Content-Type': 'application/json' } },
+  );
+}
+
+// ── Deleted-spot marks ──
+//
+// Hash of spots deleted from D1: name -> `<ms>:<uuid>`. start.py uses the same
+// key (_DELETED_SPOTS_KEY).
+//
+//   /delete:      set the mark, THEN look for records, then delete from D1.
+//   every save:   store the record only if the spot is not marked, as one
+//                 atomic step (Pages overlay below; start.py for Render, LINE).
+//
+// Redis orders the two: a record saved before the mark is seen by /delete, a
+// record saved after it is refused. No timing, lock or lost connection can
+// leave a record without a spot.
+//
+// A mark outlives its /delete (that is its purpose) and is removed when the
+// spot is added again. If a /delete neither finished nor cleaned up, the mark
+// is stale; reconcileDeletedMark() removes it once no D1 write can be pending.
+const DELETED_SPOTS_KEY = 'spots:d1_deleted';
+const MARK_SETTLED_MS = SPOT_LOCK_TTL_SECONDS * 1000;
+const CLEAR_MARK_LUA = "if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then return redis.call('HDEL', KEYS[1], ARGV[1]) end return 0";
+const SAVE_OVERLAY_LUA = "if redis.call('HEXISTS', KEYS[2], ARGV[4]) == 1 then return 0 end "
+  + "redis.call('HSET', KEYS[1], ARGV[1], ARGV[2]) redis.call('EXPIRE', KEYS[1], ARGV[3]) return 1";
+
+/** Marks the spot and returns the mark. Throws, leaving no mark if possible. */
+export async function markSpotDeleted(env, name) {
+  const mark = `${Date.now()}:${crypto.randomUUID()}`;
+  try {
+    await upstashPipeline(env, [['HSET', DELETED_SPOTS_KEY, name, mark]]);
+  } catch (err) {
+    await clearDeletedMark(env, name, mark).catch(() => {});
+    throw err;
+  }
+  return mark;
+}
+
+export async function readDeletedMark(env, name) {
+  const [mark] = await upstashPipeline(env, [['HGET', DELETED_SPOTS_KEY, name]]);
+  return mark;
+}
+
+/** Removes exactly this mark; a newer one set by another /delete stays. */
+export async function clearDeletedMark(env, name, mark) {
+  await upstashPipeline(env, [['EVAL', CLEAR_MARK_LUA, '1', DELETED_SPOTS_KEY, name, mark]]);
+}
+
+/**
+ * For a spot whose record was refused although D1 listed it. Returns
+ * 'none' (not marked), 'busy' (a /delete may still be running), 'deleted', or
+ * 'cleared' (the mark was stale and is gone). `spotExists` must query D1 anew:
+ * its answer counts only because the mark is already old when it is asked.
+ */
+export async function reconcileDeletedMark(env, name, spotExists) {
+  const mark = await readDeletedMark(env, name);
+  if (!mark) return 'none';
+  if (!(Date.now() - parseInt(mark, 10) > MARK_SETTLED_MS)) return 'busy';
+  if (!(await spotExists())) return 'deleted';
+  await clearDeletedMark(env, name, mark);
+  return 'cleared';
+}
+
+export function overlayConfigured(env) {
+  return upstashConfigured(env);
+}
+
+/**
+ * Whether `name` has any record in the fallback overlay -- the overlay
+ * counterpart of recordsCsvContainsSpot() above. functions/delete.js's
+ * 制限1 check (start.py's "乾燥記録がある" block reason) must consult both
+ * this AND the main CSV, or a spot whose only record lives in the
+ * overlay could be deleted despite having a record (see the file-level
+ * comment above for why the overlay exists as a separate key at all).
+ */
+export async function overlayContainsSpot(env, name) {
+  // Decided from the field name (`name|date`), not the value, so an entry
+  // whose value is corrupted still counts as a record.
+  const entries = await readOverlayEntries(env);
+  return entries.some((entry) => entry.field.startsWith(`${name}|`));
+}
+
+async function overlaySetField(env, name, date, row) {
+  const [saved] = await upstashPipeline(env, [[
+    'EVAL', SAVE_OVERLAY_LUA, '2', RECORDS_FALLBACK_OVERLAY_KEY, DELETED_SPOTS_KEY,
+    overlayFieldKey(name, date), JSON.stringify(row), String(RECORDS_FALLBACK_OVERLAY_TTL_SECONDS), name,
+  ]]);
+  return Number(saved) === 1;
+}
+
+/**
+ * Upserts one drying record into the fallback overlay (NOT into
+ * hoshiba_records.csv itself -- see the file-level 2026-12-26 comment
+ * above for why), reproducing add_record()'s update-or-append logic
+ * (start.py:4289-4323), INCLUDING the same-looking quirk at
+ * start.py:4313 where a brand-new record's `correction_reason` is always
+ * written as empty regardless of what the request supplied (only an
+ * UPDATE of an existing record applies `correction_reason` from the
+ * request) -- ported as-is, not "fixed", same as functions/add.js's
+ * documented treatment of generate_spot_name()'s own pre-existing quirk.
+ * "Existing" here means "already in the overlay" -- correct, because this
+ * function only ever runs for a spot Render's own CSV does not yet know
+ * about, so hoshiba_records.csv itself cannot possibly already hold a row
+ * for it either.
+ *
+ * Caller's responsibility (functions/record.js): validate `name`/`date`/
+ * `result` presence, the protected-spot check, and that `result`/
+ * `stop_cause`/`correction_reason` are each in their VALID_* list above --
+ * this function assumes all of that already passed, mirroring exactly
+ * where those checks sit relative to the existence check in start.py's own
+ * add_record() (the VALID_* checks, lines 4276-4283, run AFTER the
+ * existence check this whole P0-1 fix is about, lines 4265-4274 -- so by
+ * the time functions/record.js's fallback decides to call this function at
+ * all, Render itself never reached its own VALID_* checks for this
+ * request, and this function must perform them itself to not accept data
+ * Render would have rejected).
+ *
+ * NOT replicated here (documented, accepted gap -- same precedent as
+ * functions/delete.js's KML/JS-sync gap, docs/cloudflare_slice2_d1_spots_setup.md
+ * §5 "KML再生成について"): start.py's `_record_forecast_feedback()`
+ * (start.py:4331, forecast-accuracy auto-feedback bookkeeping) is NOT
+ * called from this path. This function only ever runs as
+ * functions/record.js's narrow fallback (D1 confirms the spot exists, but
+ * Render's own CSV-based check rejected the request anyway because the
+ * spot has not yet been synced to the CSV) -- the common case (a spot
+ * already present in both D1 and the CSV) is still handled by Render
+ * itself, feedback bookkeeping included.
+ *
+ * THROWS on any failure (Upstash read or write) -- functions/record.js
+ * wraps this in try/catch and returns 500, matching the
+ * "検証不能時はfail-closed" requirement for this whole fix.
+ *
+ * Returns `{ message, redisPersisted: true }` on success (`redisPersisted`
+ * is always true here since this function throws instead of returning
+ * false on a failed persist, unlike start.py's own `redis_persisted` field
+ * which can legitimately be `false` after a logged, swallowed retry
+ * failure -- this function has no such local-disk fallback to fall back
+ * to, so a failed persist is a hard failure, not a soft one).
+ */
+export async function upsertRecordAndPersist(env, { name, date, result, stop_cause, did_dry, collection_time, correction_reason }) {
+  const overlay = await readRecordsFallbackOverlay(env);
+  const existing = overlay.find((row) => row.name === name && row.date === date);
+
+  const didDryValue = did_dry === true ? true : did_dry === false ? false : (did_dry ?? null);
+  let message;
+  let row;
+
+  if (existing) {
+    const currentCount = Number(existing.correction_count) || 0;
+    row = {
+      date, name, result, stop_cause: stop_cause ?? null, did_dry: didDryValue,
+      collection_time: collection_time ?? null, recorded_at: nowJstIso(),
+      correction_count: currentCount + 1, correction_reason: correction_reason ?? null,
+    };
+    message = `記録が更新されました: ${name} (${date}) - ${result}`;
+  } else {
+    // start.py:4304-4314: correction_reason is always empty for a brand-new
+    // record -- see this function's docstring.
+    row = {
+      date, name, result, stop_cause: stop_cause ?? null, did_dry: didDryValue,
+      collection_time: collection_time ?? null, recorded_at: nowJstIso(),
+      correction_count: 0, correction_reason: null,
+    };
+    message = `記録が追加されました: ${name} (${date}) - ${result}`;
+  }
+
+  if (!(await overlaySetField(env, name, date, row))) return { refused: true };
+
+  return { message, redisPersisted: true };
 }
 
 // ── Cloudflare Slice 3 (docs/cloudflare_slice3_forecast_setup.md §1-§3) ──

@@ -13,6 +13,7 @@
 //
 // Run: node scripts/test_pages_functions_spots.mjs
 
+import { deletedMarkCommand } from './fake_deleted_marks.mjs';
 import assert from 'node:assert/strict';
 
 import { onRequest as addOnRequest } from '../functions/add.js';
@@ -325,7 +326,7 @@ async function run() {
   }
 
   await withMockFetch(
-    async (url) => {
+    async (url, init) => {
       if (String(url).includes('/get/hoshiba_records%3Acsv')) {
         // 2026-12-20 second-pass fix: a missing records key no longer
         // counts as confirmed "zero records" (this Worker has no local-disk
@@ -343,6 +344,22 @@ async function run() {
             result: '"H4sIADM9KGsC/1XKMQ6AQAgF0d6zcCdC4BebrGCALfb2GmNjO29MGuRyghK1ZlN1XKyyCmTD2HKTxpzQHuHc4z010mAs/VjmZxrLfyEhFX7c67TDwmMAAAA="',
           }),
         };
+      }
+      // 2026-12-26 (記録消失対応): delete.js's records check now also
+      // consults the fallback-overlay hash (overlayContainsSpot()) via an
+      // HGETALL pipeline call -- report it empty, this scenario is not
+      // about the overlay.
+      if (String(url).endsWith('/pipeline')) {
+        const body = JSON.parse(init.body);
+        // The per-spot lock: always free here.
+        if (body[0][0] === 'SET' && body[0][1].startsWith('lock:spot:')) return { ok: true, json: async () => ([{ result: 'OK' }]) };
+        const markReply = deletedMarkCommand(body[0], new Map(), new Map());
+        if (markReply !== undefined) return { ok: true, json: async () => ([{ result: markReply }]) };
+        if (body[0][0] === 'EVAL') return { ok: true, json: async () => ([{ result: 1 }]) };
+        if (body.length === 1 && body[0][0] === 'HGETALL' && body[0][1] === 'hoshiba_records:d1_fallback_overlay') {
+          return { ok: true, json: async () => ([{ result: [] }]) };
+        }
+        throw new Error(`mock: unexpected pipeline command ${JSON.stringify(body)}`);
       }
       return { ok: true, json: async () => ({ result: null }) }; // no line_subscriptions
     },
@@ -386,7 +403,12 @@ async function run() {
   }
 
   await withMockFetch(
-    async (url) => {
+    async (url, init) => {
+      if (String(url).endsWith('/pipeline')) {
+        // The per-spot lock: always free here.
+        const [[op]] = JSON.parse(init.body);
+        return { ok: true, json: async () => ([{ result: op === 'SET' ? 'OK' : op === 'HGETALL' ? [] : 1 }]) };
+      }
       if (String(url).includes('/get/hoshiba_records%3Acsv')) {
         // 2026-12-20 fix: this used to be the BARE gzip+base64 blob (no
         // surrounding JSON-string quoting), which is NOT what start.py's
@@ -436,6 +458,27 @@ async function run() {
       });
     },
   );
+
+  // ── 2026-12-23 (推奨修正5) required test: a truthy but NON-STRING
+  //    `name` (a number here; `!name` alone does not reject it, since a
+  //    non-zero number is truthy) must be rejected with 400, not reach
+  //    PROTECTED_SPOT_NAMES.includes()/getSpotByName()/recordsCsvContainsSpot(),
+  //    none of which are meaningful against a non-string value. ──
+  {
+    const fakeD1 = makeFakeD1(initialSpots);
+    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1 };
+    const request = new Request('https://example.pages.dev/delete', {
+      method: 'POST',
+      body: JSON.stringify({ name: 1631 }),
+    });
+    const response = await deleteOnRequest({ request, env });
+    const body = await response.json();
+    check('delete.js rejects a non-string "name" (a number) with 400 rather than reaching the spot/records/LINE checks', () => {
+      assert.equal(response.status, 400);
+      assert.equal(body.status, 'error');
+      assert.equal(fakeD1._rows.size, initialSpots.length, 'no spot must have been touched');
+    });
+  }
 
   console.log(`\n${passed} passed, ${failures} failed`);
   if (failures > 0) {

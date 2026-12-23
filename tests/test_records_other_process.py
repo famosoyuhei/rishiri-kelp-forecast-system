@@ -49,10 +49,11 @@ def redis(tmp_path, monkeypatch):
     fake = FakeRedis()
     fake.store({OLD: {"date": OLD, "name": SPOT, "result": "完全乾燥", "recorded_at": "2026-07-01T16:00:00+09:00"}})
 
-    def write(key, blob, ttl=None):
-        if fake.writable:
-            fake.value = blob
-        return fake.writable
+    def write(blob, names):
+        if not fake.writable:
+            raise RuntimeError("write failed")
+        fake.value = blob
+        return []
 
     path = str(tmp_path / "hoshiba_records.csv")
     monkeypatch.setattr(start, "RECORD_FILE", path)
@@ -62,7 +63,7 @@ def redis(tmp_path, monkeypatch):
     monkeypatch.setattr(start, "_records_synced_csv", None, raising=False)
     monkeypatch.setattr(start, "_records_stale", False, raising=False)
     monkeypatch.setattr(start, "_obs_redis_get", lambda key: fake.value if fake.readable else None)
-    monkeypatch.setattr(start, "_obs_redis_set", write)
+    monkeypatch.setattr(start, "_records_set_unless_deleted", write)
     monkeypatch.setattr(start, "_records_key_confirmed_absent", lambda: fake.readable and fake.value is None)
     monkeypatch.setattr(start, "_record_forecast_feedback", lambda *a, **k: None)
     monkeypatch.setattr("time.sleep", lambda s: None)

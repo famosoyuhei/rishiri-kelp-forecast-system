@@ -845,6 +845,23 @@ Redis SET失敗（10MB上限超過によるもの）が一度も回復してお�
 
 ---
 
+### 2026-12-23（PR #43 残ブロッカー2件の修正）
+
+- D1フォールバック記録（`hoshiba_records:d1_fallback_overlay`）はRenderから見えない。
+  Pages側の取得・一覧・削除・訂正と`scripts/merge_records_overlay.mjs`で扱う。
+  **`hoshiba_records:csv`へPagesから直接書き戻してはいけない**（Renderの全件上書きで消える）。
+  統合は必ずRenderの`/record`経由
+- `/add`・`/delete`は受付から20秒を過ぎるとD1へ書き込まない（`D1_WRITE_DEADLINE_MS`）。
+  切り戻し手順の待ち時間120秒はこの値が根拠なので、変更時は手順書も直す
+- テストの教訓: `test_9`は対象の処理に到達しないまま成功していた。モックが実際に
+  呼ばれたこと・応答ステータスもassertする
+- 記録の保存は必ず「削除済みの印（`spots:d1_deleted`）がなければ保存」をLuaで
+  一度に行う（Render・LINEは`start._records_redis_save_csv()`、Pagesは
+  `upsertRecordAndPersist()`）。**`hoshiba_records:csv`への単純なSETを新設しないこと**。
+  期限つきロックだけでは、地点のない記録を防げない
+- D1で分岐するPagesのルートを足すときは、最初に`spotsD1Misconfigured(env)`を見て
+  `d1BindingMissingResponse()`を返し、`scripts/test_d1_binding_misconfigured.mjs`に加える
+
 ### 2026-12-23（LINE記録で全記録が消える不具合の修正）
 
 - 2026-09-10の圧縮保存（`702e07e`）はstart.py側だけに入り、LINE側は圧縮文字列を
@@ -859,8 +876,10 @@ Redis SET失敗（10MB上限超過によるもの）が一度も回復してお�
 
 - 新旧2つのRenderプロセスが並行して動く間、保存（CSV全体の上書き）がもう一方の保存した記録を消していた。
 - 読み込み・保存の前に`_records_redis_refresh()`でRedisの最新を取り込む。読めなければRedisを上書きせず`redis_persisted: false`を返す。
-- 記録の保存処理を追加・変更するときは、`_records_stale`の確認と、保存成功後の`_records_mark_synced()`を必ずセットにする。
+- 記録の保存は必ず`_records_redis_save_csv()`を通す（`_records_stale`の確認と`_records_synced_csv`の更新をここで行う）。
 - 残る隙間: 両プロセスが同時（読み取りから保存までの一瞬）に保存した場合は防げない。
+
+---
 
 AI社員がこのファイルを更新するときは：
 1. 「現在の既知問題」テーブルに問題を追加する（解決したら「解決済み」に移動）

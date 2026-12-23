@@ -17,7 +17,7 @@
 // already does today -- i.e. default (flag OFF) behavior is byte-for-byte
 // identical to before this file existed.
 import { proxyToRender } from '../_shared/proxy.js';
-import { spotsD1Enabled, listSpots } from '../_shared/d1.js';
+import { spotsD1Enabled, spotsD1Misconfigured, listSpots } from '../_shared/d1.js';
 
 export async function onRequest({ request, env }) {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -25,6 +25,21 @@ export async function onRequest({ request, env }) {
     // that by falling through to the Render proxy for anything else so
     // behavior for non-GET methods on this path is unchanged.
     return proxyToRender(request, env, '/api/spots');
+  }
+
+  // 2026-12-26 (記録消失対応・項目3): see the identical check in
+  // functions/add.js/delete.js/record.js -- stop with an explicit error
+  // rather than silently falling back to Render when SPOTS_D1_ENABLED=true
+  // but SPOTS_DB is missing.
+  if (spotsD1Misconfigured(env)) {
+    return new Response(
+      JSON.stringify({
+        error: true,
+        message: 'SPOTS_D1_ENABLEDがtrueですが、D1バインディング(SPOTS_DB)が見つかりません。設定を確認してください。',
+        status: 500,
+      }),
+      { status: 500, headers: { 'Content-Type': 'application/json' } },
+    );
   }
 
   if (!spotsD1Enabled(env)) {

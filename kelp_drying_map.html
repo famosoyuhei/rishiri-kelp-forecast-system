@@ -4477,10 +4477,20 @@
         }
 
         async function checkExistingRecord(name, date) {
+            if (!date) return;
+            const notice = document.getElementById('existingRecordNotice');
+            // 応答を待つ間に干場や日付が変わったら、古い応答は表示しない
+            const isStale = () => currentRecordSpotIndex === null
+                || hoshibaSpots[currentRecordSpotIndex].name !== name
+                || document.getElementById('recordDate').value !== date;
             try {
                 const response = await fetch(`/record/${name}/${date}`);
                 const data = await response.json();
-                const notice = document.getElementById('existingRecordNotice');
+                if (isStale()) return;
+                // エラー応答を「記録なし」と取り違えない
+                if (!response.ok || typeof data.exists !== 'boolean') {
+                    throw new Error(`HTTP ${response.status}`);
+                }
 
                 if (data.exists) {
                     const r = data.record;
@@ -4507,7 +4517,20 @@
                 }
             } catch (error) {
                 console.error('記録確認エラー:', error);
+                if (isStale()) return;
+                notice.style.display = 'block';
+                notice.innerHTML = `
+                    <div class="existing-record" role="alert" style="background:#fff3cd;border:1px solid #ffc107;padding:10px;border-radius:5px;margin-top:8px;">
+                        <strong>⚠️ この日の記録がすでにあるか、確認できませんでした</strong><br>
+                        <small>記録がある場合、このまま保存すると上書きされます。</small>
+                        <button onclick="_recheckExistingRecord()" style="display:block;width:100%;margin-top:8px;padding:6px;background:#6c757d;color:white;border:none;border-radius:4px;cursor:pointer;">もう一度確認する</button>
+                    </div>`;
             }
+        }
+
+        function _recheckExistingRecord() {
+            _resetRecordForm();
+            checkExistingRecord(hoshibaSpots[currentRecordSpotIndex].name, document.getElementById('recordDate').value);
         }
 
         function _startCorrection() {
@@ -4545,7 +4568,10 @@
                     })
                 });
                 const data = await response.json();
-                if (data.status === 'success') {
+                if (data.status === 'success' && data.redis_persisted === false) {
+                    // サーバーの次の再起動で消えるため、成功とは表示しない。入力は残す
+                    alert('⚠️ 記録を確実に保存できませんでした。このままだと消える可能性があります。\n\n少し時間をおいて、もう一度保存してください。');
+                } else if (data.status === 'success') {
                     alert('✅ ' + data.message);
                     closeRecordForm();
                 } else {
