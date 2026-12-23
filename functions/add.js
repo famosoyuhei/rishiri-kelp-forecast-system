@@ -36,13 +36,22 @@
 //   require either changing Render, which is forbidden here, or leaving
 //   Render and Workers with two different naming rules, which is worse).
 import { proxyToRender } from './_shared/proxy.js';
-import { spotsD1Enabled, spotsD1WritesEnabled, getSpotByName, insertSpot } from './_shared/d1.js';
+import { spotsD1Enabled, spotsD1Misconfigured, d1BindingMissingResponse, spotsD1WritesEnabled, getSpotByName, insertSpot, d1WriteDeadlineResponse } from './_shared/d1.js';
+import { clearDeletedMark, overlayConfigured, readDeletedMark } from './_shared/redis.js';
 import { generateSpotName, validateTerrainForSpot, sanitizeCsvField } from './_shared/spots.js';
 
 export async function onRequest({ request, env }) {
+  const startedAtMs = Date.now();
   if (request.method !== 'POST') {
     return proxyToRender(request, env, '/add');
   }
+
+  // 2026-12-26 (記録消失対応・項目3): SPOTS_D1_ENABLED=true だが SPOTS_DB
+  // バインディングが欠落している場合、spotsD1Enabled(env) は単に false を
+  // 返し、以降の `if (!spotsD1Enabled(env))` が通常のロールバックと区別
+  // できないままRenderへ無言でフォールバックしてしまう -- 明示的エラーで
+  // 停止する。functions/_shared/d1.js の spotsD1Misconfigured() 参照。
+  if (spotsD1Misconfigured(env)) return d1BindingMissingResponse();
 
   // 2026-12-21 (ブロッカー②の第一歩、修正3で503化): 読み取り（spotsD1Enabled）
   // とは独立に、D1への書き込みだけを一時停止できるようspotsD1WritesEnabled()を
@@ -66,6 +75,27 @@ export async function onRequest({ request, env }) {
     return proxyToRender(request, env, '/add');
   }
 
+  // 2026-12-25 (P0-2, Astra必須残条件対応・書き込み停止と切り戻しの競合対策):
+  // this check at function entry is NOT re-run again right before
+  // insertSpot() below. That was considered as the "code-level
+  // mitigation" docs/cloudflare_slice2_d1_spots_setup.md's rollback
+  // section asks about for the race where a request already in flight
+  // when a write-pause takes effect still lands its write after a human
+  // has taken what they believe is the final rollback baseline. It was
+  // NOT added because it cannot work: spotsD1WritesEnabled(env) only reads
+  // env.SPOTS_D1_WRITES_ENABLED (functions/_shared/d1.js:47-49), a plain
+  // string binding Cloudflare Pages Functions bind once per deployment --
+  // it is provably identical for the whole lifetime of one already-
+  // dispatched invocation, so re-reading it later in this SAME function
+  // would always return the exact value it returned here, closing nothing.
+  // What the code does guarantee is an upper bound: d1WriteDeadlineResponse()
+  // right before the write. The rest of the mitigation is procedural (wait
+  // out that bound, then confirm two
+  // consecutive D1 snapshots agree before trusting a rollback baseline,
+  // not a single snapshot taken right after a 503 is observed) -- see
+  // confirmConvergedSnapshot() and e2e_17/e2e_18/e2e_19 in
+  // scripts/test_d1_rollback_e2e.mjs, and docs/cloudflare_slice2_d1_spots_setup.md
+  // §6's rollback procedure, for the actual fix and its tested boundary.
   try {
     const data = await request.json();
     const lat = Number(data && data.lat !== undefined ? data.lat : 0);
@@ -94,7 +124,20 @@ export async function onRequest({ request, env }) {
       );
     }
 
+    // A spot deleted earlier still carries its mark, which makes every record
+    // for it be refused. Read before the insert so that only that old mark is
+    // removed, never one set by a /delete running after it.
+    const oldMark = overlayConfigured(env) ? await readDeletedMark(env, name) : null;
+
+    // Must stay immediately before the write: see D1_WRITE_DEADLINE_MS.
+    const tooLate = d1WriteDeadlineResponse(startedAtMs);
+    if (tooLate) return tooLate;
+
     await insertSpot(env, { name, lat, lon, town, district, buraku });
+    if (oldMark) {
+      // On failure the next /record through Pages removes it.
+      await clearDeletedMark(env, name, oldMark).catch((err) => console.log(`[add] stale deleted-spot mark remains: ${err}`));
+    }
 
     // sync_all_files_from_csv()'s KML/JS regeneration (start.py:503-529) has
     // no D1-mode equivalent in this slice -- see the PR body's "KML/sync"

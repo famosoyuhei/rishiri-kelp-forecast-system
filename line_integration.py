@@ -959,41 +959,34 @@ def _records_lock():
 
 
 def _records_redis_save_from_file() -> bool:
-    """現在の hoshiba_records.csv 全体を Redis に保存する（start.pyと同一キー）。
+    """現在の hoshiba_records.csv 全体を Redis に保存する（保存処理は start.py と共通）。
 
-    2026-08-06追加: 呼び出し元（write_line_record）が戻り値を確認せず
-    「ローカル書き込み成功＝保存できた」と誤認し、実際にはこのRedis保存が
-    失敗していた記録を再デプロイで失う事故が発生した。start.py の
-    _records_redis_save() と同じ再試行を追加し、呼び出し元にも戻り値を
-    伝播させ、失敗時はLINEのメッセージ上でユーザーに警告する。
+    2026-08-06: 戻り値を呼び出し元に伝播させ、失敗時はLINEのメッセージ上で
+    ユーザーに警告する。確認せず「保存できた」と誤認して記録を失う事故があった。
     """
     try:
-        from start import _obs_redis_set, _redis_blob_encode, _records_stale, _RECORDS_REDIS_KEY, _RECORDS_REDIS_TTL
+        import start
     except ImportError:
-        return False
-    if _records_stale:  # 最新の記録を取り込めていない。上書きすると消すおそれがある
         return False
     try:
         with open(RECORDS_CSV, 'r', encoding='utf-8', newline='') as f:
-            blob = _redis_blob_encode(f.read())
+            csv_str = f.read()
     except Exception as e:
         logger.error('records save error (read local file): %s', e)
         return False
+    return start._records_redis_save_csv(csv_str, RECORDS_CSV)
 
-    last_error = None
-    for attempt in range(2):
-        try:
-            ok = _obs_redis_set(_RECORDS_REDIS_KEY, blob, ttl=_RECORDS_REDIS_TTL)
-            if ok:
-                return True
-            last_error = 'Redis SET returned False'
-        except Exception as e:
-            last_error = str(e)
-        if attempt == 0:
-            import time as _time
-            _time.sleep(0.5)
-    logger.error('records Redis save failed after retry — record may be lost on next deploy: %s', last_error)
-    return False
+
+def _spot_refused_by_last_save(spot_id: str) -> bool:
+    try:
+        import start
+    except ImportError:
+        return False
+    return spot_id in start._records_refused_spots
+
+
+class SpotDeletedError(Exception):
+    """記録しようとした干場が、すでに削除されている。"""
 
 
 def read_existing_record(spot_id: str, date_str: str) -> 'dict | None':
@@ -1034,6 +1027,7 @@ def write_line_record_detailed(spot_id: str, date_str: str, result: str,
     Redis保存失敗時にユーザーへ警告できるようにする。
 
     保存済みの記録をRedisで確認できないときは、何も書かずに (False, False) を返す。
+    干場がすでに削除されていれば、記録を残さず SpotDeletedError を投げる。
     """
     with _records_lock():
         return _write_line_record_locked(spot_id, date_str, result, stop_cause)
@@ -1072,15 +1066,16 @@ def _write_line_record_locked(spot_id: str, date_str: str, result: str,
             writer.writeheader()
             writer.writerows(existing)
         redis_persisted = _records_redis_save_from_file()  # 主: デプロイをまたいで永続化
+        if _spot_refused_by_last_save(spot_id):
+            raise SpotDeletedError(spot_id)
         if not redis_persisted:
             logger.error(
                 'Redis persistence failed for %s %s — local-only, at risk on next deploy',
                 spot_id, date_str,
             )
-        else:
-            import start
-            start._records_mark_synced(RECORDS_CSV)
         return True, redis_persisted
+    except SpotDeletedError:
+        raise
     except Exception as e:
         logger.error('Failed to write line record: %s', e)
         return False, False
@@ -1303,7 +1298,10 @@ def handle_record_flow(source_type: str, source_id: str, text: str) -> str:
             result = pa['result']
             stop_cause = pa.get('stop_cause') or ''
             clear_pending_action(source_type, source_id)
-            local_ok, redis_persisted = write_line_record_detailed(spot_id, date_str, result, stop_cause)
+            try:
+                local_ok, redis_persisted = write_line_record_detailed(spot_id, date_str, result, stop_cause)
+            except SpotDeletedError:
+                return f'⚠️ 干場「{pa["nickname"]}」は削除されているため、記録できませんでした。'
             if local_ok:
                 dt = datetime.strptime(date_str, '%Y-%m-%d')
                 msg = (

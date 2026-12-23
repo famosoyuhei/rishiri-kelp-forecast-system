@@ -28,15 +28,25 @@
 // routing assumption failing and needs a follow-up fix -- see the PR
 // body's verification checklist.
 //
-// Flag OFF or no D1 binding: falls through to the static asset via the
+// Flag ON without a D1 binding: explicit 500, like the other D1 routes, so a
+// misconfiguration is not hidden behind the static file.
+//
+// Flag OFF: falls through to the static asset via the
 // ASSETS binding (Cloudflare Pages Functions' documented way to reach the
 // normal static-asset response from within a Function -- also unverified
 // live here), so default behavior is unchanged from Slice 1.
-import { spotsD1Enabled, listSpots, renderSpotsArrayJs } from './_shared/d1.js';
+import { spotsD1Enabled, spotsD1Misconfigured, listSpots, renderSpotsArrayJs } from './_shared/d1.js';
 
 export async function onRequest({ request, env }) {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return env.ASSETS.fetch(request);
+  }
+
+  if (spotsD1Misconfigured(env)) {
+    return new Response(
+      '// SPOTS_D1_ENABLEDがtrueですが、D1バインディング(SPOTS_DB)が見つかりません。設定を確認してください。\n',
+      { status: 500, headers: { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' } },
+    );
   }
 
   if (!spotsD1Enabled(env)) {

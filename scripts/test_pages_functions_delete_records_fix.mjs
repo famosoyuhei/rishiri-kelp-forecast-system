@@ -66,6 +66,7 @@
 //
 // Run: node scripts/test_pages_functions_delete_records_fix.mjs
 
+import { deletedMarkCommand } from './fake_deleted_marks.mjs';
 import assert from 'node:assert/strict';
 import { onRequest as deleteOnRequest } from '../functions/delete.js';
 
@@ -248,6 +249,24 @@ const LINE_SPOT_NICKNAMES_HAS_NON_STRING_VALUE = JSON.stringify({
   user1: { notify_enabled: true, spots: [], spot_nicknames: { H_1631_1434: 42 } },
 });
 
+// ── 2026-12-23 (Item 2) fixtures ──
+//
+// A registrant value of literal `null`. Confirmed against line_integration.py:
+// upsert_subscription() (line_integration.py:274-292) always creates a full
+// dict on first write and only ever .update()s it -- no writer ever assigns
+// None/null to an entry, so this is not a legitimate stored shape (see
+// isSpotLineSubscribed()'s docstring for the full argument).
+const LINE_REGISTRANT_VALUE_NULL = JSON.stringify({ user1: null });
+
+// A registrant that is DISABLED (notify_enabled: false) but whose "spots"
+// array still contains a non-string element. Before this fix, the type
+// checks ran only AFTER the `if (!sub.notify_enabled) continue;` gate, so a
+// disabled registrant's corrupted inner data was silently skipped rather
+// than rejected -- this must now still throw.
+const LINE_DISABLED_REGISTRANT_SPOTS_ELEMENT_NON_STRING = JSON.stringify({
+  user1: { notify_enabled: false, spots: ['H_1631_1434', 42] },
+});
+
 // ── 再々レビュー修正1 (2026-12-21) fixtures: validateLegacyRecordsCsv()/
 // parseCsvLine() further hardening -- an empty spot-name field, and
 // malformed quoting (a closing quote immediately followed by an invalid
@@ -303,12 +322,62 @@ const JSON_WRAPPED_RECORD_WITH_EMBEDDED_NEWLINE_IN_COLLECTION_TIME = JSON.string
   + '2026-01-01,H_9999_9999,success,,yes,"10:00\n追記あり",2026-01-01T10:00:00+09:00,0,\n',
 );
 
+// ── 2026-12-23 (N1 追加拒否) fixtures: two more malformed-CSV shapes that
+// the PREVIOUS code (including this file's own round-2 malformed-quoting
+// hardening) let through unflagged. Both are built, at test-run time, in
+// all THREE storage shapes real Upstash data can take --
+// (a) JSON-wrapped plaintext (the legacy, non-gzip fallback path),
+// (b) JSON-wrapped gzip+base64 (Render's actual current format), and
+// (c) raw/bare gzip+base64 (no JSON-string wrapping) --
+// to directly verify, not just infer from shared code, that
+// validateLegacyRecordsCsv() rejects them identically regardless of which
+// decodeRecordsBlob() branch produced the text. gzip+base64 fixtures are
+// computed with Node's own CompressionStream (gzipBase64() below), the
+// exact inverse of the decodeBase64Gzip()/DecompressionStream pairing
+// functions/_shared/redis.js itself uses -- not precomputed/guessed.
+
+// (1) A bare, unescaped double-quote in the MIDDLE of an unquoted field
+// (the "stop_cause" column: `B"X`) -- not at the field's first character,
+// so it never opens real quoting; a real CSV writer would never emit this
+// unquoted (a value containing `"` is always written fully quoted with the
+// inner quote doubled, `"B""X"`). The PREVIOUS code (this session's own
+// round-2 fix included) had no check for this shape at all and silently
+// kept the stray `"` as a literal character.
+const CSV_TEXT_BARE_QUOTE_MID_FIELD =
+  'date,name,result,stop_cause,did_dry,collection_time,recorded_at,correction_count,correction_reason\n'
+  + '2026-01-01,H_1631_1434,stopped,B"X,no,10:00,2026-01-01T10:00,0,\n';
+const JSON_WRAPPED_BARE_QUOTE_MID_FIELD = JSON.stringify(CSV_TEXT_BARE_QUOTE_MID_FIELD);
+
+// (2) A data row with the correct column count and a non-empty "name"
+// field, but one that is WHITESPACE-ONLY (`   `) rather than truly empty.
+// A real `H_xxxx_xxxx`/`A_.../R_...` spot name is never whitespace, so this
+// is exactly as corrupted as JSON_WRAPPED_EMPTY_SPOT_NAME above -- but the
+// PREVIOUS check (`=== ''`) did not catch it.
+const CSV_TEXT_WHITESPACE_ONLY_SPOT_NAME =
+  'date,name,result,stop_cause,did_dry,collection_time,recorded_at,correction_count,correction_reason\n'
+  + '2026-01-01,   ,success,,yes,10:00,2026-01-01T10:00,0,\n';
+const JSON_WRAPPED_WHITESPACE_ONLY_SPOT_NAME = JSON.stringify(CSV_TEXT_WHITESPACE_ONLY_SPOT_NAME);
+
+// Compresses `text` with gzip (Node's own CompressionStream -- the Web
+// Streams API counterpart to functions/_shared/redis.js's own
+// DecompressionStream usage) and base64-encodes the result, mirroring
+// start.py's _redis_blob_encode() (gzip.compress + base64.b64encode).
+async function gzipBase64(text) {
+  const bytes = new TextEncoder().encode(text);
+  const cs = new CompressionStream('gzip');
+  const stream = new Blob([bytes]).stream().pipeThrough(cs);
+  const compressed = new Uint8Array(await new Response(stream).arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < compressed.length; i++) binary += String.fromCharCode(compressed[i]);
+  return btoa(binary);
+}
+
 function upstashEnv() {
   return { UPSTASH_REDIS_REST_URL: 'https://fake-upstash.example', UPSTASH_REDIS_REST_TOKEN: 'fake-token' };
 }
 
 function mockUpstash({ recordsResult, lineResult = null, omitRecordsResultField = false, omitLineResultField = false }) {
-  return async (url) => {
+  return async (url, init) => {
     const u = String(url);
     if (u.includes('/get/hoshiba_records%3Acsv')) {
       if (omitRecordsResultField) {
@@ -321,6 +390,23 @@ function mockUpstash({ recordsResult, lineResult = null, omitRecordsResultField 
         return { ok: true, json: async () => ({}) }; // no "result" key at all
       }
       return { ok: true, json: async () => ({ result: lineResult }) };
+    }
+    // 2026-12-26 (記録消失対応): delete.js's records check now also
+    // consults the fallback-overlay hash (overlayContainsSpot(),
+    // functions/_shared/redis.js) via an HGETALL pipeline call. None of
+    // this file's scenarios are about that overlay -- always report it
+    // empty, so these pre-existing CSV/LINE-focused tests are unaffected.
+    if (u.endsWith('/pipeline')) {
+      const body = JSON.parse(init.body);
+      // The per-spot lock: always free here.
+      if (body[0][0] === 'SET' && body[0][1].startsWith('lock:spot:')) return { ok: true, json: async () => ([{ result: 'OK' }]) };
+      const markReply = deletedMarkCommand(body[0], new Map(), new Map());
+      if (markReply !== undefined) return { ok: true, json: async () => ([{ result: markReply }]) };
+      if (body[0][0] === 'EVAL') return { ok: true, json: async () => ([{ result: 1 }]) };
+      if (body.length === 1 && body[0][0] === 'HGETALL' && body[0][1] === 'hoshiba_records:d1_fallback_overlay') {
+        return { ok: true, json: async () => ([{ result: [] }]) };
+      }
+      throw new Error(`mockUpstash: unexpected pipeline command ${JSON.stringify(body)}`);
     }
     throw new Error(`mockUpstash: unexpected URL ${u}`);
   };
@@ -859,6 +945,87 @@ async function run() {
       assert.equal(response.status, 207);
       assert.equal(body.status, 'success');
       assert.equal(fakeD1._rows.has('H_1631_1434'), false, 'spot must have been deleted');
+    });
+  }
+
+  // ── 2026-12-23 (N1) required test: a bare double-quote in the middle of
+  //    an unquoted field (`B"X`) must block the delete, identically across
+  //    all three storage shapes (JSON-wrapped plaintext, JSON-wrapped
+  //    gzip+base64, raw/bare gzip+base64). ──
+  {
+    const gzipped = await gzipBase64(CSV_TEXT_BARE_QUOTE_MID_FIELD);
+    const plaintextResult = await runDelete({ recordsResult: JSON_WRAPPED_BARE_QUOTE_MID_FIELD });
+    const jsonWrappedGzipResult = await runDelete({ recordsResult: JSON.stringify(gzipped) });
+    const rawGzipResult = await runDelete({ recordsResult: gzipped });
+    check('test_25_records_csv_bare_quote_mid_field_fails_closed_all_formats: a bare double-quote in the middle of an unquoted field must block the delete the same way in plaintext, JSON-wrapped gzip+base64, and raw gzip+base64 form', () => {
+      assert.equal(plaintextResult.response.status, 500);
+      assert.equal(plaintextResult.body.status, 'error');
+      assert.equal(plaintextResult.fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted (plaintext)');
+
+      assert.equal(jsonWrappedGzipResult.response.status, 500);
+      assert.equal(jsonWrappedGzipResult.body.status, 'error');
+      assert.equal(jsonWrappedGzipResult.fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted (JSON-wrapped gzip+base64)');
+
+      assert.equal(rawGzipResult.response.status, 500);
+      assert.equal(rawGzipResult.body.status, 'error');
+      assert.equal(rawGzipResult.fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted (raw gzip+base64)');
+    });
+  }
+
+  // ── 2026-12-23 (N1) required test: a whitespace-only (not merely empty)
+  //    spot-name column must block the delete, identically across all
+  //    three storage shapes. ──
+  {
+    const gzipped = await gzipBase64(CSV_TEXT_WHITESPACE_ONLY_SPOT_NAME);
+    const plaintextResult = await runDelete({ recordsResult: JSON_WRAPPED_WHITESPACE_ONLY_SPOT_NAME });
+    const jsonWrappedGzipResult = await runDelete({ recordsResult: JSON.stringify(gzipped) });
+    const rawGzipResult = await runDelete({ recordsResult: gzipped });
+    check('test_26_records_csv_whitespace_only_spot_name_fails_closed_all_formats: a whitespace-only spot-name field must block the delete the same way in plaintext, JSON-wrapped gzip+base64, and raw gzip+base64 form', () => {
+      assert.equal(plaintextResult.response.status, 500);
+      assert.equal(plaintextResult.body.status, 'error');
+      assert.equal(plaintextResult.fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted (plaintext)');
+
+      assert.equal(jsonWrappedGzipResult.response.status, 500);
+      assert.equal(jsonWrappedGzipResult.body.status, 'error');
+      assert.equal(jsonWrappedGzipResult.fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted (JSON-wrapped gzip+base64)');
+
+      assert.equal(rawGzipResult.response.status, 500);
+      assert.equal(rawGzipResult.body.status, 'error');
+      assert.equal(rawGzipResult.fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted (raw gzip+base64)');
+    });
+  }
+
+  // ── 2026-12-23 (Item 2) required test: a `null` registrant value is not
+  //    a shape line_integration.py's writers ever produce (see
+  //    isSpotLineSubscribed()'s docstring for the full chain of evidence)
+  //    and must now block the delete, not be tolerated as a benign
+  //    "no entry". ──
+  {
+    const { response, body, fakeD1 } = await runDelete({
+      recordsResult: JSON_WRAPPED_VALID_HEADER_ONLY_CSV,
+      lineResult: LINE_REGISTRANT_VALUE_NULL,
+    });
+    check('test_27_line_subscriptions_null_registrant_fails_closed: a null registrant value must block the delete, since no writer ever stores one', () => {
+      assert.equal(response.status, 500);
+      assert.equal(body.status, 'error');
+      assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
+    });
+  }
+
+  // ── 2026-12-23 (Item 2) required test: a DISABLED registrant's corrupted
+  //    inner data (a non-string "spots" element) must still be rejected,
+  //    not silently skipped just because notify_enabled is false. Before
+  //    this fix, the type checks ran AFTER the notify_enabled gate, so this
+  //    exact shape passed through unflagged and the delete was allowed. ──
+  {
+    const { response, body, fakeD1 } = await runDelete({
+      recordsResult: JSON_WRAPPED_VALID_HEADER_ONLY_CSV,
+      lineResult: LINE_DISABLED_REGISTRANT_SPOTS_ELEMENT_NON_STRING,
+    });
+    check('test_28_line_subscriptions_disabled_registrant_corrupted_spots_fails_closed: a disabled registrant with a non-string "spots" element must still block the delete, not be skipped because notify_enabled is false', () => {
+      assert.equal(response.status, 500);
+      assert.equal(body.status, 'error');
+      assert.equal(fakeD1._rows.has('H_1631_1434'), true, 'spot must NOT have been deleted');
     });
   }
 

@@ -49,9 +49,9 @@
 //   - KML regeneration (sync_kml_file(), start.py:503-529's kml branch) is
 //     explicitly NOT performed in D1 mode -- see the PR body.
 import { proxyToRender } from './_shared/proxy.js';
-import { spotsD1Enabled, spotsD1WritesEnabled, getSpotByName, deleteSpotByName } from './_shared/d1.js';
+import { spotsD1Enabled, spotsD1Misconfigured, d1BindingMissingResponse, spotsD1WritesEnabled, getSpotByName, deleteSpotByName, d1WriteDeadlineResponse } from './_shared/d1.js';
 import { PROTECTED_SPOT_NAMES } from './_shared/spots.js';
-import { isSpotLineSubscribed, recordsCsvTextOrThrow, recordsCsvContainsSpot } from './_shared/redis.js';
+import { isSpotLineSubscribed, recordsCsvTextOrThrow, recordsCsvContainsSpot, overlayContainsSpot, acquireSpotLock, spotBusyResponse, markSpotDeleted, clearDeletedMark } from './_shared/redis.js';
 
 const PROTECTED_SPOT_DESCRIPTIONS = {
   A_1783_1383: 'アメダス沓形（公式観測点）',
@@ -60,9 +60,18 @@ const PROTECTED_SPOT_DESCRIPTIONS = {
 };
 
 export async function onRequest({ request, env }) {
+  const startedAtMs = Date.now();
+  let lock = null;
+  let undoMark = null;
   if (request.method !== 'POST') {
     return proxyToRender(request, env, '/delete');
   }
+
+  // 2026-12-26 (記録消失対応・項目3): see the identical check in
+  // functions/add.js -- stop with an explicit error rather than silently
+  // falling back to Render when SPOTS_D1_ENABLED=true but SPOTS_DB is
+  // missing.
+  if (spotsD1Misconfigured(env)) return d1BindingMissingResponse();
 
   // 2026-12-21 (ブロッカー②の第一歩、修正3で503化): 読み取り（spotsD1Enabled）
   // とは独立に、D1への書き込みだけを一時停止できるようspotsD1WritesEnabled()を
@@ -86,12 +95,34 @@ export async function onRequest({ request, env }) {
     return proxyToRender(request, env, '/delete');
   }
 
+  // 2026-12-25 (P0-2): see the identical comment in functions/add.js at
+  // its own write-pause check -- a same-request re-check of
+  // spotsD1WritesEnabled(env) right before deleteSpotByName() below was
+  // considered and deliberately NOT added, for the same reason: it cannot
+  // observe a flag change that happens after this request was already
+  // dispatched. The code only bounds how late the write can be issued
+  // (d1WriteDeadlineResponse() below); the rest is procedural, see
+  // confirmConvergedSnapshot() in scripts/test_d1_rollback_e2e.mjs and
+  // docs/cloudflare_slice2_d1_spots_setup.md §6.
   try {
     const data = await request.json();
     const name = data && data.name;
 
     if (!name) {
       return json({ status: 'error', message: '干場名が指定されていません' }, 400);
+    }
+
+    // 2026-12-23 (推奨修正5): `!name` alone only rejects falsy values
+    // (undefined/null/''/0/false/NaN) -- a truthy NON-STRING body.name
+    // (a number, an object, an array, a boolean) used to sail straight
+    // through to PROTECTED_SPOT_NAMES.includes(name) (always false for a
+    // non-string) and then into getSpotByName()/recordsCsvContainsSpot(),
+    // which both ultimately compare it against string spot names. No real
+    // spot name is ever anything but a string, so this is rejected here
+    // with the same 400 shape as the empty-name case, rather than being
+    // let through to fail confusingly (or not at all) several calls later.
+    if (typeof name !== 'string') {
+      return json({ status: 'error', message: '干場名の形式が不正です' }, 400);
     }
 
     if (PROTECTED_SPOT_NAMES.includes(name)) {
@@ -105,6 +136,12 @@ export async function onRequest({ request, env }) {
       );
     }
 
+    // Held from before the checks until after the write, so that no /record
+    // can slip in between. If Upstash is unreachable this throws, like the
+    // checks below: no lock, no delete.
+    lock = await acquireSpotLock(env, name);
+    if (!lock) return spotBusyResponse();
+
     const spot = await getSpotByName(env, name);
     if (!spot) {
       return json({ status: 'error', message: '指定された干場が見つかりません' }, 404);
@@ -115,8 +152,15 @@ export async function onRequest({ request, env }) {
     // 制限1 (records) -- not wrapped in try/catch: a Redis failure here
     // propagates to the outer catch below and returns 500, matching
     // start.py's fail-closed behavior for this specific check.
-    const recordsCsv = await recordsCsvTextOrThrow(env);
-    if (recordsCsvContainsSpot(recordsCsv, name)) {
+    //
+    // 2026-12-26 (記録消失対応): a record written through
+    // functions/record.js's D1-fallback path (upsertRecordAndPersist(),
+    // functions/_shared/redis.js) lives in the SEPARATE fallback-overlay
+    // hash, not in this CSV, until a human-run reconciliation merges it in
+    // (see that file's 2026-12-26 header comment). Checking the CSV alone
+    // would let a spot with only an overlay record be deleted despite
+    // having a record -- overlayContainsSpot() closes that gap.
+    if (await hasRecords(env, name)) {
       blockReasons.push('乾燥記録がある');
     }
 
@@ -128,22 +172,33 @@ export async function onRequest({ request, env }) {
       blockReasons.push('LINE通知に登録しているユーザーがいる');
     }
 
-    if (blockReasons.length > 0) {
-      const reasonText = '・' + blockReasons.join('\n・');
-      return json(
-        {
-          status: 'error',
-          message: `この干場は削除できません。\n\n理由：\n${reasonText}`,
-          restriction_type: 'blocked',
-          block_reasons: blockReasons,
-        },
-        403,
-      );
-    }
+    if (blockReasons.length > 0) return blockedResponse(blockReasons);
+
+    // From here on no record can be saved for this spot, by Pages, Render or
+    // LINE, so "no records" stays true until the DELETE. The check above only
+    // keeps spots that have records from being marked at all.
+    const mark = await markSpotDeleted(env, name);
+    undoMark = () => clearDeletedMark(env, name, mark);
+    if (await hasRecords(env, name)) return blockedResponse(['乾燥記録がある']);
 
     // edit_locks (制限4) intentionally not replicated -- see file header.
 
-    const deleted = await deleteSpotByName(env, name);
+    // Must stay immediately before the write: see D1_WRITE_DEADLINE_MS.
+    const tooLate = d1WriteDeadlineResponse(startedAtMs);
+    if (tooLate) return tooLate;
+
+    // The mark stays from here on, whatever happens: the DELETE may take
+    // effect even if we never hear back.
+    undoMark = null;
+    let deleted;
+    try {
+      deleted = await deleteSpotByName(env, name);
+    } catch (err) {
+      // The DELETE may still take effect in D1: let the lock expire instead of
+      // letting a /record in now.
+      lock = null;
+      throw err;
+    }
     if (!deleted) {
       return json({ status: 'error', message: '指定された干場が見つかりません' }, 404);
     }
@@ -159,7 +214,29 @@ export async function onRequest({ request, env }) {
     );
   } catch (err) {
     return json({ status: 'error', message: String(err) }, 500);
+  } finally {
+    if (undoMark) {
+      await undoMark().catch((err) => console.log(`[delete] a stale deleted-spot mark remains: ${err}`));
+    }
+    if (lock) await lock.release();
   }
+}
+
+async function hasRecords(env, name) {
+  return recordsCsvContainsSpot(await recordsCsvTextOrThrow(env), name) || overlayContainsSpot(env, name);
+}
+
+function blockedResponse(blockReasons) {
+  const reasonText = '・' + blockReasons.join('\n・');
+  return json(
+    {
+      status: 'error',
+      message: `この干場は削除できません。\n\n理由：\n${reasonText}`,
+      restriction_type: 'blocked',
+      block_reasons: blockReasons,
+    },
+    403,
+  );
 }
 
 function json(body, status) {
