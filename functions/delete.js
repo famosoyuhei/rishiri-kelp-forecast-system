@@ -49,7 +49,7 @@
 //   - KML regeneration (sync_kml_file(), start.py:503-529's kml branch) is
 //     explicitly NOT performed in D1 mode -- see the PR body.
 import { proxyToRender } from './_shared/proxy.js';
-import { spotsD1Enabled, spotsD1Misconfigured, spotsD1WritesEnabled, getSpotByName, deleteSpotByName, d1WriteDeadlineResponse } from './_shared/d1.js';
+import { spotsD1Enabled, spotsD1Misconfigured, d1BindingMissingResponse, spotsD1WritesEnabled, getSpotByName, deleteSpotByName, d1WriteDeadlineResponse } from './_shared/d1.js';
 import { PROTECTED_SPOT_NAMES } from './_shared/spots.js';
 import { isSpotLineSubscribed, recordsCsvTextOrThrow, recordsCsvContainsSpot, overlayContainsSpot, acquireSpotLock, spotBusyResponse, markSpotDeleted, clearDeletedMark } from './_shared/redis.js';
 
@@ -71,16 +71,7 @@ export async function onRequest({ request, env }) {
   // functions/add.js -- stop with an explicit error rather than silently
   // falling back to Render when SPOTS_D1_ENABLED=true but SPOTS_DB is
   // missing.
-  if (spotsD1Misconfigured(env)) {
-    return json(
-      {
-        status: 'error',
-        message: 'SPOTS_D1_ENABLEDがtrueですが、D1バインディング(SPOTS_DB)が見つかりません。設定を確認してください。',
-        restriction_type: 'd1_binding_missing',
-      },
-      500,
-    );
-  }
+  if (spotsD1Misconfigured(env)) return d1BindingMissingResponse();
 
   // 2026-12-21 (ブロッカー②の第一歩、修正3で503化): 読み取り（spotsD1Enabled）
   // とは独立に、D1への書き込みだけを一時停止できるようspotsD1WritesEnabled()を

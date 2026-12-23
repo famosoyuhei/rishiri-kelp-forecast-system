@@ -4,8 +4,10 @@
 // D1 reads off: proxied to Render unchanged. D1 reads on: Render still
 // answers first, but records that exist only in the D1-fallback overlay
 // (functions/_shared/redis.js) are included, because Render cannot see them.
+// D1 binding missing: an error before Render is asked, so that an overlay
+// record is neither reported as absent nor left behind by a DELETE.
 import { proxyToRender } from '../_shared/proxy.js';
-import { spotsD1Enabled } from '../_shared/d1.js';
+import { spotsD1Enabled, spotsD1Misconfigured, d1BindingMissingResponse } from '../_shared/d1.js';
 import { archiveOverlayEntry, overlayConfigured, readOverlayEntry } from '../_shared/redis.js';
 import { overlayRowIsNewer } from '../_shared/records_overlay.js';
 
@@ -14,6 +16,7 @@ const json = (body, status) => new Response(JSON.stringify(body), {
 });
 
 export async function onRequest({ request, env, params }) {
+  if (spotsD1Misconfigured(env)) return d1BindingMissingResponse();
   const segments = Array.isArray(params.path) ? params.path : (params.path ? [params.path] : []);
   const response = await proxyToRender(request, env, '/record/' + segments.join('/'));
   if (!spotsD1Enabled(env) || !overlayConfigured(env) || segments.length !== 2) return response;

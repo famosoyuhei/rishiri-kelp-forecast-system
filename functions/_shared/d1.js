@@ -35,6 +35,18 @@ export function spotsD1Misconfigured(env) {
   return Boolean(env && env.SPOTS_D1_ENABLED === 'true' && !env.SPOTS_DB);
 }
 
+/** The answer of the JSON routes when spotsD1Misconfigured(env). */
+export function d1BindingMissingResponse() {
+  return new Response(
+    JSON.stringify({
+      status: 'error',
+      message: 'SPOTS_D1_ENABLEDがtrueですが、D1バインディング(SPOTS_DB)が見つかりません。設定を確認してください。',
+      restriction_type: 'd1_binding_missing',
+    }),
+    { status: 500, headers: { 'Content-Type': 'application/json' } },
+  );
+}
+
 /**
  * Cloudflare切替前修正3 (2026-12-21, Astraレビュー・ブロッカー②の第一歩):
  * D1への書き込み（/add・/delete）だけを一時停止できる、読み取りとは独立した

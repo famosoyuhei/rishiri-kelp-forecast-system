@@ -484,6 +484,9 @@ Pages側が次のように補う。
 | `POST /record` | 同じ地点・日付のフォールバック記録があり、地点がRenderのCSVに反映済みなら、先に元の記録をRenderへ移してから訂正として処理する |
 | `POST /delete` | フォールバック記録があれば拒否する（値が壊れていても拒否する） |
 
+`SPOTS_D1_ENABLED=true`なのに`SPOTS_DB`バインディングがないときは、上のどの操作も
+Renderへ問い合わせず500（`d1_binding_missing`）を返す。
+
 統合・削除された元の行は`hoshiba_records:d1_fallback_overlay:archive`
 （期限なし）に残る。
 

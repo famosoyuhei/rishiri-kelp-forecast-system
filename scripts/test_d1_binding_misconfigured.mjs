@@ -7,7 +7,7 @@
 // answer with no visible error -- see functions/_shared/d1.js's
 // spotsD1Misconfigured() docstring. For functions/record.js specifically,
 // that silent fallback would defeat the whole P0-1 fix with nobody the
-// wiser. This confirms all four D1-gated routes now stop with an explicit
+// wiser. This confirms all D1-gated routes now stop with an explicit
 // error instead, and that a genuinely-OFF flag (the ordinary rollback
 // case) is unaffected.
 import assert from 'node:assert/strict';
@@ -15,6 +15,8 @@ import assert from 'node:assert/strict';
 import { onRequest as addOnRequest } from '../functions/add.js';
 import { onRequest as deleteOnRequest } from '../functions/delete.js';
 import { onRequest as recordOnRequest } from '../functions/record.js';
+import { onRequest as recordPathOnRequest } from '../functions/record/[[path]].js';
+import { onRequest as recentOnRequest } from '../functions/api/records/recent.js';
 import { onRequest as spotsOnRequest } from '../functions/api/spots.js';
 import { onRequest as arrayJsOnRequest } from '../functions/all_spots_array.js.js';
 
@@ -66,6 +68,21 @@ async function run() {
       name: 'record',
       call: (env) => recordOnRequest({
         request: new Request('https://example.pages.dev/record', { method: 'POST', body: JSON.stringify({ name: 'H_0001_0001', date: '2026-06-01', result: '完全乾燥' }) }),
+        env,
+      }),
+    },
+    ...['GET', 'DELETE'].map((method) => ({
+      name: `record_path_${method}`,
+      call: (env) => recordPathOnRequest({
+        request: new Request('https://example.pages.dev/record/H_0001_0001/2026-06-01', { method }),
+        env,
+        params: { path: ['H_0001_0001', '2026-06-01'] },
+      }),
+    })),
+    {
+      name: 'records_recent',
+      call: (env) => recentOnRequest({
+        request: new Request('https://example.pages.dev/api/records/recent', { method: 'GET' }),
         env,
       }),
     },

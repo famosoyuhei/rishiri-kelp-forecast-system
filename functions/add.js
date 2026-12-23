@@ -36,7 +36,7 @@
 //   require either changing Render, which is forbidden here, or leaving
 //   Render and Workers with two different naming rules, which is worse).
 import { proxyToRender } from './_shared/proxy.js';
-import { spotsD1Enabled, spotsD1Misconfigured, spotsD1WritesEnabled, getSpotByName, insertSpot, d1WriteDeadlineResponse } from './_shared/d1.js';
+import { spotsD1Enabled, spotsD1Misconfigured, d1BindingMissingResponse, spotsD1WritesEnabled, getSpotByName, insertSpot, d1WriteDeadlineResponse } from './_shared/d1.js';
 import { clearDeletedMark, overlayConfigured, readDeletedMark } from './_shared/redis.js';
 import { generateSpotName, validateTerrainForSpot, sanitizeCsvField } from './_shared/spots.js';
 
@@ -51,16 +51,7 @@ export async function onRequest({ request, env }) {
   // 返し、以降の `if (!spotsD1Enabled(env))` が通常のロールバックと区別
   // できないままRenderへ無言でフォールバックしてしまう -- 明示的エラーで
   // 停止する。functions/_shared/d1.js の spotsD1Misconfigured() 参照。
-  if (spotsD1Misconfigured(env)) {
-    return new Response(
-      JSON.stringify({
-        status: 'error',
-        message: 'SPOTS_D1_ENABLEDがtrueですが、D1バインディング(SPOTS_DB)が見つかりません。設定を確認してください。',
-        restriction_type: 'd1_binding_missing',
-      }),
-      { status: 500, headers: { 'Content-Type': 'application/json' } },
-    );
-  }
+  if (spotsD1Misconfigured(env)) return d1BindingMissingResponse();
 
   // 2026-12-21 (ブロッカー②の第一歩、修正3で503化): 読み取り（spotsD1Enabled）
   // とは独立に、D1への書き込みだけを一時停止できるようspotsD1WritesEnabled()を

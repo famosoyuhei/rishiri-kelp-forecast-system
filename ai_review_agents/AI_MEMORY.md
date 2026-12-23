@@ -859,6 +859,8 @@ Redis SET失敗（10MB上限超過によるもの）が一度も回復してお�
   一度に行う（Render・LINEは`start._records_redis_save_csv()`、Pagesは
   `upsertRecordAndPersist()`）。**`hoshiba_records:csv`への単純なSETを新設しないこと**。
   期限つきロックだけでは、地点のない記録を防げない
+- D1で分岐するPagesのルートを足すときは、最初に`spotsD1Misconfigured(env)`を見て
+  `d1BindingMissingResponse()`を返し、`scripts/test_d1_binding_misconfigured.mjs`に加える
 
 ### 2026-12-23（LINE記録で全記録が消える不具合の修正）
 

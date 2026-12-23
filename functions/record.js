@@ -57,7 +57,7 @@
 // upsertRecordAndPersist() for the full explanation, and
 // scripts/test_pages_functions_record_overlay.mjs for the reproductions.
 import { proxyToRender } from './_shared/proxy.js';
-import { spotsD1Enabled, spotsD1Misconfigured, getSpotByName } from './_shared/d1.js';
+import { spotsD1Enabled, spotsD1Misconfigured, d1BindingMissingResponse, getSpotByName } from './_shared/d1.js';
 import { upsertRecordAndPersist, acquireSpotLock, spotBusyResponse, reconcileDeletedMark, VALID_RESULTS, VALID_STOP_CAUSES, VALID_CORRECTION_REASONS } from './_shared/redis.js';
 import { mergeOverlayRecord } from './_shared/records_overlay.js';
 
@@ -85,16 +85,7 @@ export async function onRequest({ request, env }) {
   // when SPOTS_D1_ENABLED=true but SPOTS_DB is missing. For THIS file in
   // particular, a silent fallback here would defeat the whole P0-1 fix
   // above with no visible error.
-  if (spotsD1Misconfigured(env)) {
-    return json(
-      {
-        status: 'error',
-        message: 'SPOTS_D1_ENABLEDがtrueですが、D1バインディング(SPOTS_DB)が見つかりません。設定を確認してください。',
-        restriction_type: 'd1_binding_missing',
-      },
-      500,
-    );
-  }
+  if (spotsD1Misconfigured(env)) return d1BindingMissingResponse();
 
   if (!spotsD1Enabled(env)) {
     return proxyToRender(request, env, '/record');
