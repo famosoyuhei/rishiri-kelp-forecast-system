@@ -92,26 +92,32 @@ function rawResultFromCsv(csvText) {
   return JSON.stringify(blob);
 }
 
-// The inverse, for asserting on what the fix actually persisted.
-function csvFromRawResult(raw) {
-  const blob = JSON.parse(raw);
-  return zlib.gunzipSync(Buffer.from(blob, 'base64')).toString('utf8');
-}
-
 const RECORDS_HEADER = 'date,name,result,stop_cause,did_dry,collection_time,recorded_at,correction_count,correction_reason';
+const OVERLAY_KEY = 'hoshiba_records:d1_fallback_overlay';
 
 function upstashEnv() {
   return { UPSTASH_REDIS_REST_URL: 'https://fake-upstash.example', UPSTASH_REDIS_REST_TOKEN: 'fake-token' };
 }
 
-// Builds a combined fetch mock for Upstash (both the GET this fix reads
-// the current records CSV with, and the pipeline POST it SETs an updated
-// one through) and Render (whatever this scenario configures it to
-// return for POST /record). `store.get()`/`store.set()` let a test inspect
-// or seed the Upstash-held value directly.
+// Reads one record back out of the fake overlay Map the way a real Upstash
+// HASH would hold it -- field "${name}|${date}" -> JSON-encoded row object.
+function overlayRecord(overlay, name, date) {
+  const raw = overlay.get(`${name}|${date}`);
+  return raw ? JSON.parse(raw) : undefined;
+}
+
+// Builds a combined fetch mock for Upstash (the legacy GET for
+// hoshiba_records:csv, now unused by record.js itself but kept for parity
+// with other callers of recordsCsvTextOrThrow, plus the /pipeline endpoint
+// which now also serves HSET/HGETALL/EXPIRE against the 2026-12-26
+// fallback-overlay hash -- see functions/_shared/redis.js's
+// upsertRecordAndPersist()) and Render (whatever this scenario configures
+// it to return for POST /record). `overlay` is a plain Map a test can read
+// directly to assert on what the fix actually persisted.
 function makeMockFetch({ initialRecordsCsv, renderHandler }) {
   let raw = rawResultFromCsv(initialRecordsCsv);
   const store = { get: () => raw, set: (v) => { raw = v; } };
+  const overlay = new Map(); // field ("${name}|${date}") -> JSON string value
   const pipelineCalls = [];
   const fn = async (url, init) => {
     const u = String(url);
@@ -121,19 +127,35 @@ function makeMockFetch({ initialRecordsCsv, renderHandler }) {
     if (u.endsWith('/pipeline')) {
       const body = JSON.parse(init.body);
       pipelineCalls.push(body);
-      const [cmd, key, value] = body[0];
-      if (cmd === 'SET' && key === 'hoshiba_records:csv') {
-        store.set(value);
-        return { ok: true, json: async () => ([{ result: 'OK' }]) };
-      }
-      throw new Error(`mock: unexpected pipeline command ${JSON.stringify(body)}`);
+      const results = body.map((cmd) => {
+        const [name, key, ...rest] = cmd;
+        if (name === 'SET' && key === 'hoshiba_records:csv') {
+          store.set(rest[0]);
+          return { result: 'OK' };
+        }
+        if (name === 'HGETALL' && key === OVERLAY_KEY) {
+          const flat = [];
+          for (const [field, value] of overlay.entries()) flat.push(field, value);
+          return { result: flat };
+        }
+        if (name === 'HSET' && key === OVERLAY_KEY) {
+          const [field, value] = rest;
+          overlay.set(field, value);
+          return { result: 1 };
+        }
+        if (name === 'EXPIRE' && key === OVERLAY_KEY) {
+          return { result: 1 };
+        }
+        throw new Error(`mock: unexpected pipeline command ${JSON.stringify(cmd)}`);
+      });
+      return { ok: true, json: async () => results };
     }
     if (u.includes('rishiri-kelp-forecast-system.onrender.com/record')) {
       return renderHandler(url, init);
     }
     throw new Error(`mock: unexpected URL ${u}`);
   };
-  return { fn, store, pipelineCalls };
+  return { fn, store, overlay, pipelineCalls };
 }
 
 function renderStaleCsvRejection(name) {
@@ -236,7 +258,7 @@ async function run() {
   await checkAsync(
     'test_4_d1_only_new_spot_passes_through_and_record_is_actually_persisted',
     async () => {
-      const { fn, store } = makeMockFetch({
+      const { fn, overlay } = makeMockFetch({
         initialRecordsCsv: `${RECORDS_HEADER}\n`,
         renderHandler: renderStaleCsvRejection('H_0003_0003'),
       });
@@ -256,17 +278,15 @@ async function run() {
         assert.equal(body.status, 'success');
         assert.equal(body.redis_persisted, true);
 
-        const persistedCsv = csvFromRawResult(store.get());
-        const lines = persistedCsv.trim().split('\n');
-        assert.equal(lines[0], RECORDS_HEADER);
-        assert.equal(lines.length, 2, 'exactly one data row must have been written');
-        const fields = lines[1].split(',');
-        assert.equal(fields[0], '2026-06-01');
-        assert.equal(fields[1], 'H_0003_0003');
-        assert.equal(fields[2], '完全乾燥');
-        assert.equal(fields[4], 'True', 'did_dry boolean true must serialize as pandas-style "True"');
-        assert.equal(fields[5], '16:00');
-        assert.equal(fields[7], '0', 'a brand-new record starts at correction_count 0');
+        assert.equal(overlay.size, 1, 'exactly one overlay field must have been written');
+        const row = overlayRecord(overlay, 'H_0003_0003', '2026-06-01');
+        assert.ok(row, 'the record must actually be persisted in the overlay');
+        assert.equal(row.date, '2026-06-01');
+        assert.equal(row.name, 'H_0003_0003');
+        assert.equal(row.result, '完全乾燥');
+        assert.equal(row.did_dry, true, 'did_dry must round-trip as a real boolean in the overlay');
+        assert.equal(row.collection_time, '16:00');
+        assert.equal(row.correction_count, 0, 'a brand-new record starts at correction_count 0');
       });
     },
   );
@@ -278,7 +298,7 @@ async function run() {
   await checkAsync(
     'test_5_second_fallback_write_for_same_name_date_updates_not_appends',
     async () => {
-      const { fn, store } = makeMockFetch({
+      const { fn, overlay } = makeMockFetch({
         initialRecordsCsv: `${RECORDS_HEADER}\n`,
         renderHandler: renderStaleCsvRejection('H_0004_0004'),
       });
@@ -303,13 +323,11 @@ async function run() {
         assert.equal(response.status, 200);
         assert.match(body.message, /更新されました/);
 
-        const persistedCsv = csvFromRawResult(store.get());
-        const lines = persistedCsv.trim().split('\n');
-        assert.equal(lines.length, 2, 'the second write must UPDATE the existing row, not append a second one');
-        const fields = lines[1].split(',');
-        assert.equal(fields[2], '半乾燥');
-        assert.equal(fields[7], '1', 'correction_count must increment on update');
-        assert.equal(fields[8], '判断が変わった（再評価）');
+        assert.equal(overlay.size, 1, 'the second write must UPDATE the existing field, not add a second one');
+        const row = overlayRecord(overlay, 'H_0004_0004', '2026-06-01');
+        assert.equal(row.result, '半乾燥');
+        assert.equal(row.correction_count, 1, 'correction_count must increment on update');
+        assert.equal(row.correction_reason, '判断が変わった（再評価）');
       });
     },
   );
@@ -320,7 +338,7 @@ async function run() {
   await checkAsync(
     'test_6_new_record_correction_reason_ignored_matching_renders_own_quirk',
     async () => {
-      const { fn, store } = makeMockFetch({
+      const { fn, overlay } = makeMockFetch({
         initialRecordsCsv: `${RECORDS_HEADER}\n`,
         renderHandler: renderStaleCsvRejection('H_0005_0005'),
       });
@@ -335,9 +353,8 @@ async function run() {
           }),
         });
         await recordOnRequest({ request, env });
-        const persistedCsv = csvFromRawResult(store.get());
-        const fields = persistedCsv.trim().split('\n')[1].split(',');
-        assert.equal(fields[8], '', 'correction_reason must be empty on a brand-new record, matching start.py:4313');
+        const row = overlayRecord(overlay, 'H_0005_0005', '2026-06-01');
+        assert.equal(row.correction_reason, null, 'correction_reason must be empty on a brand-new record, matching start.py:4313');
       });
     },
   );
@@ -398,6 +415,70 @@ async function run() {
         const body = await response.json();
         assert.equal(response.status, 400);
         assert.equal(body.message, '無効な記録結果です。有効値: [...]');
+      });
+    },
+  );
+
+  // ── test_9 (2026-12-26, mid-task follow-up ask): read-ahead mode --
+  // SPOTS_D1_ENABLED=true but SPOTS_D1_WRITES_ENABLED is OFF (the staged-
+  // migration state functions/_shared/d1.js's spotsD1WritesEnabled()
+  // docstring describes, where D1 reads are trusted but D1 writes to the
+  // SPOTS table still go through Render/CSV). Decision taken (see the PR
+  // body's "SPOTS_D1_WRITES_ENABLED OFF" section): the /record fallback is
+  // NOT gated by spotsD1WritesEnabled() -- that flag only concerns writes
+  // to the D1 *spots* table (via functions/add.js/delete.js), not this
+  // fallback's write to the SEPARATE records overlay hash, and gating it
+  // here would silently defeat P0-1 itself in exactly the state (read-
+  // ahead) that fix was written for: a spot already visible in D1 but not
+  // yet CSV-exported. This test proves the chosen alternative instead --
+  // the fallback still fires in this exact flag combination, AND the
+  // record it writes is not lost to a later, unrelated Render write for a
+  // different spot (the same structural guarantee as e.g. test_4, now
+  // demonstrated specifically under SPOTS_D1_WRITES_ENABLED=false). ──
+  await checkAsync(
+    'test_9_fallback_still_persists_correctly_with_spots_d1_writes_disabled',
+    async () => {
+      const { fn, overlay } = makeMockFetch({
+        initialRecordsCsv: `${RECORDS_HEADER}\n`,
+        renderHandler: async (url, init) => {
+          // proxyToRender() forwards the request body as an ArrayBuffer
+          // (functions/_shared/proxy.js's `init.body = await
+          // request.arrayBuffer()`), not a string -- decode it first.
+          const body = JSON.parse(new TextDecoder().decode(init.body));
+          if (body.name === 'H_0008_0008') return renderStaleCsvRejection('H_0008_0008')();
+          // An unrelated spot's own /record call succeeds normally through
+          // Render -- Render's _records_redis_save() full-overwrite of
+          // hoshiba_records:csv is simulated by a plain SET on the (legacy,
+          // now-unused-by-this-fallback) CSV key, to show it cannot touch
+          // the overlay regardless.
+          return renderSuccess(body.name, body.date, body.result)();
+        },
+      });
+      await withMockFetch(fn, async () => {
+        const fakeD1 = makeFakeD1(['H_0008_0008']);
+        // The read-ahead state under test: reads ON, writes explicitly OFF.
+        const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'false', SPOTS_DB: fakeD1, ...upstashEnv() };
+
+        const request = new Request('https://example.pages.dev/record', {
+          method: 'POST',
+          body: JSON.stringify({ name: 'H_0008_0008', date: '2026-06-01', result: '完全乾燥' }),
+        });
+        const response = await recordOnRequest({ request, env });
+        const body = await response.json();
+        assert.equal(response.status, 200, `fallback must still fire with writes disabled, got ${JSON.stringify(body)}`);
+        assert.equal(body.status, 'success');
+
+        // An unrelated spot's record, handled normally through Render,
+        // must not disturb the overlay entry just written.
+        const unrelatedRequest = new Request('https://example.pages.dev/record', {
+          method: 'POST',
+          body: JSON.stringify({ name: 'H_9000_9000', date: '2026-06-02', result: '半乾燥' }),
+        });
+        await recordOnRequest({ request: unrelatedRequest, env });
+
+        const row = overlayRecord(overlay, 'H_0008_0008', '2026-06-01');
+        assert.ok(row, 'the fallback-written record must survive an unrelated, normally-handled /record call');
+        assert.equal(row.result, '完全乾燥');
       });
     },
   );

@@ -49,9 +49,9 @@
 //   - KML regeneration (sync_kml_file(), start.py:503-529's kml branch) is
 //     explicitly NOT performed in D1 mode -- see the PR body.
 import { proxyToRender } from './_shared/proxy.js';
-import { spotsD1Enabled, spotsD1WritesEnabled, getSpotByName, deleteSpotByName } from './_shared/d1.js';
+import { spotsD1Enabled, spotsD1Misconfigured, spotsD1WritesEnabled, getSpotByName, deleteSpotByName } from './_shared/d1.js';
 import { PROTECTED_SPOT_NAMES } from './_shared/spots.js';
-import { isSpotLineSubscribed, recordsCsvTextOrThrow, recordsCsvContainsSpot } from './_shared/redis.js';
+import { isSpotLineSubscribed, recordsCsvTextOrThrow, recordsCsvContainsSpot, overlayContainsSpot } from './_shared/redis.js';
 
 const PROTECTED_SPOT_DESCRIPTIONS = {
   A_1783_1383: 'アメダス沓形（公式観測点）',
@@ -62,6 +62,21 @@ const PROTECTED_SPOT_DESCRIPTIONS = {
 export async function onRequest({ request, env }) {
   if (request.method !== 'POST') {
     return proxyToRender(request, env, '/delete');
+  }
+
+  // 2026-12-26 (記録消失対応・項目3): see the identical check in
+  // functions/add.js -- stop with an explicit error rather than silently
+  // falling back to Render when SPOTS_D1_ENABLED=true but SPOTS_DB is
+  // missing.
+  if (spotsD1Misconfigured(env)) {
+    return json(
+      {
+        status: 'error',
+        message: 'SPOTS_D1_ENABLEDがtrueですが、D1バインディング(SPOTS_DB)が見つかりません。設定を確認してください。',
+        restriction_type: 'd1_binding_missing',
+      },
+      500,
+    );
   }
 
   // 2026-12-21 (ブロッカー②の第一歩、修正3で503化): 読み取り（spotsD1Enabled）
@@ -136,8 +151,16 @@ export async function onRequest({ request, env }) {
     // 制限1 (records) -- not wrapped in try/catch: a Redis failure here
     // propagates to the outer catch below and returns 500, matching
     // start.py's fail-closed behavior for this specific check.
+    //
+    // 2026-12-26 (記録消失対応): a record written through
+    // functions/record.js's D1-fallback path (upsertRecordAndPersist(),
+    // functions/_shared/redis.js) lives in the SEPARATE fallback-overlay
+    // hash, not in this CSV, until a human-run reconciliation merges it in
+    // (see that file's 2026-12-26 header comment). Checking the CSV alone
+    // would let a spot with only an overlay record be deleted despite
+    // having a record -- overlayContainsSpot() closes that gap.
     const recordsCsv = await recordsCsvTextOrThrow(env);
-    if (recordsCsvContainsSpot(recordsCsv, name)) {
+    if (recordsCsvContainsSpot(recordsCsv, name) || (await overlayContainsSpot(env, name))) {
       blockReasons.push('乾燥記録がある');
     }
 

@@ -43,8 +43,21 @@
 // longer confirm, so letting the request through on an unconfirmable D1
 // error would reintroduce exactly the kind of fail-open gap this fix
 // exists to close.
+//
+// 2026-12-26 update (記録消失の解消, Astra再レビュー2026-12-23対応):
+// upsertRecordAndPersist() no longer read-modify-writes the same
+// hoshiba_records:csv key Render's own _records_redis_save() unconditionally
+// overwrites in full on every /record call -- that was reproduced as a
+// genuine data-loss race (a Render write for an unrelated spot could wipe
+// out a record this fallback had already returned success for). It now
+// writes to its own Redis HASH key instead, one atomic HSET per record,
+// which also fixes a second reproduced race (two concurrent fallback
+// writes for different spots losing one via a shared read-modify-write).
+// See functions/_shared/redis.js's file-level comment above
+// upsertRecordAndPersist() for the full explanation, and
+// scripts/test_pages_functions_record_overlay.mjs for the reproductions.
 import { proxyToRender } from './_shared/proxy.js';
-import { spotsD1Enabled, getSpotByName } from './_shared/d1.js';
+import { spotsD1Enabled, spotsD1Misconfigured, getSpotByName } from './_shared/d1.js';
 import { upsertRecordAndPersist, VALID_RESULTS, VALID_STOP_CAUSES, VALID_CORRECTION_REASONS } from './_shared/redis.js';
 
 // Python's default repr() of a list of str -- single-quoted, comma-space
@@ -63,6 +76,23 @@ function json(body, status) {
 export async function onRequest({ request, env }) {
   if (request.method !== 'POST') {
     return proxyToRender(request, env, '/record');
+  }
+
+  // 2026-12-26 (記録消失対応・項目3): see the identical check in
+  // functions/add.js/delete.js/api/spots.js -- stop with an explicit
+  // error rather than silently falling back to Render's stale-CSV check
+  // when SPOTS_D1_ENABLED=true but SPOTS_DB is missing. For THIS file in
+  // particular, a silent fallback here would defeat the whole P0-1 fix
+  // above with no visible error.
+  if (spotsD1Misconfigured(env)) {
+    return json(
+      {
+        status: 'error',
+        message: 'SPOTS_D1_ENABLEDがtrueですが、D1バインディング(SPOTS_DB)が見つかりません。設定を確認してください。',
+        restriction_type: 'd1_binding_missing',
+      },
+      500,
+    );
   }
 
   if (!spotsD1Enabled(env)) {

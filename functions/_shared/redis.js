@@ -719,9 +719,6 @@ export const VALID_STOP_CAUSES = [
 ];
 export const VALID_CORRECTION_REASONS = ['記録の誤り（日付・干場の選択ミス）', '判断が変わった（再評価）', 'その他'];
 
-// start.py:3347-3348.
-const RECORDS_CSV_TTL_SECONDS = 365 * 24 * 3600;
-
 /**
  * `datetime.now(jst).strftime("%Y-%m-%dT%H:%M:%S+09:00")` (start.py:4285-4287),
  * ported directly rather than via Intl/timezone APIs: JST has no DST and a
@@ -735,59 +732,79 @@ function nowJstIso() {
     + `T${pad(jst.getUTCHours())}:${pad(jst.getUTCMinutes())}:${pad(jst.getUTCSeconds())}+09:00`;
 }
 
-/**
- * The write-side counterpart of parseCsvRows() above: quotes a field only
- * when it contains the delimiter, the quotechar, or a newline, doubling any
- * inner quote -- RFC4180 QUOTE_MINIMAL, the same rule pandas' own to_csv()
- * (what wrote every record this value will sit alongside) applies.
- */
-function csvQuoteIfNeeded(value) {
-  const s = value === null || value === undefined ? '' : String(value);
-  if (/["\n\r,]/.test(s)) {
-    return `"${s.replace(/"/g, '""')}"`;
-  }
-  return s;
+// ── 2026-12-26 (P0-1フォローアップ, Astra再レビュー2026-12-23対応):
+// upsertRecordAndPersist()'s FIRST implementation (2026-12-25) read the
+// WHOLE hoshiba_records:csv blob, modified one row in memory, and wrote
+// the whole blob back -- the exact same key Render's own _records_redis_
+// save() (start.py:3398+) also unconditionally overwrites in full on every
+// /record call, from whatever Render's own ephemeral local-disk CSV holds.
+// Reproduced two real data-loss races against that implementation (see the
+// commit this comment was added in, and scripts/test_pages_functions_
+// record_overlay.mjs's reproduction tests):
+//
+//   1. Render's full-overwrite clobber: Render boots with disk CSV [B].
+//      Pages writes spot C's record directly to Upstash -> Upstash becomes
+//      [B, C]. Render later handles an unrelated /record for B (its own
+//      disk CSV still only knows about B), and _records_redis_save() does
+//      a FULL save of Render's own [B] back to Upstash -- wiping out C,
+//      which had already returned success to its caller. Render's code is
+//      out of scope (no Python changes), and there is no flag or API this
+//      Pages Function can use to make Render's own full-overwrite "merge"
+//      instead of replace -- so the only robust fix available here is to
+//      make sure Render's writes and this fallback's writes NEVER target
+//      the same key in the first place.
+//   2. Lost update between two concurrent Pages-direct writes: both
+//      requests read the same starting blob, each appends its own row in
+//      memory, and whichever write lands second overwrites the first --
+//      the first spot's successfully-acknowledged record is gone.
+//
+// Fix: this fallback now writes to its OWN Redis key, a HASH
+// (RECORDS_FALLBACK_OVERLAY_KEY), never to hoshiba_records:csv itself.
+//   - Fixes race 1 completely: Render has no knowledge of this key's
+//     existence and never reads or writes it, so Render's full-overwrite
+//     of hoshiba_records:csv can never touch anything stored here, no
+//     matter the timing. This is a STRUCTURAL fix (physically separate
+//     keys), not a smaller race window.
+//   - Fixes race 2 completely for the reported scenario (two DIFFERENT
+//     spots' records lost): each write is a single atomic HSET to its own
+//     hash FIELD (`${name}|${date}`), not a read-modify-write of a shared
+//     blob -- two concurrent HSETs to different fields cannot race each
+//     other at all. A genuine double-write to the IDENTICAL (name, date)
+//     field still has one simply overwrite the other, but that is
+//     ordinary last-write-wins semantics for one primary key, not loss of
+//     an unrelated record -- which is what was actually reproduced.
+//
+// Trade-off accepted and documented (not a regression -- the previous
+// implementation already had the accepted _record_forecast_feedback() gap
+// below; this adds one more of the same kind): records written through
+// this fallback live ONLY in this overlay key until a human-run
+// reconciliation merges them into hoshiba_records.csv proper (no such
+// reconciliation tool exists yet -- out of scope for this fix, which is
+// about not LOSING the record, not about automatically merging it back).
+// Any Pages-side code that needs to know "does this spot have records" --
+// currently only functions/delete.js's 制限1 check -- MUST consult this
+// overlay in addition to the main CSV, via overlayContainsSpot() below;
+// anything that reads this value through Render itself (the GET
+// /record/<name>/<date> route, Render's own forecast-accuracy feedback)
+// will not see these records until that reconciliation happens.
+const RECORDS_FALLBACK_OVERLAY_KEY = 'hoshiba_records:d1_fallback_overlay';
+const RECORDS_FALLBACK_OVERLAY_TTL_SECONDS = 365 * 24 * 3600;
+
+function overlayFieldKey(name, date) {
+  return `${name}|${date}`;
 }
 
-function serializeCsvRows(rows) {
-  return `${rows.map((fields) => fields.map(csvQuoteIfNeeded).join(',')).join('\n')}\n`;
-}
-
 /**
- * The write-side counterpart of decodeBase64Gzip() above: gzip+base64,
- * matching start.py's _redis_blob_encode() (start.py:3351-3366)
- * `base64.b64encode(gzip.compress(csv_str.encode('utf-8')))` exactly, via
- * CompressionStream -- the Web Streams API counterpart of this file's own
- * DecompressionStream usage, not a new dependency.
+ * Runs a full Upstash REST `/pipeline` request (one or more commands,
+ * executed in order) and returns each command's own `result` as an array
+ * in the same order. Generalizes the previous (removed) single-SET-only
+ * upstashSetRecordsCsv() helper, since overlaySetField() below needs two
+ * commands (HSET + EXPIRE) in one request. THROWS on any transport,
+ * HTTP-status, or per-command error -- callers decide what fail-closed
+ * means for them (functions/record.js wraps upsertRecordAndPersist() in
+ * try/catch and returns 500, same as before this change).
  */
-async function encodeGzipBase64(text) {
-  const bytes = new TextEncoder().encode(text);
-  const cs = new CompressionStream('gzip');
-  const stream = new Blob([bytes]).stream().pipeThrough(cs);
-  const compressed = new Uint8Array(await new Response(stream).arrayBuffer());
-  let binary = '';
-  for (let i = 0; i < compressed.length; i++) binary += String.fromCharCode(compressed[i]);
-  return btoa(binary);
-}
-
-/**
- * Mirrors start.py's _obs_redis_set() (start.py:4699-4716) exactly: POSTs
- * a single-command pipeline `['SET', key, JSON.stringify(blob), 'EX', ttl]`
- * -- the outer pipeline array is the request body (one JSON encoding), and
- * `blob` is JSON-stringified a SECOND time before being placed in it,
- * because that is what Python's `json.dumps(data)` (line 4706) followed by
- * `requests.post(..., json=[...])` (which JSON-encodes the whole list,
- * including the already-JSON-string `payload` inside it) actually produces
- * on the wire -- i.e. the raw value Upstash stores for this key is itself a
- * JSON-quoted string, which is exactly what decodeRecordsBlob() above
- * expects to `JSON.parse()` off the front on every read. THROWS (does not
- * return false) on any failure, unlike the Python original -- this
- * function's only caller (upsertRecordAndPersist() below) treats a failed
- * persist as a reason to fail the whole request, not as a background
- * best-effort step the way start.py's own retry-and-log-only treatment
- * does (start.py:3398-3410) -- see that function's docstring for why.
- */
-async function upstashSetRecordsCsv(env, blob) {
+async function upstashPipeline(env, commands) {
   if (!upstashConfigured(env)) {
     throw new Error('Upstash is not configured; cannot persist the drying record');
   }
@@ -798,28 +815,89 @@ async function upstashSetRecordsCsv(env, blob) {
       Authorization: `Bearer ${env.UPSTASH_REDIS_REST_TOKEN}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify([['SET', RECORDS_CSV_KEY, JSON.stringify(blob), 'EX', RECORDS_CSV_TTL_SECONDS]]),
+    body: JSON.stringify(commands),
   });
+  const commandNames = commands.map((c) => c[0]).join(',');
   if (!resp.ok) {
-    throw new Error(`Upstash SET ${RECORDS_CSV_KEY} -> HTTP ${resp.status}`);
+    throw new Error(`Upstash pipeline (${commandNames}) -> HTTP ${resp.status}`);
   }
   const results = await resp.json();
-  const ok = Array.isArray(results) && results.length > 0 && results[0] && results[0].result === 'OK';
-  if (!ok) {
-    throw new Error(`Upstash SET ${RECORDS_CSV_KEY} did not return OK (got: ${JSON.stringify(results)})`);
+  if (!Array.isArray(results) || results.length !== commands.length || results.some((r) => !r || r.error)) {
+    throw new Error(`Upstash pipeline (${commandNames}) failed (got: ${JSON.stringify(results)})`);
   }
+  return results.map((r) => r.result);
 }
 
 /**
- * Upserts one drying record into hoshiba_records.csv (as stored in
- * Upstash) and persists the result, reproducing add_record()'s
- * update-or-append logic (start.py:4289-4323) exactly, INCLUDING the
- * same-looking quirk at start.py:4313 where a brand-new record's
- * `correction_reason` is always written as empty regardless of what the
- * request supplied (only an UPDATE of an existing record applies
- * `correction_reason` from the request) -- ported as-is, not "fixed",
- * same as functions/add.js's documented treatment of generate_spot_name()'s
- * own pre-existing quirk.
+ * Every record ever written through the Pages-direct fallback, regardless
+ * of whether Render's own hoshiba_records.csv / the hoshiba_records:csv
+ * Upstash key has caught up with them (it may never, without a human-run
+ * reconciliation -- see the file-level comment above). Returns plain row
+ * objects, never a CSV string -- nothing else needs to round-trip this
+ * through CSV syntax.
+ *
+ * HGETALL on a missing/empty hash key is Upstash's own legitimate
+ * representation of "nothing here yet" (same contract as upstashGetRaw()'s
+ * `result: null` for a missing string key) -- treated as "no fallback
+ * records", not an error, since an empty overlay is the expected common
+ * case (most spots never go through this fallback). UNVERIFIED IN THIS
+ * TASK (no live Upstash access from this environment): Upstash's REST API
+ * is expected to return HGETALL as a flat `[field1, value1, field2,
+ * value2, ...]` array (the raw RESP multi-bulk shape), per its documented
+ * REST command contract, not a JSON object -- confirm this against the
+ * Preview environment before relying on it in production (see the PR
+ * body / verification checklist). A single field that fails to JSON.parse
+ * is skipped rather than failing the whole read, so one corrupted overlay
+ * entry cannot hide every other spot's fallback records.
+ */
+export async function readRecordsFallbackOverlay(env) {
+  const [raw] = await upstashPipeline(env, [['HGETALL', RECORDS_FALLBACK_OVERLAY_KEY]]);
+  if (!raw || !Array.isArray(raw)) return [];
+  const rows = [];
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    try {
+      rows.push(JSON.parse(raw[i + 1]));
+    } catch (_err) {
+      // skip just this one field -- see this function's docstring.
+    }
+  }
+  return rows;
+}
+
+/**
+ * Whether `name` has any record in the fallback overlay -- the overlay
+ * counterpart of recordsCsvContainsSpot() above. functions/delete.js's
+ * 制限1 check (start.py's "乾燥記録がある" block reason) must consult both
+ * this AND the main CSV, or a spot whose only record lives in the
+ * overlay could be deleted despite having a record (see the file-level
+ * comment above for why the overlay exists as a separate key at all).
+ */
+export async function overlayContainsSpot(env, name) {
+  const rows = await readRecordsFallbackOverlay(env);
+  return rows.some((row) => row.name === name);
+}
+
+async function overlaySetField(env, name, date, row) {
+  await upstashPipeline(env, [
+    ['HSET', RECORDS_FALLBACK_OVERLAY_KEY, overlayFieldKey(name, date), JSON.stringify(row)],
+    ['EXPIRE', RECORDS_FALLBACK_OVERLAY_KEY, String(RECORDS_FALLBACK_OVERLAY_TTL_SECONDS)],
+  ]);
+}
+
+/**
+ * Upserts one drying record into the fallback overlay (NOT into
+ * hoshiba_records.csv itself -- see the file-level 2026-12-26 comment
+ * above for why), reproducing add_record()'s update-or-append logic
+ * (start.py:4289-4323), INCLUDING the same-looking quirk at
+ * start.py:4313 where a brand-new record's `correction_reason` is always
+ * written as empty regardless of what the request supplied (only an
+ * UPDATE of an existing record applies `correction_reason` from the
+ * request) -- ported as-is, not "fixed", same as functions/add.js's
+ * documented treatment of generate_spot_name()'s own pre-existing quirk.
+ * "Existing" here means "already in the overlay" -- correct, because this
+ * function only ever runs for a spot Render's own CSV does not yet know
+ * about, so hoshiba_records.csv itself cannot possibly already hold a row
+ * for it either.
  *
  * Caller's responsibility (functions/record.js): validate `name`/`date`/
  * `result` presence, the protected-spot check, and that `result`/
@@ -844,9 +922,9 @@ async function upstashSetRecordsCsv(env, blob) {
  * already present in both D1 and the CSV) is still handled by Render
  * itself, feedback bookkeeping included.
  *
- * THROWS on any failure (decode, Upstash read, Upstash write) --
- * functions/record.js wraps this in try/catch and returns 500, matching
- * the "検証不能時はfail-closed" requirement for this whole fix.
+ * THROWS on any failure (Upstash read or write) -- functions/record.js
+ * wraps this in try/catch and returns 500, matching the
+ * "検証不能時はfail-closed" requirement for this whole fix.
  *
  * Returns `{ message, redisPersisted: true }` on success (`redisPersisted`
  * is always true here since this function throws instead of returning
@@ -856,38 +934,33 @@ async function upstashSetRecordsCsv(env, blob) {
  * to, so a failed persist is a hard failure, not a soft one).
  */
 export async function upsertRecordAndPersist(env, { name, date, result, stop_cause, did_dry, collection_time, correction_reason }) {
-  const csvText = await recordsCsvTextOrThrow(env);
-  const rows = parseCsvRows(csvText).filter((fields) => !(fields.length === 1 && fields[0] === ''));
+  const overlay = await readRecordsFallbackOverlay(env);
+  const existing = overlay.find((row) => row.name === name && row.date === date);
 
-  let matchIndex = -1;
-  for (let i = 1; i < rows.length; i++) {
-    if (rows[i][0] === date && rows[i][RECORDS_NAME_COLUMN_INDEX] === name) {
-      matchIndex = i;
-      break;
-    }
-  }
-
-  const didDryCell = did_dry === true ? 'True' : did_dry === false ? 'False' : (did_dry ?? '');
+  const didDryValue = did_dry === true ? true : did_dry === false ? false : (did_dry ?? null);
   let message;
+  let row;
 
-  if (matchIndex !== -1) {
-    const existing = rows[matchIndex];
-    const currentCount = parseInt(existing[7], 10) || 0;
-    rows[matchIndex] = [
-      date, name, result, stop_cause ?? '', didDryCell, collection_time ?? '',
-      nowJstIso(), String(currentCount + 1), correction_reason ?? '',
-    ];
+  if (existing) {
+    const currentCount = Number(existing.correction_count) || 0;
+    row = {
+      date, name, result, stop_cause: stop_cause ?? null, did_dry: didDryValue,
+      collection_time: collection_time ?? null, recorded_at: nowJstIso(),
+      correction_count: currentCount + 1, correction_reason: correction_reason ?? null,
+    };
     message = `記録が更新されました: ${name} (${date}) - ${result}`;
   } else {
     // start.py:4304-4314: correction_reason is always empty for a brand-new
     // record -- see this function's docstring.
-    rows.push([date, name, result, stop_cause ?? '', didDryCell, collection_time ?? '', nowJstIso(), '0', '']);
+    row = {
+      date, name, result, stop_cause: stop_cause ?? null, did_dry: didDryValue,
+      collection_time: collection_time ?? null, recorded_at: nowJstIso(),
+      correction_count: 0, correction_reason: null,
+    };
     message = `記録が追加されました: ${name} (${date}) - ${result}`;
   }
 
-  const newCsvText = serializeCsvRows(rows);
-  const blob = await encodeGzipBase64(newCsvText);
-  await upstashSetRecordsCsv(env, blob);
+  await overlaySetField(env, name, date, row);
 
   return { message, redisPersisted: true };
 }

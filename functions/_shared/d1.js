@@ -17,6 +17,25 @@ export function spotsD1Enabled(env) {
 }
 
 /**
+ * 2026-12-26 (記録消失対応・項目3): spotsD1Enabled() folds "the operator
+ * wants D1 off" and "the operator wants D1 on but the SPOTS_DB binding is
+ * missing/misconfigured" into the same `false` -- every caller's existing
+ * `if (!spotsD1Enabled(env)) return proxyToRender(...)` pattern therefore
+ * treats a misconfigured deployment exactly like an intentional rollback
+ * and silently serves Render's CSV-based answers instead, with no visible
+ * error. For most routes that is merely stale data; for functions/record.js
+ * it actively defeats the whole P0-1 fix (Render's CSV existence check
+ * would run again as if D1 reads were never turned on), which is why this
+ * is listed under the record-loss fix rather than treated as a cosmetic
+ * gap. Callers that need to tell the two apart must check THIS first and
+ * return an explicit error before ever consulting spotsD1Enabled()'s
+ * collapsed boolean.
+ */
+export function spotsD1Misconfigured(env) {
+  return Boolean(env && env.SPOTS_D1_ENABLED === 'true' && !env.SPOTS_DB);
+}
+
+/**
  * Cloudflare切替前修正3 (2026-12-21, Astraレビュー・ブロッカー②の第一歩):
  * D1への書き込み（/add・/delete）だけを一時停止できる、読み取りとは独立した
  * フラグ。`functions/api/spots.js`・`functions/all_spots_array.js.js`の読み取り

@@ -376,7 +376,7 @@ function upstashEnv() {
 }
 
 function mockUpstash({ recordsResult, lineResult = null, omitRecordsResultField = false, omitLineResultField = false }) {
-  return async (url) => {
+  return async (url, init) => {
     const u = String(url);
     if (u.includes('/get/hoshiba_records%3Acsv')) {
       if (omitRecordsResultField) {
@@ -389,6 +389,18 @@ function mockUpstash({ recordsResult, lineResult = null, omitRecordsResultField 
         return { ok: true, json: async () => ({}) }; // no "result" key at all
       }
       return { ok: true, json: async () => ({ result: lineResult }) };
+    }
+    // 2026-12-26 (記録消失対応): delete.js's records check now also
+    // consults the fallback-overlay hash (overlayContainsSpot(),
+    // functions/_shared/redis.js) via an HGETALL pipeline call. None of
+    // this file's scenarios are about that overlay -- always report it
+    // empty, so these pre-existing CSV/LINE-focused tests are unaffected.
+    if (u.endsWith('/pipeline')) {
+      const body = JSON.parse(init.body);
+      if (body.length === 1 && body[0][0] === 'HGETALL' && body[0][1] === 'hoshiba_records:d1_fallback_overlay') {
+        return { ok: true, json: async () => ([{ result: [] }]) };
+      }
+      throw new Error(`mockUpstash: unexpected pipeline command ${JSON.stringify(body)}`);
     }
     throw new Error(`mockUpstash: unexpected URL ${u}`);
   };

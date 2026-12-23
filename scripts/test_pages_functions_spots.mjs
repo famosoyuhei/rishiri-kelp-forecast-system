@@ -325,7 +325,7 @@ async function run() {
   }
 
   await withMockFetch(
-    async (url) => {
+    async (url, init) => {
       if (String(url).includes('/get/hoshiba_records%3Acsv')) {
         // 2026-12-20 second-pass fix: a missing records key no longer
         // counts as confirmed "zero records" (this Worker has no local-disk
@@ -343,6 +343,17 @@ async function run() {
             result: '"H4sIADM9KGsC/1XKMQ6AQAgF0d6zcCdC4BebrGCALfb2GmNjO29MGuRyghK1ZlN1XKyyCmTD2HKTxpzQHuHc4z010mAs/VjmZxrLfyEhFX7c67TDwmMAAAA="',
           }),
         };
+      }
+      // 2026-12-26 (記録消失対応): delete.js's records check now also
+      // consults the fallback-overlay hash (overlayContainsSpot()) via an
+      // HGETALL pipeline call -- report it empty, this scenario is not
+      // about the overlay.
+      if (String(url).endsWith('/pipeline')) {
+        const body = JSON.parse(init.body);
+        if (body.length === 1 && body[0][0] === 'HGETALL' && body[0][1] === 'hoshiba_records:d1_fallback_overlay') {
+          return { ok: true, json: async () => ([{ result: [] }]) };
+        }
+        throw new Error(`mock: unexpected pipeline command ${JSON.stringify(body)}`);
       }
       return { ok: true, json: async () => ({ result: null }) }; // no line_subscriptions
     },
