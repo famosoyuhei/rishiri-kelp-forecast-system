@@ -195,6 +195,18 @@ def _upstash_get(key: str):
         return None
 
 
+def _upstash_get_or_raise(key: str):
+    """_upstash_get() と違い、読めなければ例外を投げる。None は「キーなし」だけを表す。"""
+    resp = _requests.get(
+        f'{_upstash_url()}/get/{key}',
+        headers={'Authorization': f'Bearer {_upstash_token()}'},
+        timeout=8,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f'HTTP {resp.status_code}')
+    return resp.json()['result']  # キーなしは result: null。result自体がなければ異常応答
+
+
 def _upstash_set(key: str, value, ttl: 'int | None' = None) -> bool:
     """SET a value in Upstash Redis via the pipeline endpoint.
 
@@ -242,27 +254,43 @@ def load_subscriptions() -> dict:
     return _load_local_subscriptions()
 
 
+class SubscriptionsUnavailable(RuntimeError):
+    """登録データ（全員分）を確認できない。「登録者なし」とは区別すること。"""
+
+
+# 登録データの「読み込み→変更→全体の書き戻し」を1つずつ実行する
+_subscriptions_lock = threading.RLock()
+
+
 def load_subscriptions_strict() -> dict:
-    """登録データを確認できなければ例外を投げる版の load_subscriptions()。
+    """登録データを確認できなければ SubscriptionsUnavailable を投げる版の load_subscriptions()。
 
     load_subscriptions() は通信失敗でもローカルファイルや空の辞書を返すため、
-    「登録者がいない」ことを確認する用途（干場の削除可否など）には使えない。
+    「登録者がいない」ことを確認する用途（干場の削除可否など）や、変更して
+    書き戻す用途には使えない（書き戻すと全員の登録が消える。2026-12-23修正）。
     """
     if not _upstash_available():
         return _load_local_subscriptions()
-    resp = _requests.get(
-        f'{_upstash_url()}/get/{_UPSTASH_REDIS_KEY}',
-        headers={'Authorization': f'Bearer {_upstash_token()}'},
-        timeout=8,
-    )
-    if resp.status_code != 200:
-        raise RuntimeError(f'Upstash GET {_UPSTASH_REDIS_KEY} -> HTTP {resp.status_code}')
-    raw = resp.json()['result']  # キーなしは result: null。result自体がなければ異常応答
+    last_error = None
+    for attempt in range(2):
+        if attempt:
+            time.sleep(0.5)
+        try:
+            raw = _upstash_get_or_raise(_UPSTASH_REDIS_KEY)
+            break
+        except Exception as e:
+            last_error = e
+    else:
+        logger.error('load_subscriptions_strict: cannot read Upstash: %s', last_error)
+        raise SubscriptionsUnavailable(f'cannot read {_UPSTASH_REDIS_KEY}: {last_error}')
     if raw is None:
         return _load_local_subscriptions()
-    subs = json.loads(raw) if isinstance(raw, str) else raw
+    try:
+        subs = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError as e:
+        raise SubscriptionsUnavailable(f'{_UPSTASH_REDIS_KEY} is not valid JSON: {e}') from e
     if not isinstance(subs, dict):
-        raise ValueError(f'{_UPSTASH_REDIS_KEY} is not an object: {type(subs).__name__}')
+        raise SubscriptionsUnavailable(f'{_UPSTASH_REDIS_KEY} is not an object: {type(subs).__name__}')
     return subs
 
 
@@ -296,29 +324,38 @@ def save_subscriptions(subs: dict) -> None:
 
 
 def get_subscription(source_type: str, source_id: str) -> dict | None:
-    subs = load_subscriptions()
-    return subs.get(_sub_key(source_type, source_id))
+    """登録1件を返す。未登録なら None、確認できなければ SubscriptionsUnavailable。
+
+    呼び出し元は結果を元に一覧を作り直して upsert するため、読み取り失敗を
+    「未登録」として返すと、その人の既存の干場や呼び名が消える。
+    """
+    return load_subscriptions_strict().get(_sub_key(source_type, source_id))
 
 
 def upsert_subscription(source_type: str, source_id: str, updates: dict) -> dict:
-    """Create or update a subscription entry. Returns the updated entry."""
-    subs = load_subscriptions()
-    key = _sub_key(source_type, source_id)
-    now = datetime.now(JST).isoformat()
-    if key not in subs:
-        subs[key] = {
-            'source_id': source_id,
-            'source_type': source_type,
-            'spots': [],
-            'areas': [],
-            'notify_enabled': True,
-            'created_at': now,
-            'updated_at': now,
-        }
-    subs[key].update(updates)
-    subs[key]['updated_at'] = now
-    save_subscriptions(subs)
-    return subs[key]
+    """Create or update a subscription entry. Returns the updated entry.
+
+    全員分を書き戻すため、読み込めないときは何も保存せず
+    SubscriptionsUnavailable を投げる。
+    """
+    with _subscriptions_lock:
+        subs = load_subscriptions_strict()
+        key = _sub_key(source_type, source_id)
+        now = datetime.now(JST).isoformat()
+        if key not in subs:
+            subs[key] = {
+                'source_id': source_id,
+                'source_type': source_type,
+                'spots': [],
+                'areas': [],
+                'notify_enabled': True,
+                'created_at': now,
+                'updated_at': now,
+            }
+        subs[key].update(updates)
+        subs[key]['updated_at'] = now
+        save_subscriptions(subs)
+        return subs[key]
 
 # ---------------------------------------------------------------------------
 # Spots data helpers
@@ -2034,7 +2071,10 @@ def _auto_display_name(spot: dict) -> str:
 
 def _get_spot_label(source_type: str, source_id: str, spot_id: str) -> str:
     """Return user's nickname for a spot, or auto display name, or spot_id as last resort."""
-    nicknames = get_spot_nicknames(source_type, source_id)  # {nickname: spot_id}
+    try:
+        nicknames = get_spot_nicknames(source_type, source_id)  # {nickname: spot_id}
+    except SubscriptionsUnavailable:
+        nicknames = {}  # 表示名だけの問題なので、通知の一斉配信を止めない
     for nick, sid in nicknames.items():
         if sid == spot_id:
             return nick
@@ -3006,8 +3046,32 @@ def _get_source(event: dict) -> tuple:
     return 'user', src.get('userId', '')
 
 
+_SUBS_UNAVAILABLE_TEXT = (
+    '⚠️ 登録データを読み込めませんでした。登録内容は変わっていません。\n'
+    '少し時間をおいてから、もう一度送ってください。'
+)
+
+
 def process_event(event: dict) -> None:
-    """Dispatch a single LINE webhook event."""
+    """Dispatch a single LINE webhook event.
+
+    登録データを確認できないときは何も保存せず、再送をお願いする。
+    """
+    try:
+        _dispatch_event(event)
+    except SubscriptionsUnavailable as e:
+        logger.error('process_event: subscriptions unavailable, nothing saved: %s', e)
+        reply_token = event.get('replyToken')
+        if not reply_token:
+            return
+        if event.get('type') in ('follow', 'join'):
+            # 登録行は次に何か操作したときに作られるので、案内だけ先に送る
+            reply_with_quick_reply(reply_token, _WELCOME_TEXT, _HELP_QR)
+        else:
+            reply_text(reply_token, _SUBS_UNAVAILABLE_TEXT)
+
+
+def _dispatch_event(event: dict) -> None:
     event_type = event.get('type')
     reply_token = event.get('replyToken')
     source_type, source_id = _get_source(event)
