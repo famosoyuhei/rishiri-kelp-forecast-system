@@ -22,6 +22,7 @@ class Upstash:
     def __init__(self, subs):
         self.value = None if subs is None else json.dumps(subs)
         self.fail_reads = 0
+        self.fail_writes = []  # one flag per write, True = fail; writes past the end succeed
         self.delay = 0
 
     @property
@@ -37,6 +38,8 @@ class Upstash:
         return self._resp({"result": value})
 
     def post(self, url, json=None, **kw):
+        if self.fail_writes and self.fail_writes.pop(0):
+            raise ConnectionError("simulated Upstash failure")
         self.value = json[0][2]
         return self._resp([{"result": "OK"}])
 
@@ -160,3 +163,102 @@ def test_simultaneous_registrations_are_all_kept(upstash):
     [t.start() for t in threads]
     [t.join() for t in threads]
     assert len(upstash.subs) == 10
+
+
+DOWN = [True] * 1000
+
+
+@pytest.mark.parametrize("text", [
+    "記録", "登録解除 浜の前", f"通知登録 {OTHER} 裏", f"干場登録 裏 {OTHER}", "通知解除", "沖止め 6/25",
+    "沖止め", "沖止め解除", "漁期開始 9/30",
+])
+def test_user_is_told_when_the_change_was_not_saved(upstash, replies, monkeypatch, text):
+    monkeypatch.setattr(li.time, "sleep", lambda s: None)
+    monkeypatch.setattr(li, "_validate_season_date", lambda *a: (li.datetime(2099, 6, 15), ""))
+    before, upstash.fail_writes = upstash.subs, list(DOWN)
+    li.process_event(_event("U0", text))
+    assert upstash.subs == before
+    assert replies == [li._SUBS_NOT_SAVED_TEXT]
+
+
+def test_spot_choice_is_not_offered_when_it_cannot_be_remembered(upstash, replies, monkeypatch):
+    monkeypatch.setattr(li.time, "sleep", lambda s: None)
+    li.upsert_subscription("user", "U0", {"spots": [SPOT, OTHER]})
+    upstash.fail_writes = list(DOWN)
+    li.process_event(_event("U0", "今日"))
+    assert replies == [li._SUBS_NOT_SAVED_TEXT]
+
+
+def test_one_failed_write_is_retried(upstash, monkeypatch):
+    monkeypatch.setattr(li.time, "sleep", lambda s: None)
+    upstash.fail_writes = [True]
+    li.upsert_subscription("user", "Unew", {})
+    assert "user:Unew" in upstash.subs
+
+
+@pytest.mark.parametrize("command", [f"通知登録 {OTHER} 裏", f"干場登録 裏 {OTHER}"])
+@pytest.mark.parametrize("good_writes", [0, 1])
+def test_resending_a_registration_saves_spot_and_nickname(upstash, replies, monkeypatch, command, good_writes):
+    """Spot and nickname used to be two writes. If only the first landed, the
+    resend answered "already registered" and the nickname was lost."""
+    monkeypatch.setattr(li.time, "sleep", lambda s: None)
+    upstash.fail_writes = [False] * good_writes + DOWN
+    li.process_event(_event("U0", command))
+    upstash.fail_writes = []
+    li.process_event(_event("U0", command))
+    entry = upstash.subs["user:U0"]
+    assert entry["spots"] == [SPOT, OTHER]
+    assert entry["spot_nicknames"] == {"浜の前": SPOT, "裏": OTHER}
+
+
+@pytest.mark.parametrize("good_writes", [0, 1])
+def test_resending_a_nogo_date_reply_works(upstash, replies, monkeypatch, good_writes):
+    monkeypatch.setattr(li.time, "sleep", lambda s: None)
+    li.set_pending_action("user", "U0", {"type": "nogo_date"})
+    upstash.fail_writes = [False] * good_writes + DOWN
+    li.process_event(_event("U0", "2099/6/26"))
+    upstash.fail_writes = []
+    if good_writes == 0:
+        li.process_event(_event("U0", "2099/6/26"))
+    entry = upstash.subs["user:U0"]
+    assert entry["nogo_dates"] == ["2099-06-25", "2099-06-26"]
+    assert entry["pending_action"] is None
+
+
+def test_record_can_be_confirmed_again_after_a_failed_save(upstash, replies, monkeypatch):
+    monkeypatch.setattr(li.time, "sleep", lambda s: None)
+    written = []
+    monkeypatch.setattr(li, "write_line_record_detailed", lambda *a: written.append(a) or (True, True))
+    li.set_pending_action("user", "U0", {
+        "type": "record", "step": "confirm", "nickname": "浜の前", "spot_id": SPOT,
+        "date": "2026-07-01", "result": "完全乾燥"})
+    upstash.fail_writes = list(DOWN)
+    li.process_event(_event("U0", "確定"))
+    assert (written, replies) == ([], [li._SUBS_NOT_SAVED_TEXT])
+    upstash.fail_writes = []
+    li.process_event(_event("U0", "確定"))
+    assert len(written) == 1
+
+
+@pytest.mark.parametrize("type_", ["follow", "join"])
+def test_welcome_is_still_sent_when_saving_fails(upstash, replies, monkeypatch, type_):
+    monkeypatch.setattr(li.time, "sleep", lambda s: None)
+    upstash.fail_writes = list(DOWN)
+    li.process_event(_event("Unew", type_=type_))
+    assert replies == [li._WELCOME_TEXT]
+
+
+@pytest.mark.parametrize("choice", ["2", "裏"])
+@pytest.mark.parametrize("good_writes", [0, 1])
+def test_record_spot_choice_can_be_resent(upstash, replies, monkeypatch, choice, good_writes):
+    monkeypatch.setattr(li.time, "sleep", lambda s: None)
+    li.upsert_subscription("user", "U0", {
+        "spots": [SPOT, OTHER], "spot_nicknames": {"浜の前": SPOT, "裏": OTHER}})
+    li.process_event(_event("U0", "記録"))
+    upstash.fail_writes = [False] * good_writes + DOWN
+    li.process_event(_event("U0", choice))
+    upstash.fail_writes = []
+    if good_writes == 0:
+        li.process_event(_event("U0", choice))
+    pending = upstash.subs["user:U0"]["pending_action"]
+    assert (pending["step"], pending["spot_id"]) == ("ask_date", OTHER)

@@ -305,22 +305,30 @@ def _load_local_subscriptions() -> dict:
         return {}
 
 
+class SubscriptionsNotSaved(SubscriptionsUnavailable):
+    """登録データの保存を確認できない（通信の都合で実際は保存済みのこともある）。"""
+
+
 def save_subscriptions(subs: dict) -> None:
+    """全員分を保存する。保存を確認できなければ SubscriptionsNotSaved を投げる。
+
+    Upstash設定済みで保存に失敗したとき、ローカルファイルには書かない
+    （次の読み込みはUpstashが優先され、利用者に成功と伝えても反映されないため）。
+    """
     if _upstash_available():
-        logger.info('save_subscriptions: saving %d entries to Upstash', len(subs))
-        ok = _upstash_set(_UPSTASH_REDIS_KEY, subs)
-        if not ok:
-            logger.error('save_subscriptions: Upstash save FAILED, falling back to local file')
-        else:
-            logger.info('save_subscriptions: Upstash save OK')
-            return
-    else:
-        logger.warning('save_subscriptions: Upstash NOT available, saving to local file (will be lost on redeploy!)')
+        for attempt in range(2):
+            if attempt:
+                time.sleep(0.5)
+            if _upstash_set(_UPSTASH_REDIS_KEY, subs):
+                logger.info('save_subscriptions: saved %d entries to Upstash', len(subs))
+                return
+        raise SubscriptionsNotSaved(f'cannot write {_UPSTASH_REDIS_KEY} to Upstash')
+    logger.warning('save_subscriptions: Upstash NOT available, saving to local file (will be lost on redeploy!)')
     try:
         with open(SUBSCRIPTIONS_FILE, 'w', encoding='utf-8') as f:
             json.dump(subs, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        logger.error('Failed to save subscriptions: %s', e)
+        raise SubscriptionsNotSaved(f'cannot write {SUBSCRIPTIONS_FILE}: {e}') from e
 
 
 def get_subscription(source_type: str, source_id: str) -> dict | None:
@@ -1144,17 +1152,15 @@ def _needs_stop_cause(result: str) -> bool:
 def handle_record_start(source_type: str, source_id: str) -> str:
     """Initiate record flow: ask which spot.
 
-    Reply is built before state is persisted so that a storage error
-    (Upstash down, Render ephemeral write failure) never causes a silent
-    no-reply.  If set_pending_action fails the user still sees the prompt;
-    the next message they send will re-trigger parse_command instead of
-    entering the flow, which is the safe degraded behaviour.
+    If the state cannot be saved, SubscriptionsUnavailable propagates and
+    process_event() asks the user to resend: prompting anyway would leave
+    them answering a question the bot no longer remembers.  Any other error
+    still returns the prompt so there is never a silent no-reply.
     """
     nicknames = get_spot_nicknames(source_type, source_id)
     sub = get_subscription(source_type, source_id)
     registered_spots = sub.get('spots', []) if sub else []
 
-    # Build reply first — always returned regardless of storage outcome
     lines = ['📝 乾燥記録を入力します。\nどの干場の記録ですか？']
     if nicknames:
         lines.append('\n登録済み干場:')
@@ -1180,6 +1186,8 @@ def handle_record_start(source_type: str, source_id: str) -> str:
             'nickname': None, 'spot_id': None, 'date': None,
             'result': None, 'stop_cause': None,
         })
+    except SubscriptionsUnavailable:
+        raise
     except Exception:
         logger.exception(
             'handle_record_start: set_pending_action failed for %s:%s '
@@ -1381,15 +1389,13 @@ def handle_register_spot_nickname(source_type: str, source_id: str,
     if old_nick:
         del nicknames[old_nick]
     nicknames[nickname] = spot_id
-    upsert_subscription(source_type, source_id, {'spot_nicknames': nicknames})
+    updates = {'spot_nicknames': nicknames}
 
     # Also add to notification list if not already subscribed
     newly_added = spot_id not in existing_spots
     if newly_added:
-        upsert_subscription(source_type, source_id, {
-            'spots': existing_spots + [spot_id],
-            'notify_enabled': True,
-        })
+        updates.update({'spots': existing_spots + [spot_id], 'notify_enabled': True})
+    upsert_subscription(source_type, source_id, updates)  # 1回で保存し、片方だけ残さない
 
     _undo_hint = f'\n\n解除するときは「登録解除 {nickname}」と送ってください。'
 
@@ -2115,6 +2121,8 @@ def _execute_intent(source_type: str, source_id: str,
         }
         try:
             set_pending_action(source_type, source_id, pa)
+        except SubscriptionsUnavailable:
+            raise
         except Exception:
             logger.exception('_execute_intent: set_pending_action failed for record')
         return (
@@ -2169,6 +2177,8 @@ def handle_select_spot(source_type: str, source_id: str, intent: str):
             'intent': intent,
             'choices': choices,
         })
+    except SubscriptionsUnavailable:
+        raise
     except Exception:
         logger.exception('handle_select_spot: set_pending_action failed')
 
@@ -2202,13 +2212,15 @@ def handle_select_spot_flow(source_type: str, source_id: str, text: str):
         idx = int(text) - 1
         if 0 <= idx < len(choices):
             c = choices[idx]
-            clear_pending_action(source_type, source_id)
+            if intent != 'record':  # 記録は次の質問の状態で上書きする（失敗時も選び直せる）
+                clear_pending_action(source_type, source_id)
             return _execute_intent(source_type, source_id, c['spot_id'], c['label'], intent)
         return f'1〜{len(choices)}の番号で入力してください。\n「キャンセル」で中止'
 
     for c in choices:
         if text in (c['label'], c['spot_id']):
-            clear_pending_action(source_type, source_id)
+            if intent != 'record':  # 記録は次の質問の状態で上書きする（失敗時も選び直せる）
+                clear_pending_action(source_type, source_id)
             return _execute_intent(source_type, source_id, c['spot_id'], c['label'], intent)
 
     return (
@@ -2384,19 +2396,14 @@ def handle_subscribe(source_type: str, source_id: str, target: str,
         if target in existing:
             display = _get_spot_label(source_type, source_id, target)
             return f'「{display}」はすでに登録済みです。'
-        upsert_subscription(source_type, source_id, {
-            'spots': existing + [target],
-            'notify_enabled': True,
-        })
+        updates = {'spots': existing + [target], 'notify_enabled': True}
         # Always save/overwrite nickname when provided (Web app is source of truth)
         if nickname:
-            sub_after = get_subscription(source_type, source_id)
-            existing_nicks = sub_after.get('spot_nicknames', {}) if sub_after else {}
+            existing_nicks = (sub.get('spot_nicknames') or {}) if sub else {}
             # Remove any old entry mapping a different key to this spot_id first
             cleaned = {k: v for k, v in existing_nicks.items() if v != target}
-            upsert_subscription(source_type, source_id, {
-                'spot_nicknames': {**cleaned, nickname: target}
-            })
+            updates['spot_nicknames'] = {**cleaned, nickname: target}
+        upsert_subscription(source_type, source_id, updates)  # 1回で保存し、片方だけ残さない
         display = nickname or _auto_display_name(spot)
         undo = f'\n\n解除するときは「登録解除 {display}」と送ってください。' if display else ''
         return {
@@ -2453,7 +2460,8 @@ def _register_nogo_date(source_type: str, source_id: str, target: str) -> str:
     nogo = [d for d in (sub.get('nogo_dates', []) if sub else []) if d >= today_str]
     if target not in nogo:
         nogo.append(target)
-    upsert_subscription(source_type, source_id, {'nogo_dates': sorted(nogo)})
+    # 日付の確認待ちも同時に終える（別々に保存すると、失敗後の再送が効かない）
+    upsert_subscription(source_type, source_id, {'nogo_dates': sorted(nogo), 'pending_action': None})
     dt = datetime.strptime(target, '%Y-%m-%d')
     prev = dt - timedelta(days=1)
     return (
@@ -2470,6 +2478,8 @@ def handle_set_nogo(source_type: str, source_id: str, date_arg: 'str | None') ->
         # No date given — ask the user which date to register
         try:
             set_pending_action(source_type, source_id, {'type': 'nogo_date'})
+        except SubscriptionsUnavailable:
+            raise
         except Exception:
             logger.exception('handle_set_nogo: set_pending_action failed for %s:%s',
                              source_type, source_id)
@@ -2499,7 +2509,6 @@ def handle_nogo_date_flow(source_type: str, source_id: str, text: str) -> str:
             '例: 「6/25」「6月25日」「2026/6/25」\n'
             '「キャンセル」で中止。'
         )
-    clear_pending_action(source_type, source_id)
     return _register_nogo_date(source_type, source_id, target)
 
 
@@ -3051,16 +3060,21 @@ _SUBS_UNAVAILABLE_TEXT = (
     '少し時間をおいてから、もう一度送ってください。'
 )
 
+_SUBS_NOT_SAVED_TEXT = (
+    '⚠️ 保存を確認できませんでした。今の操作は反映されていない可能性があります。\n'
+    '少し時間をおいてから、もう一度送ってください。'
+)
+
 
 def process_event(event: dict) -> None:
     """Dispatch a single LINE webhook event.
 
-    登録データを確認できないときは何も保存せず、再送をお願いする。
+    登録データの読み込みや保存を確認できないときは、再送をお願いする。
     """
     try:
         _dispatch_event(event)
     except SubscriptionsUnavailable as e:
-        logger.error('process_event: subscriptions unavailable, nothing saved: %s', e)
+        logger.error('process_event: subscriptions unavailable: %s', e)
         reply_token = event.get('replyToken')
         if not reply_token:
             return
@@ -3068,7 +3082,8 @@ def process_event(event: dict) -> None:
             # 登録行は次に何か操作したときに作られるので、案内だけ先に送る
             reply_with_quick_reply(reply_token, _WELCOME_TEXT, _HELP_QR)
         else:
-            reply_text(reply_token, _SUBS_UNAVAILABLE_TEXT)
+            not_saved = isinstance(e, SubscriptionsNotSaved)
+            reply_text(reply_token, _SUBS_NOT_SAVED_TEXT if not_saved else _SUBS_UNAVAILABLE_TEXT)
 
 
 def _dispatch_event(event: dict) -> None:

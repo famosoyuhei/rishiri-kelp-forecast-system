@@ -1426,7 +1426,11 @@ def test_notify_all_run_lock_skips_before_fetching_forecasts(tmp_sub_file, monke
 
     monkeypatch.setattr(li, "datetime", _FakeDatetime)
     monkeypatch.setattr(li, "_upstash_available", lambda: True)
-    monkeypatch.setattr(li, "_upstash_get_or_raise", lambda key: None)  # no key -> local file
+    fake_redis = {}
+    monkeypatch.setattr(li, "_upstash_get", lambda key: fake_redis.get(key))
+    monkeypatch.setattr(li, "_upstash_get_or_raise", lambda key: fake_redis.get(key))
+    monkeypatch.setattr(li, "_upstash_set",
+                        lambda key, value, ttl=None: fake_redis.__setitem__(key, value) or True)
 
     class _FakeResp:
         status_code = 200

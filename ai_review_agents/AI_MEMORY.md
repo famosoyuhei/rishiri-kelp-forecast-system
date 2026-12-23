@@ -124,7 +124,8 @@
 - `line_subscriptions` は全員分が1つの値。読み取り失敗を「登録者なし」とみなして書き戻すと全員の登録が消えていた。
 - **ルール**: 登録データを変更する処理・「登録者がいない」ことの確認には `load_subscriptions_strict()` 系
   （`get_subscription()` / `upsert_subscription()`）を使う。`load_subscriptions()` は表示・配信用で、書き戻しに使わない。
-- **未対応**: `save_subscriptions()` はUpstashへの保存失敗をローカル保存で済ませ、利用者には成功と表示する。
+- `save_subscriptions()` は保存を確認できなければ `SubscriptionsNotSaved` を投げ、利用者に再送をお願いする。
+  1つの操作の変更は1回の `upsert_subscription()` にまとめる（分けると途中失敗後の再送が効かない）。
 
 ### 2026-07-22（フェーン検知の06時アンカー化・地形断面プロトタイプ・世界の技術調査）
 
