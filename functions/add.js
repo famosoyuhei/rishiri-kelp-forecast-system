@@ -36,10 +36,11 @@
 //   require either changing Render, which is forbidden here, or leaving
 //   Render and Workers with two different naming rules, which is worse).
 import { proxyToRender } from './_shared/proxy.js';
-import { spotsD1Enabled, spotsD1Misconfigured, spotsD1WritesEnabled, getSpotByName, insertSpot } from './_shared/d1.js';
+import { spotsD1Enabled, spotsD1Misconfigured, spotsD1WritesEnabled, getSpotByName, insertSpot, d1WriteDeadlineResponse } from './_shared/d1.js';
 import { generateSpotName, validateTerrainForSpot, sanitizeCsvField } from './_shared/spots.js';
 
 export async function onRequest({ request, env }) {
+  const startedAtMs = Date.now();
   if (request.method !== 'POST') {
     return proxyToRender(request, env, '/add');
   }
@@ -95,7 +96,9 @@ export async function onRequest({ request, env }) {
   // it is provably identical for the whole lifetime of one already-
   // dispatched invocation, so re-reading it later in this SAME function
   // would always return the exact value it returned here, closing nothing.
-  // The real mitigation for this race is procedural (confirm two
+  // What the code does guarantee is an upper bound: d1WriteDeadlineResponse()
+  // right before the write. The rest of the mitigation is procedural (wait
+  // out that bound, then confirm two
   // consecutive D1 snapshots agree before trusting a rollback baseline,
   // not a single snapshot taken right after a 503 is observed) -- see
   // confirmConvergedSnapshot() and e2e_17/e2e_18/e2e_19 in
@@ -128,6 +131,10 @@ export async function onRequest({ request, env }) {
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
     }
+
+    // Must stay immediately before the write: see D1_WRITE_DEADLINE_MS.
+    const tooLate = d1WriteDeadlineResponse(startedAtMs);
+    if (tooLate) return tooLate;
 
     await insertSpot(env, { name, lat, lon, town, district, buraku });
 

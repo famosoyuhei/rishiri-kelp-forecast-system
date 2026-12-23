@@ -59,6 +59,7 @@
 import { proxyToRender } from './_shared/proxy.js';
 import { spotsD1Enabled, spotsD1Misconfigured, getSpotByName } from './_shared/d1.js';
 import { upsertRecordAndPersist, VALID_RESULTS, VALID_STOP_CAUSES, VALID_CORRECTION_REASONS } from './_shared/redis.js';
+import { mergeOverlayRecord } from './_shared/records_overlay.js';
 
 // Python's default repr() of a list of str -- single-quoted, comma-space
 // separated -- which is what start.py's f"...有効値: {VALID_RESULTS}"
@@ -129,6 +130,20 @@ export async function onRequest({ request, env }) {
         { status: 'error', message: `干場 '${name}' は存在しません。先に干場を登録してください。` },
         400,
       );
+    }
+  }
+
+  // If this spot/day was first recorded through the fallback and its spot has
+  // since reached Render's CSV, hand that earlier row to Render first, so
+  // this request is applied as a correction of it instead of creating a
+  // second, contradictory record. Best effort: on failure the entry simply
+  // stays in the overlay, where readers prefer the newer of the two and
+  // scripts/merge_records_overlay.mjs can still resolve it.
+  if (typeof name === 'string' && name && typeof data.date === 'string') {
+    try {
+      await mergeOverlayRecord(env, name, data.date);
+    } catch (err) {
+      console.log(`[record] overlay merge skipped: ${err}`);
     }
   }
 

@@ -184,6 +184,9 @@ async function withMockFetch(mock, fn) {
 // same listSpots(env) this repo's real functions/_shared/d1.js exports (not
 // a test-only reimplementation), so it is usable as-is against a real
 // Cloudflare D1 binding, not only this test's SQLite shim.
+// The real procedure first waits out D1_WRITE_DEADLINE_MS plus D1's own query
+// limit (setup doc §6, step 2b); agreement alone cannot reveal a request that
+// is still waiting on Upstash.
 async function confirmConvergedSnapshot(env, { maxAttempts = 5, delayMs = 10 } = {}) {
   let previous = await listSpots(env);
   for (let attempt = 1; attempt < maxAttempts; attempt += 1) {

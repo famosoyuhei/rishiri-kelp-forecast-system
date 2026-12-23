@@ -49,7 +49,7 @@
 //   - KML regeneration (sync_kml_file(), start.py:503-529's kml branch) is
 //     explicitly NOT performed in D1 mode -- see the PR body.
 import { proxyToRender } from './_shared/proxy.js';
-import { spotsD1Enabled, spotsD1Misconfigured, spotsD1WritesEnabled, getSpotByName, deleteSpotByName } from './_shared/d1.js';
+import { spotsD1Enabled, spotsD1Misconfigured, spotsD1WritesEnabled, getSpotByName, deleteSpotByName, d1WriteDeadlineResponse } from './_shared/d1.js';
 import { PROTECTED_SPOT_NAMES } from './_shared/spots.js';
 import { isSpotLineSubscribed, recordsCsvTextOrThrow, recordsCsvContainsSpot, overlayContainsSpot } from './_shared/redis.js';
 
@@ -60,6 +60,7 @@ const PROTECTED_SPOT_DESCRIPTIONS = {
 };
 
 export async function onRequest({ request, env }) {
+  const startedAtMs = Date.now();
   if (request.method !== 'POST') {
     return proxyToRender(request, env, '/delete');
   }
@@ -106,7 +107,8 @@ export async function onRequest({ request, env }) {
   // spotsD1WritesEnabled(env) right before deleteSpotByName() below was
   // considered and deliberately NOT added, for the same reason: it cannot
   // observe a flag change that happens after this request was already
-  // dispatched. The real mitigation is procedural; see
+  // dispatched. The code only bounds how late the write can be issued
+  // (d1WriteDeadlineResponse() below); the rest is procedural, see
   // confirmConvergedSnapshot() in scripts/test_d1_rollback_e2e.mjs and
   // docs/cloudflare_slice2_d1_spots_setup.md §6.
   try {
@@ -186,6 +188,10 @@ export async function onRequest({ request, env }) {
     }
 
     // edit_locks (制限4) intentionally not replicated -- see file header.
+
+    // Must stay immediately before the write: see D1_WRITE_DEADLINE_MS.
+    const tooLate = d1WriteDeadlineResponse(startedAtMs);
+    if (tooLate) return tooLate;
 
     const deleted = await deleteSpotByName(env, name);
     if (!deleted) {

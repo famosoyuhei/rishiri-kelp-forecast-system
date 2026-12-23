@@ -421,8 +421,10 @@ Renderのこのコード自体は本PRでも無変更のままである（Render
    いう、このメッセージそのものを返してきた場合（D1では存在が確認済み
    なので、これはRenderのCSVがまだ追いついていないという意味でしか
    あり得ない）、`functions/_shared/redis.js`の`upsertRecordAndPersist()`
-   がRenderを経由せず直接Upstash Redisの`hoshiba_records:csv`へ記録を
-   書き込む（`start.py`の`add_record()`のupdate-or-append・
+   がRenderを経由せず、専用のRedis HASH
+   `hoshiba_records:d1_fallback_overlay`（以下「フォールバック記録」）へ
+   1記録1フィールドで書き込む。Renderが全件上書きする`hoshiba_records:csv`
+   には書き込まない（`start.py`の`add_record()`のupdate-or-append・
    `correction_reason`は新規行では常に空になるという挙動を含め忠実に
    再現。検証（`result`/`stop_cause`/`correction_reason`の妥当性）も、
    Renderがこのリクエストに対してその検証まで到達していないため、この
@@ -434,14 +436,42 @@ fail-closedで500を返し、Renderへはプロキシしない（判定不能な
 ため）。`SPOTS_D1_ENABLED`がOFF（既定）のときは、この判定ロジック全体が
 スキップされ、Slice 1時点と同じ無条件プロキシのままである。
 
-**受け入れている既知のギャップ**: このフォールバック書き込みは
-`start.py`の`_record_forecast_feedback()`（予報精度の自動フィードバック
-集計、副作用でありメインの記録保存の正しさには影響しない）を再現しない
-— `functions/delete.js`のKML/JS再生成ギャップと同じ扱い。フォールバックが
-発火するのは「D1にはあるがRenderのCSVがまだ追いついていない」という
-狭い窓だけであり、その他の大多数（CSVに既に同期済みの地点）はRender
-自身がそのまま処理する
+**予報精度フィードバック**: フォールバック書き込みの時点では`start.py`の
+`_record_forecast_feedback()`は動かない。下記の統合時にRenderの`/record`を
+通すため、そこで実行される。
 
+###### フォールバック記録の読み取り・訂正・削除・統合
+
+Renderはフォールバック記録を参照できない。`SPOTS_D1_ENABLED=true`の間は
+Pages側が次のように補う。
+
+| 操作 | 挙動 |
+|---|---|
+| `GET /record/<name>/<date>` | Renderの応答と比べ、`recorded_at`が新しい方を返す。Renderに記録がなく、フォールバック記録の有無も確認できないときは503（「記録なし」とは答えない） |
+| `GET /api/records/recent` | Renderが認証を通した場合だけ、フォールバック記録を加えて返す |
+| `DELETE /record/<name>/<date>` | Renderが認証を通した場合だけ、フォールバック記録も削除する |
+| `POST /record` | 同じ地点・日付のフォールバック記録があり、地点がRenderのCSVに反映済みなら、先に元の記録をRenderへ移してから訂正として処理する |
+| `POST /delete` | フォールバック記録があれば拒否する（値が壊れていても拒否する） |
+
+統合・削除された元の行は`hoshiba_records:d1_fallback_overlay:archive`
+（期限なし）に残る。
+
+**統合手順（Yuheiの手作業。CSVエクスポートをRenderへデプロイするたびに実施）**:
+
+1. `UPSTASH_REDIS_REST_URL`・`UPSTASH_REDIS_REST_TOKEN`を設定した端末で
+   `node scripts/merge_records_overlay.mjs`を実行する（何も書き込まない）
+2. 内容を確認し、`--apply`を付けて実行する。記録の入力が少ない時間帯に行う
+   （実行中に同じ地点・日付がRenderで訂正されると、古い値で上書きし得る）
+3. 残件0で終了コード0になる。`pending_csv_export`はRenderのCSVに地点がまだ
+   ない記録で、エクスポート後に再実行する。地点自体が削除済みなら、管理者の
+   `DELETE /record/<name>/<date>`で消す
+
+統合するとRender側の`recorded_at`は統合時刻になり、`correction_count`は
+引き継がれない（Renderの`/record`が受け付けないため）。元の値は上記の
+archiveで確認できる。フォールバック記録は最後の書き込みから365日で失効する
+ので、それまでに必ず統合すること。
+
+検証: `scripts/test_records_overlay_lifecycle.mjs`、および
 検証: `scripts/test_pages_functions_record.mjs`（8件）— 削除済み地点の
 即時拒否・Render未呼び出し確認、D1 OFF時の無変更プロキシ確認、D1問い合わせ
 失敗時のfail-closed確認、新規地点の記録が実際にUpstashへ永続化される
@@ -566,20 +596,18 @@ Yuhei自身が初回実行時に本節の各手順を1つずつ確認しなが�
    しても、**その直後の1回のスナップショットをそのまま信用しない**。
    D1の`spots`テーブルに対して、一定の待ち時間を空けて**連続で2回以上**
    スナップショットを取得し、**内容が完全一致するまで**繰り返す。
-   **2026-12-26修正・待ち時間の根拠**: `functions/add.js`・
-   `functions/delete.js`の書き込み経路の実処理は`spots`テーブルへの
-   D1 SQL文1本（`INSERT`/`DELETE`、`functions/_shared/d1.js`の
-   `insertSpot()`/`deleteSpotByName()`）のみで、Upstashへの往復は
-   含まない（旧版はここをUpstashへの1往復と誤記していた — Upstashは
-   `/record`・`/delete`のLINE/records確認でのみ使われ、`spots`テーブル
-   自体の読み書きには一切関与しない）。**UNVERIFIED IN THIS TASK**:
-   実際のCloudflare D1への1回のSQL実行が何msで完了するかは、このタスクの
-   実行環境に実際のCloudflare D1への接続がなく測定できていない
-   （Cloudflareの一般的な公開レイテンシ特性から数十〜数百ms程度と
-   見込まれるが、確認済みの実測値ではない）。そのため「数秒程度の余裕」
-   という待ち時間は未検証の見積もりであり、**Yuhei自身が実際のPreview/
-   本番環境で2〜3回実測し、十分な余裕（実測値の5〜10倍程度を目安）を
-   持たせた値に置き換えてから本番の切り戻し手順として使用すること**。
+   **待ち時間: 503を確認してから120秒以上待ち、その後に1回目を取得する。**
+   根拠は次の2つの上限の合計（50秒）に余裕を加えたもの:
+   - `/add`・`/delete`は、受付から20秒（`functions/_shared/d1.js`の
+     `D1_WRITE_DEADLINE_MS`）を過ぎると、D1へ書き込まず503
+     （`d1_write_deadline_exceeded`）を返す。`/delete`は停止フラグの判定から
+     D1の`DELETE`までにUpstashを3回読むため（記録CSV・フォールバック記録・
+     LINE登録）、この上限がないと遅延がそのまま書き込みの遅れになる。
+     各読み取りにも5秒のタイムアウトがある
+   - 発行済みのD1クエリは最長30秒（Cloudflare公式ドキュメント「D1 Limits」の
+     Maximum SQL query duration）
+   待たずに2回一致しただけでは収束の証明にならない。処理がUpstash待ちの間は
+   D1の内容が変わらず、2回とも一致してしまうため。
    一致しなければ、その間に進行中だったリクエストが書き込みを完了
    させたということなので、両方のスナップショットを破棄して取り直す
    （「どちらかが正しいはず」と推測で片方を採用しない）。
@@ -601,8 +629,9 @@ Yuhei自身が初回実行時に本節の各手順を1つずつ確認しなが�
    チェックと同じ結果を返すだけの、何も防がないコードになるため、
    実装していない（`functions/add.js`・`functions/delete.js`の該当
    箇所にも同じ説明をコメントで残してある）。**この収束確認にも限界が
-   ある**: 待ち時間の見積もりより著しく遅い処理（Upstash側の異常な
-   遅延・リトライの多重化等）が存在すれば、収束確認後にさらに書き込みが
+   ある**: フラグ変更前の旧デプロイが一部の拠点でまだ新規リクエストを
+   受け付けている場合や、D1内部の待ち行列など上記の上限に含まれない遅延が
+   ある場合（いずれも実環境では未検証）は、収束確認後にさらに書き込みが
    着地する可能性は理論上残る。この残存リスクへの対策は、待ち時間を
    実処理の想定より十分大きく取ることと、下記手順4の「D1への復元適用後」
    にもう一度収束確認を行い、復元直後に新たな乖離が発生していないかを
@@ -637,6 +666,9 @@ Yuhei自身が初回実行時に本節の各手順を1つずつ確認しなが�
    エクスポートの"前"に必ずD1へ直接適用する**:
    - `restoreAdded`（誤って追加された地点）→ D1から`DELETE FROM spots
      WHERE name = ?`で削除し直す
+     （先に`node scripts/merge_records_overlay.mjs`を実行し、その地点の
+     フォールバック記録がないことを確認する。あれば記録の扱いを決めてから
+     削除する。SQLでの直接削除には`/delete`の記録チェックが働かないため）
    - `restoreRemoved`（誤って削除された地点）→ 手順1のベースライン
      スナップショットの値で`INSERT INTO spots (...) VALUES (...)`し直す
    - `restoreUpdated`（誤って更新された地点）→ 手順1のベースライン
@@ -675,7 +707,8 @@ Yuhei自身が初回実行時に本節の各手順を1つずつ確認しなが�
    その上で`scripts/compare_d1_to_csv.py`（上記2.手順4.で使用したものと
    同一）を再実行してD1とCSVの件数・内容が完全一致することを確認する
 8. **（新設）本スライス自体（Cloudflare D1経由の運用）を最終的に取りやめる
-   場合は、Pagesプロジェクトの環境変数`SPOTS_D1_ENABLED`を削除 or
+   場合は、先に「フォールバック記録の統合手順」を実施し、
+   残件0（終了コード0）を確認してから、Pagesプロジェクトの環境変数`SPOTS_D1_ENABLED`を削除 or
    falseに戻す。その後、`GET /api/spots`へ実際にリクエストを送り、
    レスポンスがD1由来ではなくRender由来のデータになっていることを
    実機で確認する**（`functions/api/spots.js`は`spotsD1Enabled(env)`が
@@ -743,8 +776,7 @@ Yuhei自身が初回実行時に本節の各手順を1つずつ確認しなが�
     （`start.py:4265-4274`）はD1書き込み開放後も`hoshiba_spots.csv`を直接
     読む実装のままであり、本PRではRender側のこのコード自体は変更していない
     が、`functions/record.js`がD1読み取りON時にPages側で個別にこの乖離を
-    閉じる実装を追加済み。** 詳細・既知のギャップ（`_record_forecast_feedback()`
-    非再現）は同節「`/record`の地点検証の乖離（2026-12-25実装済み、Astra
+    閉じる実装を追加済み。** 詳細・フォールバック記録の統合手順は同節「`/record`の地点検証の乖離（2026-12-25実装済み、Astra
     必須残条件対応P0-1）」参照。これにより、新規D1地点への記録拒否・
     削除済みD1地点への記録受理のいずれも、Yuhei自身の運用判断を待たずに
     解消されている

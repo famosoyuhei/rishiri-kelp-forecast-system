@@ -23,15 +23,17 @@ function upstashConfigured(env) {
   return Boolean(env && env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN);
 }
 
-async function upstashGetRaw(env, key, { timeoutMs } = {}) {
+// Every Upstash call in this file is bounded. /delete performs three of them
+// between its write-pause gate and its D1 DELETE; without a limit, a stalled
+// read could keep an already-dispatched delete alive long after a rollback
+// snapshot had been accepted as converged. A timeout throws, which callers
+// already treat as fail-closed.
+const UPSTASH_TIMEOUT_MS = 5000;
+
+async function upstashGetRaw(env, key, { timeoutMs = UPSTASH_TIMEOUT_MS } = {}) {
   const url = String(env.UPSTASH_REDIS_REST_URL).replace(/\/+$/, '');
   const init = { headers: { Authorization: `Bearer ${env.UPSTASH_REDIS_REST_TOKEN}` } };
   let timer;
-  // timeoutMs is optional and defaults to unset (no AbortController, same
-  // behavior as before this parameter existed) -- isSpotLineSubscribed()
-  // and recordsCsvTextOrThrow() below call this with no third argument, so
-  // this change is a pure addition for readForecastCutoverCache()'s benefit
-  // (Cloudflare Slice 3), not a behavior change for the existing callers.
   if (timeoutMs) {
     const controller = new AbortController();
     init.signal = controller.signal;
@@ -778,16 +780,19 @@ function nowJstIso() {
 // implementation already had the accepted _record_forecast_feedback() gap
 // below; this adds one more of the same kind): records written through
 // this fallback live ONLY in this overlay key until a human-run
-// reconciliation merges them into hoshiba_records.csv proper (no such
-// reconciliation tool exists yet -- out of scope for this fix, which is
-// about not LOSING the record, not about automatically merging it back).
-// Any Pages-side code that needs to know "does this spot have records" --
-// currently only functions/delete.js's 制限1 check -- MUST consult this
-// overlay in addition to the main CSV, via overlayContainsSpot() below;
-// anything that reads this value through Render itself (the GET
-// /record/<name>/<date> route, Render's own forecast-accuracy feedback)
-// will not see these records until that reconciliation happens.
+// reconciliation merges them into hoshiba_records.csv proper:
+// scripts/merge_records_overlay.mjs, built on ./records_overlay.js.
+// Until then, Pages-side readers MUST consult this overlay in addition to
+// Render: functions/delete.js (overlayContainsSpot()), functions/record/
+// [[path]].js and functions/api/records/recent.js do. Code running inside
+// Render (its own /delete, forecast-accuracy feedback) does not see these
+// records until they are merged.
 const RECORDS_FALLBACK_OVERLAY_KEY = 'hoshiba_records:d1_fallback_overlay';
+// Entries leave the overlay only by being moved here (merged into Render's
+// CSV, superseded by it, or removed by an admin), so the original row --
+// including recorded_at/correction_count, which Render's /record cannot take
+// over -- stays recoverable.
+const RECORDS_FALLBACK_ARCHIVE_KEY = 'hoshiba_records:d1_fallback_overlay:archive';
 const RECORDS_FALLBACK_OVERLAY_TTL_SECONDS = 365 * 24 * 3600;
 
 function overlayFieldKey(name, date) {
@@ -816,6 +821,7 @@ async function upstashPipeline(env, commands) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(commands),
+    signal: AbortSignal.timeout(UPSTASH_TIMEOUT_MS),
   });
   const commandNames = commands.map((c) => c[0]).join(',');
   if (!resp.ok) {
@@ -848,20 +854,67 @@ async function upstashPipeline(env, commands) {
  * Preview environment before relying on it in production (see the PR
  * body / verification checklist). A single field that fails to JSON.parse
  * is skipped rather than failing the whole read, so one corrupted overlay
- * entry cannot hide every other spot's fallback records.
+ * entry cannot hide every other spot's fallback records. Callers that must
+ * not miss corrupted entries use readOverlayEntries() instead.
  */
 export async function readRecordsFallbackOverlay(env) {
-  const [raw] = await upstashPipeline(env, [['HGETALL', RECORDS_FALLBACK_OVERLAY_KEY]]);
-  if (!raw || !Array.isArray(raw)) return [];
-  const rows = [];
-  for (let i = 0; i + 1 < raw.length; i += 2) {
-    try {
-      rows.push(JSON.parse(raw[i + 1]));
-    } catch (_err) {
-      // skip just this one field -- see this function's docstring.
-    }
+  return (await readOverlayEntries(env)).map((entry) => entry.row).filter(Boolean);
+}
+
+function parseOverlayRow(raw) {
+  try {
+    const row = JSON.parse(raw);
+    return row && typeof row === 'object' && !Array.isArray(row) ? row : null;
+  } catch (_err) {
+    return null;
   }
-  return rows;
+}
+
+/**
+ * Every overlay entry as `{ field, raw, row }`; `row` is null when the stored
+ * value is not a JSON object. `raw` is what archiveOverlayEntry() compares
+ * against. A reply that is not the flat HGETALL array THROWS: treating an
+ * unexpected shape as "no records" would let /delete through.
+ */
+export async function readOverlayEntries(env) {
+  const [flat] = await upstashPipeline(env, [['HGETALL', RECORDS_FALLBACK_OVERLAY_KEY]]);
+  if (flat === null) return [];
+  if (!Array.isArray(flat)) {
+    throw new Error(`unexpected HGETALL reply for the records overlay (got ${typeof flat})`);
+  }
+  const entries = [];
+  for (let i = 0; i + 1 < flat.length; i += 2) {
+    entries.push({ field: flat[i], raw: flat[i + 1], row: parseOverlayRow(flat[i + 1]) });
+  }
+  return entries;
+}
+
+/** One overlay entry, or null when there is none. Same shape as above. */
+export async function readOverlayEntry(env, name, date) {
+  const field = overlayFieldKey(name, date);
+  const [raw] = await upstashPipeline(env, [['HGET', RECORDS_FALLBACK_OVERLAY_KEY, field]]);
+  return raw === null ? null : { field, raw, row: parseOverlayRow(raw) };
+}
+
+// Compare-and-move, atomic on the Redis server: if the entry was rewritten
+// after the caller read it, nothing happens and the newer value stays.
+const ARCHIVE_ENTRY_LUA = "if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end "
+  + "redis.call('HSET', KEYS[2], ARGV[1], ARGV[2]) "
+  + "redis.call('HDEL', KEYS[1], ARGV[1]) return 1";
+
+/**
+ * Moves one entry (as read above) from the overlay to the archive. Returns
+ * false if it had changed meanwhile. The archive has no TTL.
+ */
+export async function archiveOverlayEntry(env, { field, raw }) {
+  const [moved] = await upstashPipeline(env, [
+    ['EVAL', ARCHIVE_ENTRY_LUA, '2', RECORDS_FALLBACK_OVERLAY_KEY, RECORDS_FALLBACK_ARCHIVE_KEY, field, raw],
+  ]);
+  return Number(moved) === 1;
+}
+
+export function overlayConfigured(env) {
+  return upstashConfigured(env);
 }
 
 /**
@@ -873,8 +926,10 @@ export async function readRecordsFallbackOverlay(env) {
  * comment above for why the overlay exists as a separate key at all).
  */
 export async function overlayContainsSpot(env, name) {
-  const rows = await readRecordsFallbackOverlay(env);
-  return rows.some((row) => row.name === name);
+  // Decided from the field name (`name|date`), not the value, so an entry
+  // whose value is corrupted still counts as a record.
+  const entries = await readOverlayEntries(env);
+  return entries.some((entry) => entry.field.startsWith(`${name}|`));
 }
 
 async function overlaySetField(env, name, date, row) {

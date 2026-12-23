@@ -138,6 +138,9 @@ function makeMockFetch({ initialRecordsCsv, renderHandler }) {
           for (const [field, value] of overlay.entries()) flat.push(field, value);
           return { result: flat };
         }
+        if (name === 'HGET' && key === OVERLAY_KEY) {
+          return { result: overlay.get(rest[0]) ?? null };
+        }
         if (name === 'HSET' && key === OVERLAY_KEY) {
           const [field, value] = rest;
           overlay.set(field, value);
@@ -372,7 +375,7 @@ async function run() {
         renderHandler: renderStaleCsvRejection('H_0006_0006'),
       });
       const wrappedFn = async (url, init) => {
-        if (String(url).endsWith('/pipeline')) setCalled = true;
+        if (String(url).endsWith('/pipeline') && /"(HSET|SET|EVAL)"/.test(init.body)) setCalled = true;
         return fn(url, init);
       };
       await withMockFetch(wrappedFn, async () => {
@@ -438,7 +441,8 @@ async function run() {
   await checkAsync(
     'test_9_fallback_still_persists_correctly_with_spots_d1_writes_disabled',
     async () => {
-      const { fn, overlay } = makeMockFetch({
+      let renderOverwrites = 0;
+      const { fn, overlay, store } = makeMockFetch({
         initialRecordsCsv: `${RECORDS_HEADER}\n`,
         renderHandler: async (url, init) => {
           // proxyToRender() forwards the request body as an ArrayBuffer
@@ -447,15 +451,15 @@ async function run() {
           const body = JSON.parse(new TextDecoder().decode(init.body));
           if (body.name === 'H_0008_0008') return renderStaleCsvRejection('H_0008_0008')();
           // An unrelated spot's own /record call succeeds normally through
-          // Render -- Render's _records_redis_save() full-overwrite of
-          // hoshiba_records:csv is simulated by a plain SET on the (legacy,
-          // now-unused-by-this-fallback) CSV key, to show it cannot touch
-          // the overlay regardless.
+          // Render, whose _records_redis_save() then overwrites
+          // hoshiba_records:csv in full from its own local rows.
+          renderOverwrites += 1;
+          store.set(rawResultFromCsv(`${RECORDS_HEADER}\n${body.date},${body.name},${body.result},,,,,0,\n`));
           return renderSuccess(body.name, body.date, body.result)();
         },
       });
       await withMockFetch(fn, async () => {
-        const fakeD1 = makeFakeD1(['H_0008_0008']);
+        const fakeD1 = makeFakeD1(['H_0008_0008', 'H_9000_9000']);
         // The read-ahead state under test: reads ON, writes explicitly OFF.
         const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'false', SPOTS_DB: fakeD1, ...upstashEnv() };
 
@@ -474,7 +478,9 @@ async function run() {
           method: 'POST',
           body: JSON.stringify({ name: 'H_9000_9000', date: '2026-06-02', result: '半乾燥' }),
         });
-        await recordOnRequest({ request: unrelatedRequest, env });
+        const unrelatedResponse = await recordOnRequest({ request: unrelatedRequest, env });
+        assert.equal(unrelatedResponse.status, 200);
+        assert.equal(renderOverwrites, 1, 'the unrelated record must actually reach Render');
 
         const row = overlayRecord(overlay, 'H_0008_0008', '2026-06-01');
         assert.ok(row, 'the fallback-written record must survive an unrelated, normally-handled /record call');

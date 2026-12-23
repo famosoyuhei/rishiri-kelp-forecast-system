@@ -68,6 +68,29 @@ export function spotsD1WritesEnabled(env) {
 }
 
 /**
+ * Upper bound on the time between /add or /delete passing its write-pause
+ * gate and issuing its D1 write. An already-dispatched request cannot see the
+ * flag change, but it can notice that it is late: past this limit it refuses
+ * to write. This is what gives the rollback procedure (docs/
+ * cloudflare_slice2_d1_spots_setup.md §6, step 2b) a wait time that follows
+ * from the code rather than from an estimate of typical latency.
+ */
+export const D1_WRITE_DEADLINE_MS = 20_000;
+
+/** A 503 Response if the deadline has passed, otherwise null. */
+export function d1WriteDeadlineResponse(startedAtMs) {
+  if (Date.now() - startedAtMs <= D1_WRITE_DEADLINE_MS) return null;
+  return new Response(
+    JSON.stringify({
+      status: 'error',
+      message: '処理に時間がかかりすぎたため、地点データは変更されていません。もう一度お試しください。',
+      restriction_type: 'd1_write_deadline_exceeded',
+    }),
+    { status: 503, headers: { 'Content-Type': 'application/json' } },
+  );
+}
+
+/**
  * All spots, ordered by name, as the same {name, lat, lon, town, district,
  * buraku} shape start.py's get_spots() (start.py:2347-2370) returns for
  * GET /api/spots, and the same shape sync_js_array_file() (start.py:464-500)
