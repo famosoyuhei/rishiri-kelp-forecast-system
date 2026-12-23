@@ -125,6 +125,14 @@ GET /api/validation/forecast-precip/accuracy-by-horizon/sheets
 GET /api/validation/accuracy/sheets?days=90
 ```
 
+90日分を1回で要求すると、サーバーのメモリ上限（512MB）を超えることがある。長い期間は
+`start`と`end`（YYYY-MM-DD、両端を含む。必ず両方指定）で数日ずつ取得する。適用された期間は
+応答の`range`に入る。`rishiri_sheets_sync.py`は7日ずつ取得し、集計タブも取得した行から計算する。
+
+```text
+GET /api/validation/accuracy/sheets?start=2026-07-01&end=2026-07-07
+```
+
 主なクエリ:
 
 - `days`: 取得対象日数。1〜365日。既定は90。
