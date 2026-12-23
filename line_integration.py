@@ -930,6 +930,17 @@ def _records_redis_restore() -> bool:
     return start._records_redis_restore(RECORDS_CSV)
 
 
+def _records_redis_sync() -> None:
+    """ローカルの記録CSVをRedisの最新の内容に合わせる（起動後の初回は復元）。"""
+    if _records_redis_restore():
+        return
+    try:
+        import start
+    except ImportError:
+        return
+    start._records_redis_refresh(RECORDS_CSV)
+
+
 def _records_write_blocked() -> bool:
     """Redisの記録を確認できておらず、書き込むと全記録を失うおそれがあるか。"""
     try:
@@ -980,7 +991,7 @@ class SpotDeletedError(Exception):
 
 def read_existing_record(spot_id: str, date_str: str) -> 'dict | None':
     """Return existing record row for spot+date, or None if not found."""
-    _records_redis_restore()  # デプロイ後にローカルファイルが消えていれば Redis から復元
+    _records_redis_sync()
     if not os.path.exists(RECORDS_CSV):
         return None
     try:
@@ -1024,7 +1035,7 @@ def write_line_record_detailed(spot_id: str, date_str: str, result: str,
 
 def _write_line_record_locked(spot_id: str, date_str: str, result: str,
                               stop_cause: str) -> tuple[bool, bool]:
-    _records_redis_restore()  # デプロイ後にローカルファイルが消えていれば Redis から復元
+    _records_redis_sync()
     if _records_write_blocked():
         return False, False
     now_jst = datetime.now(JST).strftime('%Y-%m-%dT%H:%M:%S+09:00')

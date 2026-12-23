@@ -82,17 +82,16 @@ def test_stored_records_survive_a_delete_that_is_about_to_be_refused(stored, nam
 
 
 def test_unreadable_store_drops_no_row(stored):
+    """The save finds SPOT marked, but cannot check whether its records are stored."""
     web_record("2026-08-01")
     stored.data[MARKS] = {SPOT: "1:x"}
     before = json.dumps(stored.data[start._RECORDS_REDIS_KEY])
-    stored.fail = lambda command: command == "GET"
-    assert web_record("2026-08-03").status_code == 200  # nothing marked is involved
-    stored.path.write_text(stored.path.read_text(encoding="utf-8") + f"{DAY},{SPOT},完全乾燥,,,,,0,\n", encoding="utf-8")
-    after = json.dumps(stored.data[start._RECORDS_REDIS_KEY])
-    assert after != before
-    assert web_record("2026-08-04").get_json()["redis_persisted"] is False
+    seen = []
+    stored.fail = lambda command: seen.append(command) or (command == "GET" and "EVAL" in seen)
+    assert web_record(DAY, SPOT).get_json()["redis_persisted"] is False
+    assert seen[seen.index("EVAL") + 1] == "GET"
     assert SPOT in stored.path.read_text(encoding="utf-8")
-    assert json.dumps(stored.data[start._RECORDS_REDIS_KEY]) == after
+    assert json.dumps(stored.data[start._RECORDS_REDIS_KEY]) == before
 
 
 @pytest.fixture
