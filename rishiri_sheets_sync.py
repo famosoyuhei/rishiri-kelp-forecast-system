@@ -17,37 +17,50 @@ Every app endpoint returns {"columns": [...], "rows": [{...}]} and needs
 no authentication. Sections are independent: a failure in one is logged,
 the rest still run, and the process exits non-zero if any section failed.
 
+The accuracy window is fetched a few days at a time, and the summary tabs
+are computed here from those same rows. Asking the app for the whole window
+at once (either the rows or its /summary endpoint, which loads the same
+rows internally) pushed the 512 MB Render instance out of memory, which is
+why the sync was paused on 2026-12-17. Do not go back to either call.
+
 Required environment variables:
   GOOGLE_SERVICE_ACCOUNT_JSON  Service-account key JSON (the spreadsheet
                                must be shared with its email as editor)
   RISHIRI_SPREADSHEET_ID       Target accuracy spreadsheet
 Optional:
   APP_BASE          App base URL (default: the Render production app)
-  DAYS              Accuracy window in days (default: 90)
+  DAYS              Accuracy window in days (default: 90, max: 365)
+  CHUNK_DAYS        Days of accuracy rows per request (default: 7)
+  CHUNK_PAUSE       Seconds to wait between those requests (default: 2)
   SYNC_NOWCAST_RAW  Set to 1 to also sync the raw 10-minute nowcast mesh
                     tab (nowcast_observation). Off by default: it grows by
                     ~24k rows/day and would hit Sheets cell limits.
 """
 
 import json
+import math
 import os
 import sys
 import time
 import urllib.request
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote
 
 APP_BASE = os.environ.get(
     'APP_BASE', 'https://rishiri-kelp-forecast-system.onrender.com'
 ).rstrip('/')
 SPREADSHEET_ID = os.environ.get('RISHIRI_SPREADSHEET_ID', '')
-DAYS = os.environ.get('DAYS', '90')
+DAYS = min(max(int(os.environ.get('DAYS', '90')), 1), 365)
+CHUNK_DAYS = max(int(os.environ.get('CHUNK_DAYS', '7')), 1)
+CHUNK_PAUSE = float(os.environ.get('CHUNK_PAUSE', '2'))
+JST = timezone(timedelta(hours=9))
 SYNC_NOWCAST_RAW = os.environ.get('SYNC_NOWCAST_RAW', '') == '1'
 SHEETS_API = 'https://sheets.googleapis.com/v4/spreadsheets'
 
+FEEDBACK_PATH = '/api/validation/accuracy/sheets'
+
 # (tab, mode, key_column, path) — mode: 'upsert' or 'rewrite'
 SECTIONS = [
-    ('raw_feedback', 'upsert', 'upsert_key',
-     '/api/validation/accuracy/sheets?days={days}'),
     ('forecast_snapshot', 'upsert', 'upsert_key',
      '/api/forecast/snapshots/sheets?max_days_ahead=6'),
     ('amedas_observation', 'upsert', 'upsert_key',
@@ -65,23 +78,20 @@ if SYNC_NOWCAST_RAW:
          '/api/observations/nowcast/sheets')
     )
 
-# summary endpoint: tables key -> sheet tab (all rewritten).
-# The endpoint returns bare row lists (no columns wrapper), so columns are
-# derived from the row keys. Only the API's own recommended_sheet_tabs are
-# synced: extra tables (by_day_days_ahead, coverage_*, reliability_*) are
+# summary tab -> columns the rows are grouped by (all tabs are rewritten).
+# Same tables as the app's /api/validation/accuracy/sheets/summary. Extra tables (by_day_days_ahead, coverage_*, reliability_*) are
 # intentionally excluded — each new tab costs ~26k cells of grid and the
 # workbook is at the Sheets 2,000,000-cell limit (seen 2026-11-18).
 SUMMARY_TABS = {
-    'by_day': 'summary_by_day',
-    'by_days_ahead': 'summary_by_days_ahead',
-    'by_area': 'summary_by_area',
-    'by_buraku': 'summary_by_buraku',
+    'summary_by_day': ['date'],
+    'summary_by_days_ahead': ['days_ahead'],
+    'summary_by_area': ['town', 'district'],
+    'summary_by_buraku': ['town', 'district', 'buraku'],
 }
-SUMMARY_PATH = '/api/validation/accuracy/sheets/summary?days={days}'
 
 
 def fetch_json(path: str) -> dict:
-    url = APP_BASE + path.format(days=DAYS)
+    url = APP_BASE + path
     last_error = None
     for attempt in range(2):
         try:
@@ -95,6 +105,94 @@ def fetch_json(path: str) -> dict:
             if attempt == 0:
                 time.sleep(5)
     raise RuntimeError(f'fetch failed for {path}: {last_error}')
+
+
+def date_chunks(today: date, days: int, size: int) -> list[tuple[date, date]]:
+    """Split [today - days, today] into inclusive ranges, newest first."""
+    oldest = today - timedelta(days=days)
+    chunks = []
+    end = today
+    while end >= oldest:
+        start = max(end - timedelta(days=size - 1), oldest)
+        chunks.append((start, end))
+        end = start - timedelta(days=1)
+    return chunks
+
+
+def fetch_feedback() -> dict:
+    """Fetch the accuracy window in small date ranges, as one payload.
+
+    Any failed range raises: a partial window would make the summary tabs
+    look complete while covering fewer days.
+    """
+    today = datetime.now(tz=JST).date()
+    columns: list[str] = []
+    parts: list[list[dict]] = []
+    for i, (start, end) in enumerate(date_chunks(today, DAYS, CHUNK_DAYS)):
+        if i:
+            time.sleep(CHUNK_PAUSE)
+        wanted = {'start': start.isoformat(), 'end': end.isoformat()}
+        # days only matters to an app version without start/end: starting
+        # from the newest range keeps even that answer small.
+        payload = fetch_json(
+            f"{FEEDBACK_PATH}?start={wanted['start']}&end={wanted['end']}"
+            f'&days={(today - start).days or 1}')
+        if payload.get('range') != wanted:
+            raise RuntimeError(
+                'the app ignored start/end; deploy the version that supports '
+                'them before running this sync')
+        columns = columns or payload.get('columns') or []
+        parts.append(payload.get('rows') or [])
+    # Oldest first, the order the single request used to return.
+    rows = [row for part in reversed(parts) for row in part]
+    print(json.dumps({'feedback_requests': len(parts), 'rows': len(rows),
+                      'largest': max(len(p) for p in parts)}))
+    return {'columns': columns, 'rows': rows}
+
+
+def _pct(rows: list[dict], col: str) -> float | None:
+    values = [row[col] for row in rows if row.get(col) is not None]
+    return round(sum(values) / len(values) * 100, 1) if values else None
+
+
+def summarize(rows: list[dict], group_cols: list[str]) -> list[dict]:
+    """Same rows as summarize() in the app's _build_accuracy_summary_tables().
+
+    tests/test_sheets_sync_chunked.py checks that the two agree.
+    """
+    groups: dict[tuple, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(tuple(row.get(c) for c in group_cols), []).append(row)
+
+    table = []
+    # Missing values sort last, as in pandas.
+    for keys in sorted(groups, key=lambda ks: [(k is None, 0 if k is None else k)
+                                               for k in ks]):
+        group = groups[keys]
+        scores = [r['forecast_score'] for r in group
+                  if r.get('forecast_score') is not None]
+        labels = [(r.get('forecast_label'), r.get('actual_label')) for r in group]
+        out = dict(zip(group_cols, keys))
+        out.update({
+            'summary_key': '|'.join('nan' if k is None else str(k) for k in keys),
+            'rows': len(group),
+            'drying_record_rows': sum(r.get('has_drying_record') is True for r in group),
+            'precip_hit_rate_pct': _pct(group, 'precip_forecast_correct'),
+            'judgment_hit_rate_pct': _pct(group, 'judgment_correct'),
+            'avg_forecast_score': (round(math.fsum(scores) / len(scores), 1)
+                                   if scores else None),
+            'false_positive_count': labels.count(('可', '不可')),
+            'false_negative_count': labels.count(('不可', '可')),
+        })
+        table.append(out)
+    return table
+
+
+def summary_payload(rows: list[dict], group_cols: list[str]) -> dict:
+    table = summarize(rows, group_cols)
+    # Alphabetical, the column order these tabs already have (the app's JSON
+    # keys arrive sorted); charts refer to columns by position.
+    return {'columns': sorted(table[0]) if table else [], 'rows': table}
 
 
 def access_token() -> str:
@@ -364,42 +462,36 @@ def main() -> int:
         return 2
     token = access_token()
     report_grid_sizes(token)
-    all_tabs = [s[0] for s in SECTIONS] + list(SUMMARY_TABS.values())
+    all_tabs = ['raw_feedback'] + [s[0] for s in SECTIONS] + list(SUMMARY_TABS)
     ensure_tabs(token, all_tabs)
     # Free reserved-but-empty grid cells before syncing, so appends in
     # this run have headroom under the workbook cell limit.
     trim_synced_tabs(token, all_tabs)
 
     failures = 0
-    for tab, mode, key_col, path in SECTIONS:
+
+    def sync(tab: str, mode: str, key_col: str | None, get_payload) -> None:
+        nonlocal failures
         try:
-            payload = fetch_json(path)
-            result = run_section(token, tab, mode, key_col, payload)
+            result = run_section(token, tab, mode, key_col, get_payload())
             print(json.dumps(result, ensure_ascii=False))
         except Exception as e:
             failures += 1
             print(f'SECTION FAILED {tab}: {e}', file=sys.stderr)
 
     try:
-        summary = fetch_json(SUMMARY_PATH)
-        tables = summary.get('tables') or {}
-        for table_key, tab in SUMMARY_TABS.items():
-            try:
-                table_rows = tables.get(table_key) or []
-                columns: list[str] = []
-                for row in table_rows:
-                    for col in row:
-                        if col not in columns:
-                            columns.append(col)
-                payload = {'columns': columns, 'rows': table_rows}
-                result = run_section(token, tab, 'rewrite', None, payload)
-                print(json.dumps(result, ensure_ascii=False))
-            except Exception as e:
-                failures += 1
-                print(f'SECTION FAILED {tab}: {e}', file=sys.stderr)
+        feedback = fetch_feedback()
     except Exception as e:
         failures += 1
-        print(f'SECTION FAILED summary: {e}', file=sys.stderr)
+        print(f'SECTION FAILED raw_feedback and summaries: {e}', file=sys.stderr)
+    else:
+        sync('raw_feedback', 'upsert', 'upsert_key', lambda: feedback)
+        for tab, group_cols in SUMMARY_TABS.items():
+            sync(tab, 'rewrite', None,
+                 lambda cols=group_cols: summary_payload(feedback['rows'], cols))
+
+    for tab, mode, key_col, path in SECTIONS:
+        sync(tab, mode, key_col, lambda p=path: fetch_json(p))
 
     trim_synced_tabs(token, all_tabs)
 

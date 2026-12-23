@@ -3928,8 +3928,13 @@ def _json_safe_value(value):
 
 
 def _load_feedback_sheet_rows(days_back: int = 90, spot_name: str | None = None,
-                              has_record: str | None = None) -> tuple[list[dict], dict]:
-    """Return feedback_log.csv as flat rows for n8n / Google Sheets ingestion."""
+                              has_record: str | None = None,
+                              start_date=None, end_date=None) -> tuple[list[dict], dict]:
+    """Return feedback_log.csv as flat rows for n8n / Google Sheets ingestion.
+
+    start_date / end_date（どちらも両端を含むdate）を両方渡すと、days_backの代わりに
+    その期間だけを返す。長い期間を小さな応答に分けて取得するために使う。
+    """
     _feedback_log_redis_restore()  # デプロイ後にローカルファイルが消えていれば Redis から復元
     if not os.path.exists(FEEDBACK_FILE):
         return [], {
@@ -3937,7 +3942,7 @@ def _load_feedback_sheet_rows(days_back: int = 90, spot_name: str | None = None,
             'note': 'feedback_log.csv not found yet',
         }
 
-    cutoff = datetime.now(tz=JST).date() - timedelta(days=days_back)
+    cutoff = start_date or (datetime.now(tz=JST).date() - timedelta(days=days_back))
 
     # 2026-09-27緊急修正: 全行読み込み→あとでdays_back分だけ絞り込む従来実装は、
     # シーズン終盤でfeedback_log.csvが数十万行規模(13.6MB超)に達した現在、
@@ -3953,6 +3958,8 @@ def _load_feedback_sheet_rows(days_back: int = 90, spot_name: str | None = None,
                 chunk[col] = None
         chunk_date = pd.to_datetime(chunk['date'], errors='coerce')
         keep = chunk_date.notna() & (chunk_date.dt.date >= cutoff)
+        if end_date is not None:
+            keep &= (chunk_date.dt.date <= end_date)
         if spot_name:
             keep &= (chunk['spot_name'] == spot_name)
         if keep.any():
@@ -4048,12 +4055,27 @@ def _load_feedback_sheet_rows(days_back: int = 90, spot_name: str | None = None,
 
 @app.route('/api/validation/accuracy/sheets')
 def get_accuracy_for_sheets():
-    """Flat forecast accuracy rows for n8n -> Google Sheets visualization."""
+    """Flat forecast accuracy rows for n8n -> Google Sheets visualization.
+
+    start / end（YYYY-MM-DD、両端を含む。必ず両方指定）を渡すと、daysの代わりに
+    その期間だけを返し、適用した期間を `range` で返す。
+    """
+    start_date = end_date = None
+    if request.args.get('start') or request.args.get('end'):
+        try:
+            start_date = datetime.strptime(request.args.get('start') or '', '%Y-%m-%d').date()
+            end_date = datetime.strptime(request.args.get('end') or '', '%Y-%m-%d').date()
+        except ValueError:
+            return jsonify({'status': 'error',
+                            'message': 'start and end must both be YYYY-MM-DD'}), 400
+        if start_date > end_date:
+            return jsonify({'status': 'error', 'message': 'start must not be after end'}), 400
     try:
         days_back = min(max(int(request.args.get('days', 90)), 1), 365)
         spot_name = request.args.get('spot') or None
         has_record = request.args.get('has_record')
-        rows, summary = _load_feedback_sheet_rows(days_back, spot_name, has_record)
+        rows, summary = _load_feedback_sheet_rows(
+            days_back, spot_name, has_record, start_date, end_date)
         return jsonify({
             'status': 'ok',
             'generated_at_jst': datetime.now(tz=JST).strftime('%Y-%m-%dT%H:%M:%S+09:00'),
@@ -4067,6 +4089,8 @@ def get_accuracy_for_sheets():
                 'actual_result', 'actual_label', 'judgment_correct',
                 'has_drying_record', 'data_source', 'recorded_at',
             ],
+            'range': ({'start': start_date.isoformat(), 'end': end_date.isoformat()}
+                      if start_date else None),
             'summary': summary,
             'rows': rows,
         })
