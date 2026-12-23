@@ -920,6 +920,11 @@ export async function archiveOverlayEntry(env, { field, raw }) {
 // without a spot. Two corrections of one record can likewise both read the
 // same correction_count. Each of these holds this lock for its duration.
 //
+// The lock is NOT what prevents orphan records: it can expire, fail to be
+// taken, or be released while Render is still saving, and Render and LINE never
+// take it. The deleted-spot mark below does that. The lock keeps correction
+// counts right and keeps two /delete calls for one spot apart.
+//
 // The TTL only matters if a holder dies: it exceeds D1_WRITE_DEADLINE_MS plus
 // D1's 30 s query limit (functions/_shared/d1.js). Requests sent directly to
 // Render do not take the lock.
@@ -968,6 +973,65 @@ export function spotBusyResponse() {
   );
 }
 
+// ── Deleted-spot marks ──
+//
+// Hash of spots deleted from D1: name -> `<ms>:<uuid>`. start.py uses the same
+// key (_DELETED_SPOTS_KEY).
+//
+//   /delete:      set the mark, THEN look for records, then delete from D1.
+//   every save:   store the record only if the spot is not marked, as one
+//                 atomic step (Pages overlay below; start.py for Render, LINE).
+//
+// Redis orders the two: a record saved before the mark is seen by /delete, a
+// record saved after it is refused. No timing, lock or lost connection can
+// leave a record without a spot.
+//
+// A mark outlives its /delete (that is its purpose) and is removed when the
+// spot is added again. If a /delete neither finished nor cleaned up, the mark
+// is stale; reconcileDeletedMark() removes it once no D1 write can be pending.
+const DELETED_SPOTS_KEY = 'spots:d1_deleted';
+const MARK_SETTLED_MS = SPOT_LOCK_TTL_SECONDS * 1000;
+const CLEAR_MARK_LUA = "if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then return redis.call('HDEL', KEYS[1], ARGV[1]) end return 0";
+const SAVE_OVERLAY_LUA = "if redis.call('HEXISTS', KEYS[2], ARGV[4]) == 1 then return 0 end "
+  + "redis.call('HSET', KEYS[1], ARGV[1], ARGV[2]) redis.call('EXPIRE', KEYS[1], ARGV[3]) return 1";
+
+/** Marks the spot and returns the mark. Throws, leaving no mark if possible. */
+export async function markSpotDeleted(env, name) {
+  const mark = `${Date.now()}:${crypto.randomUUID()}`;
+  try {
+    await upstashPipeline(env, [['HSET', DELETED_SPOTS_KEY, name, mark]]);
+  } catch (err) {
+    await clearDeletedMark(env, name, mark).catch(() => {});
+    throw err;
+  }
+  return mark;
+}
+
+export async function readDeletedMark(env, name) {
+  const [mark] = await upstashPipeline(env, [['HGET', DELETED_SPOTS_KEY, name]]);
+  return mark;
+}
+
+/** Removes exactly this mark; a newer one set by another /delete stays. */
+export async function clearDeletedMark(env, name, mark) {
+  await upstashPipeline(env, [['EVAL', CLEAR_MARK_LUA, '1', DELETED_SPOTS_KEY, name, mark]]);
+}
+
+/**
+ * For a spot whose record was refused although D1 listed it. Returns
+ * 'none' (not marked), 'busy' (a /delete may still be running), 'deleted', or
+ * 'cleared' (the mark was stale and is gone). `spotExists` must query D1 anew:
+ * its answer counts only because the mark is already old when it is asked.
+ */
+export async function reconcileDeletedMark(env, name, spotExists) {
+  const mark = await readDeletedMark(env, name);
+  if (!mark) return 'none';
+  if (!(Date.now() - parseInt(mark, 10) > MARK_SETTLED_MS)) return 'busy';
+  if (!(await spotExists())) return 'deleted';
+  await clearDeletedMark(env, name, mark);
+  return 'cleared';
+}
+
 export function overlayConfigured(env) {
   return upstashConfigured(env);
 }
@@ -988,10 +1052,11 @@ export async function overlayContainsSpot(env, name) {
 }
 
 async function overlaySetField(env, name, date, row) {
-  await upstashPipeline(env, [
-    ['HSET', RECORDS_FALLBACK_OVERLAY_KEY, overlayFieldKey(name, date), JSON.stringify(row)],
-    ['EXPIRE', RECORDS_FALLBACK_OVERLAY_KEY, String(RECORDS_FALLBACK_OVERLAY_TTL_SECONDS)],
-  ]);
+  const [saved] = await upstashPipeline(env, [[
+    'EVAL', SAVE_OVERLAY_LUA, '2', RECORDS_FALLBACK_OVERLAY_KEY, DELETED_SPOTS_KEY,
+    overlayFieldKey(name, date), JSON.stringify(row), String(RECORDS_FALLBACK_OVERLAY_TTL_SECONDS), name,
+  ]]);
+  return Number(saved) === 1;
 }
 
 /**
@@ -1070,7 +1135,7 @@ export async function upsertRecordAndPersist(env, { name, date, result, stop_cau
     message = `記録が追加されました: ${name} (${date}) - ${result}`;
   }
 
-  await overlaySetField(env, name, date, row);
+  if (!(await overlaySetField(env, name, date, row))) return { refused: true };
 
   return { message, redisPersisted: true };
 }

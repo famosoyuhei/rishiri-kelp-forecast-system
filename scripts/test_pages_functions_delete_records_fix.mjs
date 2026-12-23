@@ -66,6 +66,7 @@
 //
 // Run: node scripts/test_pages_functions_delete_records_fix.mjs
 
+import { deletedMarkCommand } from './fake_deleted_marks.mjs';
 import assert from 'node:assert/strict';
 import { onRequest as deleteOnRequest } from '../functions/delete.js';
 
@@ -399,6 +400,8 @@ function mockUpstash({ recordsResult, lineResult = null, omitRecordsResultField 
       const body = JSON.parse(init.body);
       // The per-spot lock: always free here.
       if (body[0][0] === 'SET' && body[0][1].startsWith('lock:spot:')) return { ok: true, json: async () => ([{ result: 'OK' }]) };
+      const markReply = deletedMarkCommand(body[0], new Map(), new Map());
+      if (markReply !== undefined) return { ok: true, json: async () => ([{ result: markReply }]) };
       if (body[0][0] === 'EVAL') return { ok: true, json: async () => ([{ result: 1 }]) };
       if (body.length === 1 && body[0][0] === 'HGETALL' && body[0][1] === 'hoshiba_records:d1_fallback_overlay') {
         return { ok: true, json: async () => ([{ result: [] }]) };

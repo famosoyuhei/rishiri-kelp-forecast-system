@@ -87,11 +87,15 @@ def test_redis_blob_decode_falls_back_to_input_for_legacy_uncompressed_values():
 # _records_redis_save / _records_redis_restore
 # ---------------------------------------------------------------------------
 
+def _redis_down(blob, names):
+    raise ConnectionError("simulated Upstash failure")
+
+
 def test_records_redis_save_writes_csv_string_with_long_ttl(monkeypatch):
     calls = []
     monkeypatch.setattr(
-        start, "_obs_redis_set",
-        lambda key, data, ttl=None: calls.append((key, data, ttl)) or True,
+        start, "_upstash_command",
+        lambda command: calls.append(command) or [],
     )
     df = start.pd.DataFrame([{"date": "2026-07-01", "name": "H_1631_1434", "result": "完全乾燥"}])
 
@@ -99,8 +103,10 @@ def test_records_redis_save_writes_csv_string_with_long_ttl(monkeypatch):
 
     assert ok is True
     assert len(calls) == 1
-    key, data, ttl = calls[0]
+    _eval, _script, _numkeys, key, _marks, data, ttl, *names = calls[0]
+    ttl = int(ttl)
     assert key == start._RECORDS_REDIS_KEY
+    assert names == ["H_1631_1434"]
     # 2026-09-10: gzip+base64で圧縮して送るため、生データではなくデコードして確認する
     assert "H_1631_1434" in start._redis_blob_decode(data)
     assert ttl == start._RECORDS_REDIS_TTL
@@ -108,7 +114,7 @@ def test_records_redis_save_writes_csv_string_with_long_ttl(monkeypatch):
 
 
 def test_records_redis_save_returns_false_and_logs_on_redis_failure(monkeypatch):
-    monkeypatch.setattr(start, "_obs_redis_set", lambda key, data, ttl=None: False)
+    monkeypatch.setattr(start, "_records_set_unless_deleted", _redis_down)
     df = start.pd.DataFrame([{"date": "2026-07-01", "name": "H_1631_1434", "result": "完全乾燥"}])
 
     ok = start._records_redis_save(df)

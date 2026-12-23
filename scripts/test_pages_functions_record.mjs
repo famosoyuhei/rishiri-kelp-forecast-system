@@ -18,6 +18,7 @@
 //      critically, the record must actually end up persisted, not merely
 //      "not rejected": test_4 decodes the real gzip+base64 blob the fix
 //      sends to Upstash and confirms the new row is really there).
+import { deletedMarkCommand } from './fake_deleted_marks.mjs';
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
 
@@ -119,6 +120,7 @@ function makeMockFetch({ initialRecordsCsv, renderHandler }) {
   const store = { get: () => raw, set: (v) => { raw = v; } };
   const overlay = new Map(); // field ("${name}|${date}") -> JSON string value
   const pipelineCalls = [];
+  const marks = new Map();
   const fn = async (url, init) => {
     const u = String(url);
     if (u.includes('/get/hoshiba_records%3Acsv')) {
@@ -129,6 +131,8 @@ function makeMockFetch({ initialRecordsCsv, renderHandler }) {
       pipelineCalls.push(body);
       const results = body.map((cmd) => {
         const [name, key, ...rest] = cmd;
+        const markReply = deletedMarkCommand(cmd, marks, overlay);
+        if (markReply !== undefined) return { result: markReply };
         if (name === 'SET' && key === 'hoshiba_records:csv') {
           store.set(rest[0]);
           return { result: 'OK' };

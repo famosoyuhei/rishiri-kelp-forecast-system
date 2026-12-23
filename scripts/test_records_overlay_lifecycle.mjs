@@ -6,6 +6,7 @@
 // Everything runs through the real route handlers against one stateful fake
 // of Upstash + Render. The fake's EVAL reproduces the semantics of the two Lua
 // scripts in functions/_shared/redis.js (archive entry, release lock).
+import { deletedMarkCommand } from './fake_deleted_marks.mjs';
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
 import { onRequest as recordPost } from '../functions/record.js';
@@ -28,10 +29,12 @@ const nowJst = () => `${new Date(Date.now() + 9 * 36e5).toISOString().slice(0, 1
 function world({ d1 = [], csv = [] } = {}) {
   const w = {
     d1: new Set(d1), csv: new Set(csv), render: new Map(), hashes: { [OVERLAY]: new Map(), [ARCHIVE]: new Map() },
-    locks: new Map(), persisted: true, hashDown: false, hangKey: null, beforeInsert: null,
+    marks: new Map(), locks: new Map(), persisted: true, hashDown: false, hangKey: null, beforeInsert: null,
   };
   const reply = (body, status = 200) => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status });
   const redis = ([op, ...a]) => {
+    const markReply = deletedMarkCommand([op, ...a], w.marks, w.hashes[OVERLAY]);
+    if (markReply !== undefined) return markReply;
     if (op === 'SET' && a.includes('NX')) {
       if (w.locks.has(a[0])) return null;
       w.locks.set(a[0], a[1]);
@@ -79,7 +82,8 @@ function world({ d1 = [], csv = [] } = {}) {
     }
     if (u.pathname === '/record') {
       const b = JSON.parse(typeof init.body === 'string' ? init.body : new TextDecoder().decode(init.body));
-      if (!w.csv.has(b.name)) return reply({ status: 'error', message: `干場 '${b.name}' は存在しません。先に干場を登録してください。` }, 400);
+      if (w.onRenderRecord) await w.onRenderRecord();
+      if (!w.csv.has(b.name) || w.marks.has(b.name)) return reply({ status: 'error', message: `干場 '${b.name}' は存在しません。先に干場を登録してください。` }, 400);
       const key = `${b.name}|${b.date}`;
       const old = w.render.get(key);
       w.render.set(key, {
@@ -358,6 +362,85 @@ await check('upstash_outage_does_not_stop_normal_recording', async (use) => {
   w.hashDown = true;
   assert.equal((await record(w, 'H_B', '半乾燥')).status, 200);
   assert.equal((await post(w, deleteSpot, '/delete', { name: 'H_B' })).status, 500, 'but deleting stays blocked');
+});
+
+// ── Deleted-spot marks: no orphan record even when the lock does not help ──
+const spotAndRecord = (w, name) => [
+  w.d1.has(name), w.render.has(field(name)) || w.hashes[OVERLAY].has(field(name)),
+];
+const lockSet = (init) => typeof init.body === 'string' && init.body.includes('"SET","lock:spot:');
+
+for (const csv of [[], ['H_C']]) {
+  await check(`one_failed_lock_request_cannot_leave_an_orphan_record (${csv.length ? 'Render' : 'overlay'})`, async (use) => {
+    const w = use(world({ d1: ['H_C'], csv }));
+    w.csvKeyFollowsRender = true;
+    let deletion;
+    w.onUpstash = async (_u, init) => {
+      if (!deletion && lockSet(init)) {
+        deletion = post(w, deleteSpot, '/delete', { name: 'H_C' });
+        throw new Error('transient');
+      }
+      if (deletion) await new Promise((res) => { setTimeout(res, 3); });
+    };
+    // Slow enough for /delete to have looked for records and found none.
+    w.onRenderRecord = () => new Promise((res) => { setTimeout(res, 15); });
+    await record(w, 'H_C', '完全乾燥');
+    await deletion;
+    const [spot, rec] = spotAndRecord(w, 'H_C');
+    assert.ok(spot || !rec, 'a record was left without its spot');
+  });
+}
+
+await check('render_save_arriving_after_the_delete_is_refused', async (use) => {
+  const w = use(world({ d1: ['H_C'], csv: ['H_C'] }));
+  assert.equal((await post(w, deleteSpot, '/delete', { name: 'H_C' })).status, 207);
+  const late = await w.fetch('http://render.test/record', { method: 'POST', body: JSON.stringify({ name: 'H_C', date: DAY, result: '完全乾燥' }) });
+  assert.equal(late.status, 400);
+  assert.deepEqual(spotAndRecord(w, 'H_C'), [false, false]);
+});
+
+await check('record_saved_between_check_and_mark_blocks_the_delete_and_leaves_no_mark', async (use) => {
+  const w = use(world({ d1: ['H_C'], csv: ['H_C'] }));
+  w.csvKeyFollowsRender = true;
+  w.onUpstash = async (_u, init) => {
+    if (typeof init.body === 'string' && init.body.includes('"HSET","spots:d1_deleted"')) {
+      w.render.set(field('H_C'), { name: 'H_C', date: DAY, result: '完全乾燥' });
+    }
+  };
+  assert.equal((await post(w, deleteSpot, '/delete', { name: 'H_C' })).status, 403);
+  assert.deepEqual([...spotAndRecord(w, 'H_C'), w.marks.size], [true, true, 0]);
+});
+
+await check('spot_added_again_accepts_records', async (use) => {
+  const w = use(world());
+  const add = async () => (await (await post(w, addSpot, '/add', { lat: 45.2, lon: 141.2 })).json()).spot?.name;
+  const name = await add();
+  assert.equal((await post(w, deleteSpot, '/delete', { name })).status, 207);
+  assert.equal(w.marks.size, 1);
+  assert.equal(await add(), name);
+  assert.equal(w.marks.size, 0);
+  assert.equal((await record(w, name, '完全乾燥')).status, 200);
+});
+
+await check('stale_mark_is_removed_only_once_no_delete_can_be_pending', async (use) => {
+  const w = use(world({ d1: ['H_C'], csv: ['H_C'] }));
+  w.marks.set('H_C', `${Date.now()}:x`);
+  assert.equal((await record(w, 'H_C', '完全乾燥')).status, 409);
+  w.marks.set('H_C', `${Date.now() - 121_000}:x`);
+  assert.equal((await record(w, 'H_C', '完全乾燥')).status, 200);
+  assert.deepEqual([w.marks.size, w.render.size, w.hashes[OVERLAY].size], [0, 1, 0]);
+});
+
+await check('delete_with_unknown_d1_outcome_keeps_the_mark', async (use) => {
+  const w = use(world({ d1: ['H_C'], csv: ['H_C'] }));
+  const { prepare } = w.env.SPOTS_DB;
+  w.env.SPOTS_DB.prepare = (sql) => {
+    const s = prepare(sql);
+    if (sql.startsWith('DELETE')) s.run = async () => { throw new Error('connection lost'); };
+    return s;
+  };
+  assert.equal((await post(w, deleteSpot, '/delete', { name: 'H_C' })).status, 500);
+  assert.equal(w.marks.size, 1);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

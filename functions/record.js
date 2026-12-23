@@ -58,7 +58,7 @@
 // scripts/test_pages_functions_record_overlay.mjs for the reproductions.
 import { proxyToRender } from './_shared/proxy.js';
 import { spotsD1Enabled, spotsD1Misconfigured, getSpotByName } from './_shared/d1.js';
-import { upsertRecordAndPersist, acquireSpotLock, spotBusyResponse, VALID_RESULTS, VALID_STOP_CAUSES, VALID_CORRECTION_REASONS } from './_shared/redis.js';
+import { upsertRecordAndPersist, acquireSpotLock, spotBusyResponse, reconcileDeletedMark, VALID_RESULTS, VALID_STOP_CAUSES, VALID_CORRECTION_REASONS } from './_shared/redis.js';
 import { mergeOverlayRecord } from './_shared/records_overlay.js';
 
 // Python's default repr() of a list of str -- single-quoted, comma-space
@@ -124,8 +124,8 @@ export async function onRequest({ request, env }) {
   try {
     lock = await acquireSpotLock(env, name);
   } catch (err) {
-    // Without Upstash, recording through Render must keep working. This stays
-    // safe because /delete refuses to run when it cannot take the lock.
+    // Without Upstash, recording through Render must keep working. The lock
+    // only protects correction counts; see "Deleted-spot marks" in redis.js.
     console.log(`[record] continuing without the spot lock: ${err}`);
     return saveRecord(env, data, forwardRequest);
   }
@@ -168,7 +168,8 @@ async function saveRecord(env, data, forwardRequest) {
     }
   }
 
-  const renderResponse = await proxyToRender(forwardRequest, env, '/record');
+  const retryRequest = forwardRequest.clone();
+  let renderResponse = await proxyToRender(forwardRequest, env, '/record');
 
   if (renderResponse.status !== 400 || typeof name !== 'string' || !name) {
     return renderResponse;
@@ -180,15 +181,27 @@ async function saveRecord(env, data, forwardRequest) {
   // a genuinely different 400 (e.g. a bad `result` value Render itself
   // rejected) is passed through to the caller unchanged instead of being
   // silently reinterpreted as the stale-CSV case.
-  let renderBody;
+  const spotMissingMessage = `干場 '${name}' は存在しません。先に干場を登録してください。`;
+  const saysSpotMissing = async (response) => {
+    try {
+      return response.status === 400 && (await response.clone().json()).message === spotMissingMessage;
+    } catch (_err) {
+      return false;
+    }
+  };
+  if (!(await saysSpotMissing(renderResponse))) return renderResponse;
+
+  // Render gives the same answer when the spot carries a deleted-spot mark.
   try {
-    renderBody = await renderResponse.clone().json();
-  } catch (_err) {
-    return renderResponse;
-  }
-  const staleCsvMessage = `干場 '${name}' は存在しません。先に干場を登録してください。`;
-  if (!renderBody || renderBody.message !== staleCsvMessage) {
-    return renderResponse;
+    const state = await reconcileDeletedMark(env, name, () => getSpotByName(env, name));
+    if (state === 'busy') return spotBusyResponse();
+    if (state === 'deleted') return renderResponse;
+    if (state === 'cleared') {
+      renderResponse = await proxyToRender(retryRequest, env, '/record');
+      if (!(await saysSpotMissing(renderResponse))) return renderResponse;
+    }
+  } catch (err) {
+    return json({ status: 'error', message: `地点の状態を確認できませんでした: ${err}` }, 500);
   }
 
   // Render never reached its own VALID_* checks for this request (they run
@@ -207,9 +220,10 @@ async function saveRecord(env, data, forwardRequest) {
   }
 
   try {
-    const { message, redisPersisted } = await upsertRecordAndPersist(env, {
+    const { message, redisPersisted, refused } = await upsertRecordAndPersist(env, {
       name, date, result, stop_cause, did_dry, collection_time, correction_reason,
     });
+    if (refused) return spotBusyResponse(); // a /delete started just now
     return json({ status: 'success', message, redis_persisted: redisPersisted }, 200);
   } catch (err) {
     return json({ status: 'error', message: String(err) }, 500);

@@ -51,7 +51,7 @@
 import { proxyToRender } from './_shared/proxy.js';
 import { spotsD1Enabled, spotsD1Misconfigured, spotsD1WritesEnabled, getSpotByName, deleteSpotByName, d1WriteDeadlineResponse } from './_shared/d1.js';
 import { PROTECTED_SPOT_NAMES } from './_shared/spots.js';
-import { isSpotLineSubscribed, recordsCsvTextOrThrow, recordsCsvContainsSpot, overlayContainsSpot, acquireSpotLock, spotBusyResponse } from './_shared/redis.js';
+import { isSpotLineSubscribed, recordsCsvTextOrThrow, recordsCsvContainsSpot, overlayContainsSpot, acquireSpotLock, spotBusyResponse, markSpotDeleted, clearDeletedMark } from './_shared/redis.js';
 
 const PROTECTED_SPOT_DESCRIPTIONS = {
   A_1783_1383: 'アメダス沓形（公式観測点）',
@@ -62,6 +62,7 @@ const PROTECTED_SPOT_DESCRIPTIONS = {
 export async function onRequest({ request, env }) {
   const startedAtMs = Date.now();
   let lock = null;
+  let undoMark = null;
   if (request.method !== 'POST') {
     return proxyToRender(request, env, '/delete');
   }
@@ -168,8 +169,7 @@ export async function onRequest({ request, env }) {
     // (see that file's 2026-12-26 header comment). Checking the CSV alone
     // would let a spot with only an overlay record be deleted despite
     // having a record -- overlayContainsSpot() closes that gap.
-    const recordsCsv = await recordsCsvTextOrThrow(env);
-    if (recordsCsvContainsSpot(recordsCsv, name) || (await overlayContainsSpot(env, name))) {
+    if (await hasRecords(env, name)) {
       blockReasons.push('乾燥記録がある');
     }
 
@@ -181,18 +181,14 @@ export async function onRequest({ request, env }) {
       blockReasons.push('LINE通知に登録しているユーザーがいる');
     }
 
-    if (blockReasons.length > 0) {
-      const reasonText = '・' + blockReasons.join('\n・');
-      return json(
-        {
-          status: 'error',
-          message: `この干場は削除できません。\n\n理由：\n${reasonText}`,
-          restriction_type: 'blocked',
-          block_reasons: blockReasons,
-        },
-        403,
-      );
-    }
+    if (blockReasons.length > 0) return blockedResponse(blockReasons);
+
+    // From here on no record can be saved for this spot, by Pages, Render or
+    // LINE, so "no records" stays true until the DELETE. The check above only
+    // keeps spots that have records from being marked at all.
+    const mark = await markSpotDeleted(env, name);
+    undoMark = () => clearDeletedMark(env, name, mark);
+    if (await hasRecords(env, name)) return blockedResponse(['乾燥記録がある']);
 
     // edit_locks (制限4) intentionally not replicated -- see file header.
 
@@ -200,6 +196,9 @@ export async function onRequest({ request, env }) {
     const tooLate = d1WriteDeadlineResponse(startedAtMs);
     if (tooLate) return tooLate;
 
+    // The mark stays from here on, whatever happens: the DELETE may take
+    // effect even if we never hear back.
+    undoMark = null;
     let deleted;
     try {
       deleted = await deleteSpotByName(env, name);
@@ -225,8 +224,28 @@ export async function onRequest({ request, env }) {
   } catch (err) {
     return json({ status: 'error', message: String(err) }, 500);
   } finally {
+    if (undoMark) {
+      await undoMark().catch((err) => console.log(`[delete] a stale deleted-spot mark remains: ${err}`));
+    }
     if (lock) await lock.release();
   }
+}
+
+async function hasRecords(env, name) {
+  return recordsCsvContainsSpot(await recordsCsvTextOrThrow(env), name) || overlayContainsSpot(env, name);
+}
+
+function blockedResponse(blockReasons) {
+  const reasonText = '・' + blockReasons.join('\n・');
+  return json(
+    {
+      status: 'error',
+      message: `この干場は削除できません。\n\n理由：\n${reasonText}`,
+      restriction_type: 'blocked',
+      block_reasons: blockReasons,
+    },
+    403,
+  );
 }
 
 function json(body, status) {

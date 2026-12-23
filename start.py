@@ -6,6 +6,7 @@ Version: 2.6.0
 import os
 import sys
 import io
+import csv
 import math
 import functools
 import gzip
@@ -3194,6 +3195,17 @@ def add_spot():
         if name in df["name"].values:
             return jsonify({"status": "error", "message": "同じ座標の干場が既に存在します"})
 
+        # 以前にD1で削除された地点なら印を外す。残っていると記録が拒否され続ける。
+        if os.environ.get('UPSTASH_REDIS_REST_URL', '').strip():
+            try:
+                _upstash_command(['HDEL', _DELETED_SPOTS_KEY, name])
+            except Exception as e:
+                app.logger.error('[add_spot] cannot clear the deleted mark of %s: %s', name, e)
+                return jsonify({
+                    "status": "error",
+                    "message": "データベースに接続できないため、今は干場を追加できません。少し待ってからもう一度お試しください。",
+                }), 503
+
         # Add new spot
         df = pd.concat([df, new_row], ignore_index=True)
         df.to_csv(CSV_FILE, index=False, encoding="utf-8")
@@ -3393,6 +3405,50 @@ def _redis_blob_decode(raw: str) -> str:
         return raw
 
 
+# D1で削除された地点の印（値は「ミリ秒:ID」）。Cloudflare側の/deleteが、記録の有無を
+# 確認する前に付ける（functions/_shared/redis.js の DELETED_SPOTS_KEY と同じキー）。
+_DELETED_SPOTS_KEY = 'spots:d1_deleted'
+
+# 「印がなければ保存」を1回の不可分な操作で行う。先に確認して後で保存すると、その間に
+# 地点が削除されて、地点のない記録が残る。
+_SAVE_RECORDS_LUA = (
+    "local gone = {} "
+    "for i = 3, #ARGV do "
+    "if redis.call('HEXISTS', KEYS[2], ARGV[i]) == 1 then gone[#gone + 1] = ARGV[i] end end "
+    "if #gone == 0 then redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2]) end "
+    "return gone"
+)
+
+# 直前の保存で、地点が削除済みのため保存されなかった干場名。_records_lock の中で参照する。
+_records_refused_spots = set()
+
+
+def _upstash_command(command: list, timeout: int = 5):
+    """Upstashへコマンドを1つ送り、結果を返す。失敗時は例外を投げる。"""
+    rest_url = os.environ.get('UPSTASH_REDIS_REST_URL', '').strip().rstrip('/')
+    token    = os.environ.get('UPSTASH_REDIS_REST_TOKEN', '')
+    if not rest_url or not token:
+        raise RuntimeError('Upstash is not configured')
+    resp = requests.post(
+        f'{rest_url}/pipeline',
+        headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+        json=[command],
+        timeout=timeout,
+    )
+    item = resp.json()[0]
+    if 'result' not in item:
+        raise RuntimeError(f"Upstash {command[0]} failed: {item.get('error')}")
+    return item['result']
+
+
+def _records_set_unless_deleted(blob: str, names: list) -> list:
+    """削除済みの印が names に1つもなければ保存する。印のある名前を返す（空なら保存済み）。"""
+    return _upstash_command([
+        'EVAL', _SAVE_RECORDS_LUA, '2', _RECORDS_REDIS_KEY, _DELETED_SPOTS_KEY,
+        json.dumps(blob), str(_RECORDS_REDIS_TTL), *names,
+    ])
+
+
 def _records_redis_save(df) -> bool:
     """hoshiba_records DataFrame を CSV 文字列として Redis に永続保存する。
 
@@ -3408,22 +3464,72 @@ def _records_redis_save(df) -> bool:
     再試行を追加し、呼び出し元（add_record）が戻り値を確認してレスポンスに
     含めるようにする。
     """
-    csv_str = df.to_csv(index=False)
-    blob = _redis_blob_encode(csv_str)
-    last_error = None
-    for attempt in range(2):
+    return _records_redis_save_csv(df.to_csv(index=False), RECORD_FILE)
+
+
+def _records_redis_save_csv(csv_str: str, path: str) -> bool:
+    with _records_lock:
+        return _records_redis_save_csv_locked(csv_str, path)
+
+
+def _records_redis_save_csv_locked(csv_str: str, path: str) -> bool:
+    """記録CSV全体をRedisへ保存する（Web・LINE共通）。
+
+    D1で削除された地点の行は保存せず、path のローカルCSVからも除く（残すと、次の
+    別地点の保存で一緒にRedisへ入ってしまう）。除いた干場名は _records_refused_spots に入る。
+    """
+    global _records_refused_spots
+    _records_refused_spots = set()
+    rows = list(csv.DictReader(io.StringIO(csv_str)))
+    names = {r['name'] for r in rows if r.get('name')}
+    failures, last_error = 0, None
+    while failures < 2:
         try:
-            ok = _obs_redis_set(_RECORDS_REDIS_KEY, blob, ttl=_RECORDS_REDIS_TTL)
-            if ok:
+            marked = set(_records_set_unless_deleted(_redis_blob_encode(csv_str), sorted(names)))
+            if not marked:
                 return True
-            last_error = 'Redis SET returned False'
+            # 記録がすでにRedisにある地点は削除されない（/deleteが記録を見つけて印を外す）。
+            # その途中に当たっただけなので、保存済みの記録を捨てないこと。
+            stored = {r['name'] for r in csv.DictReader(io.StringIO(_stored_records_csv()))}
+            names -= marked
+            gone = marked - stored
+            if gone:
+                for r in rows:
+                    if r['name'] in gone:
+                        app.logger.error('[records_redis] dropped a record of a deleted spot: %s', dict(r))
+                rows = [r for r in rows if r['name'] not in gone]
+                csv_str = _drop_spots_from_csv(csv_str, gone)
+                with open(path, 'w', encoding='utf-8', newline='') as f:
+                    f.write(csv_str)
+                _records_refused_spots |= gone
         except Exception as e:
             last_error = str(e)
-        if attempt == 0:
-            import time as _time
-            _time.sleep(0.5)
+            failures += 1
+            if failures == 1:
+                import time as _time
+                _time.sleep(0.5)
     app.logger.error('[records_redis] save failed after retry — record may be lost on next deploy: %s', last_error)
     return False
+
+
+def _stored_records_csv() -> str:
+    """Redisにある記録CSV。まだなければヘッダーだけ。読めなければ例外を投げる。"""
+    raw = _upstash_command(['GET', _RECORDS_REDIS_KEY])
+    if raw is None:
+        return ','.join(RECORD_COLUMNS)
+    csv_str = _redis_blob_decode(json.loads(raw))
+    if not _looks_like_records_csv(csv_str):
+        raise RuntimeError('stored records are unreadable')
+    return csv_str
+
+
+def _drop_spots_from_csv(csv_str: str, names: set) -> str:
+    reader = csv.DictReader(io.StringIO(csv_str))
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=reader.fieldnames, lineterminator='\n')
+    writer.writeheader()
+    writer.writerows(r for r in reader if r['name'] not in names)
+    return out.getvalue()
 
 
 _records_restore_attempted = False
@@ -4399,6 +4505,13 @@ def add_record():
         # 推測せず直接確認できるようにする — 過去に「ローカル読み取りが成功した
         # からRedisも成功したはず」という誤認で記録を失った事故の再発防止）。
         redis_persisted = _records_redis_save(df)
+        if name in _records_refused_spots:
+            # 文言は上の「存在しない干場」と同じにする。functions/record.js がこれを見て
+            # D1を確認し直す。
+            return jsonify({
+                "status": "error",
+                "message": f"干場 '{name}' は存在しません。先に干場を登録してください。"
+            }), 400
         if not redis_persisted:
             app.logger.error(
                 '[add_record] Redis persistence failed for %s (%s) — local-only, at risk on next deploy',

@@ -16,6 +16,7 @@
 // functions/_shared/redis.js, which now writes to a separate overlay HASH
 // key instead -- see that file's 2026-12-26 header comment for the full
 // design rationale).
+import { deletedMarkCommand } from './fake_deleted_marks.mjs';
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
 
@@ -73,6 +74,7 @@ function csvFromRawResult(raw) {
 function makeSharedUpstashMock(initialCsv) {
   const csvStore = { value: rawResultFromCsv(initialCsv) };
   const overlay = new Map();
+  const marks = new Map();
   const fn = async (url, init) => {
     const u = String(url);
     if (u.includes(`/get/${encodeURIComponent(RECORDS_CSV_KEY)}`)) {
@@ -82,6 +84,8 @@ function makeSharedUpstashMock(initialCsv) {
       const body = JSON.parse(init.body);
       const results = body.map((cmd) => {
         const [name, key, ...rest] = cmd;
+        const markReply = deletedMarkCommand(cmd, marks, overlay);
+        if (markReply !== undefined) return { result: markReply };
         if (name === 'SET' && key === RECORDS_CSV_KEY) {
           csvStore.value = rest[0];
           return { result: 'OK' };

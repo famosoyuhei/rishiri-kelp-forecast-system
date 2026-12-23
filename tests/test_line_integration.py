@@ -2407,14 +2407,18 @@ def test_record_confirm_no_warning_without_existing(tmp_sub_file, tmp_path, monk
 # cross-import pattern this file already uses for get_enhanced_forecasts_for_line.
 # ---------------------------------------------------------------------------
 
+def _redis_down(blob, names):
+    raise ConnectionError("simulated Upstash failure")
+
+
 def test_write_line_record_saves_to_redis(tmp_path, monkeypatch):
     import start
 
     monkeypatch.setattr(li, "RECORDS_CSV", str(tmp_path / "records.csv"))
     redis_writes = []
     monkeypatch.setattr(
-        start, "_obs_redis_set",
-        lambda key, data, ttl=None: redis_writes.append((key, data, ttl)) or True,
+        start, "_records_set_unless_deleted",
+        lambda blob, names: redis_writes.append((blob, names)) or [],
     )
     monkeypatch.setattr(start, "_obs_redis_get", lambda key: None)  # local file exists -> restore is a no-op anyway
 
@@ -2422,13 +2426,12 @@ def test_write_line_record_saves_to_redis(tmp_path, monkeypatch):
 
     assert ok is True
     assert len(redis_writes) == 1
-    key, data, ttl = redis_writes[0]
-    assert key == start._RECORDS_REDIS_KEY
+    data, names = redis_writes[0]
+    assert names == ["H_1631_1434"]
     csv_str = start._redis_blob_decode(data)
     assert csv_str != data  # same compressed format as start.py
     assert "H_1631_1434" in csv_str
     assert "2026-08-05" in csv_str
-    assert ttl == start._RECORDS_REDIS_TTL
 
 
 def test_write_line_record_still_succeeds_when_redis_save_fails(tmp_path, monkeypatch):
@@ -2436,7 +2439,7 @@ def test_write_line_record_still_succeeds_when_redis_save_fails(tmp_path, monkey
     import start
 
     monkeypatch.setattr(li, "RECORDS_CSV", str(tmp_path / "records.csv"))
-    monkeypatch.setattr(start, "_obs_redis_set", lambda key, data, ttl=None: False)
+    monkeypatch.setattr(start, "_records_set_unless_deleted", _redis_down)
     monkeypatch.setattr(start, "_obs_redis_get", lambda key: None)
 
     ok = li.write_line_record("H_1631_1434", "2026-08-05", "完全乾燥")
@@ -2455,7 +2458,7 @@ def test_write_line_record_detailed_reports_redis_failure_separately(tmp_path, m
     import start
 
     monkeypatch.setattr(li, "RECORDS_CSV", str(tmp_path / "records.csv"))
-    monkeypatch.setattr(start, "_obs_redis_set", lambda key, data, ttl=None: False)
+    monkeypatch.setattr(start, "_records_set_unless_deleted", _redis_down)
     monkeypatch.setattr(start, "_obs_redis_get", lambda key: None)
     monkeypatch.setattr(li.time, "sleep", lambda s: None)
 
@@ -2474,11 +2477,13 @@ def test_write_line_record_detailed_retries_once_before_giving_up(tmp_path, monk
 
     calls = []
 
-    def flaky_set(key, data, ttl=None):
+    def flaky_set(blob, names):
         calls.append(1)
-        return len(calls) >= 2  # fails first attempt, succeeds on retry
+        if len(calls) < 2:  # fails first attempt, succeeds on retry
+            raise ConnectionError("simulated Upstash failure")
+        return []
 
-    monkeypatch.setattr(start, "_obs_redis_set", flaky_set)
+    monkeypatch.setattr(start, "_records_set_unless_deleted", flaky_set)
 
     local_ok, redis_persisted = li.write_line_record_detailed("H_1631_1434", "2026-08-05", "完全乾燥")
 
@@ -2495,7 +2500,7 @@ def test_record_confirm_warns_user_when_redis_persistence_fails(tmp_sub_file, tm
     monkeypatch.setattr(li, "RECORDS_CSV", str(tmp_path / "records.csv"))
     monkeypatch.setattr(li, "find_spot_by_id",
                         lambda sid: {"name": sid, "lat": 45.1, "lon": 141.1})
-    monkeypatch.setattr(start, "_obs_redis_set", lambda key, data, ttl=None: False)
+    monkeypatch.setattr(start, "_records_set_unless_deleted", _redis_down)
     monkeypatch.setattr(start, "_obs_redis_get", lambda key: None)
     monkeypatch.setattr(li.time, "sleep", lambda s: None)
 

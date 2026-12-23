@@ -37,6 +37,7 @@
 //   Render and Workers with two different naming rules, which is worse).
 import { proxyToRender } from './_shared/proxy.js';
 import { spotsD1Enabled, spotsD1Misconfigured, spotsD1WritesEnabled, getSpotByName, insertSpot, d1WriteDeadlineResponse } from './_shared/d1.js';
+import { clearDeletedMark, overlayConfigured, readDeletedMark } from './_shared/redis.js';
 import { generateSpotName, validateTerrainForSpot, sanitizeCsvField } from './_shared/spots.js';
 
 export async function onRequest({ request, env }) {
@@ -132,11 +133,20 @@ export async function onRequest({ request, env }) {
       );
     }
 
+    // A spot deleted earlier still carries its mark, which makes every record
+    // for it be refused. Read before the insert so that only that old mark is
+    // removed, never one set by a /delete running after it.
+    const oldMark = overlayConfigured(env) ? await readDeletedMark(env, name) : null;
+
     // Must stay immediately before the write: see D1_WRITE_DEADLINE_MS.
     const tooLate = d1WriteDeadlineResponse(startedAtMs);
     if (tooLate) return tooLate;
 
     await insertSpot(env, { name, lat, lon, town, district, buraku });
+    if (oldMark) {
+      // On failure the next /record through Pages removes it.
+      await clearDeletedMark(env, name, oldMark).catch((err) => console.log(`[add] stale deleted-spot mark remains: ${err}`));
+    }
 
     // sync_all_files_from_csv()'s KML/JS regeneration (start.py:503-529) has
     // no D1-mode equivalent in this slice -- see the PR body's "KML/sync"
