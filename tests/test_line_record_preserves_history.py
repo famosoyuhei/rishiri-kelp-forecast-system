@@ -57,6 +57,9 @@ def redis(tmp_path, monkeypatch):
     fake = FakeRedis()
 
     class Response:
+        status_code = 200
+        text = ""
+
         def __init__(self, body):
             self.body = body
 
@@ -178,3 +181,93 @@ def test_simultaneous_line_and_web_records_are_all_kept(redis):
     for j in jobs:
         j.join()
     assert len(redis.rows()) == 30
+
+
+# ---------------------------------------------------------------------------
+# /delete: "has records" must not be answered from the stale git copy
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def delete(redis, monkeypatch):
+    synced = []
+    monkeypatch.setattr(start, "sync_all_files_from_csv",
+                        lambda: synced.append(1) or {"kml": True, "js": True})
+    monkeypatch.setattr(li, "SUBSCRIPTIONS_FILE", str(redis.path.parent / "subs.json"))
+
+    def call(name):
+        resp = start.app.test_client().post("/delete", json={"name": name})
+        still_there = name in open(start.CSV_FILE, encoding="utf-8").read()
+        assert bool(synced) is not still_there
+        return resp.status_code, resp.get_json(), still_there
+    return call
+
+
+@pytest.mark.parametrize("break_redis", ["read_fails", "corrupt_value"])
+def test_delete_spot_refused_while_records_cannot_be_checked(redis, delete, break_redis):
+    """SPOT has a record only in Redis; the git copy knows nothing about it."""
+    good = json.dumps(start._redis_blob_encode(HEADER + f"2026-07-01,{SPOT},完全乾燥,,True,,,0,\n"))
+    redis.data[start._RECORDS_REDIS_KEY] = good
+    if break_redis == "read_fails":
+        redis.fail = lambda command: True
+    else:
+        redis.data[start._RECORDS_REDIS_KEY] = json.dumps("broken")
+
+    status, body, still_there = delete(SPOT)
+    assert (status, body["restriction_type"], still_there) == (503, "records_unavailable", True)
+
+    # once Redis is readable again, the real reason is reported
+    redis.fail = lambda command: False
+    redis.data[start._RECORDS_REDIS_KEY] = good
+    status, body, still_there = delete(SPOT)
+    assert (status, body["block_reasons"], still_there) == (403, ["乾燥記録がある"], True)
+
+
+def test_delete_spot_without_records_still_works(redis, delete):
+    redis.data[start._RECORDS_REDIS_KEY] = json.dumps(start._redis_blob_encode(HISTORY))
+    status, _, still_there = delete(SPOT)
+    assert (status, still_there) == (200, False)
+
+
+def _subs(**sub):
+    return json.dumps({"user:U1": {"notify_enabled": True, **sub}})
+
+
+@pytest.mark.parametrize("failure", ["read_fails", "not_an_object", "bad_entry"])
+def test_delete_spot_refused_while_line_registrations_cannot_be_checked(redis, delete, failure):
+    store(redis, HISTORY)
+    start._records_redis_restore()  # records were read fine; only the LINE lookup fails
+    good = _subs(spots=[], spot_nicknames={"浜": SPOT})
+    redis.data["line_subscriptions"] = good
+    if failure == "read_fails":
+        redis.fail = lambda command: True
+    elif failure == "not_an_object":
+        redis.data["line_subscriptions"] = json.dumps(["broken"])
+    else:
+        redis.data["line_subscriptions"] = json.dumps({"user:U1": "broken"})
+
+    status, body, still_there = delete(SPOT)
+    assert (status, body["restriction_type"], still_there) == (503, "line_subscriptions_unavailable", True)
+
+    redis.fail = lambda command: False
+    redis.data["line_subscriptions"] = good
+    status, body, still_there = delete(SPOT)
+    assert (status, body["block_reasons"], still_there) == (403, ["LINE通知に登録しているユーザーがいる"], True)
+
+
+def test_delete_spot_reports_records_even_if_line_lookup_fails(redis, delete):
+    store(redis, HEADER + f"2026-07-01,{SPOT},完全乾燥,,True,,,0,\n")
+    start._records_redis_restore()
+    redis.fail = lambda command: True
+    status, body, still_there = delete(SPOT)
+    assert (status, body["block_reasons"], still_there) == (403, ["乾燥記録がある"], True)
+
+
+def test_delete_spot_ignores_other_and_disabled_registrations(redis, delete):
+    store(redis, HISTORY)
+    redis.data["line_subscriptions"] = json.dumps({
+        "user:U1": {"notify_enabled": True, "spots": ["H_1631_1434"], "spot_nicknames": None},
+        "user:U2": {"notify_enabled": False, "spots": [SPOT]},
+        "user:U3": None,
+    })
+    status, _, still_there = delete(SPOT)
+    assert (status, still_there) == (200, False)

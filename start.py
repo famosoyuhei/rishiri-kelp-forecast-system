@@ -3268,6 +3268,14 @@ def delete_spot():
         # 2026-08-04: RECORD_FILEを直接読むとRedis復元前のデプロイ直後に
         # 空扱いになりうるため、_load_records()経由に統一。
         records_df = _load_records()
+        if _records_restore_blocked:
+            # Redisの記録を確認できず、手元にはgit同梱の古いCSVしかない。
+            # 「記録なし」と誤判定して削除しないよう、確認できるまで断る。
+            return jsonify({
+                "status": "error",
+                "message": "この干場に乾燥記録があるか確認できないため、今は削除できません。少し待ってからもう一度お試しください。",
+                "restriction_type": "records_unavailable",
+            }), 503
         if not records_df.empty and name in records_df["name"].values:
             block_reasons.append("乾燥記録がある")
 
@@ -3275,19 +3283,25 @@ def delete_spot():
 
         # 制限3: LINE通知登録チェック（v2.6.5以降、通知はLINEに一本化）
         try:
-            from line_integration import load_subscriptions
-            subs = load_subscriptions()
-            for _sub_key, sub in subs.items():
-                if not sub.get('notify_enabled'):
+            from line_integration import load_subscriptions_strict
+            for sub in load_subscriptions_strict().values():
+                if not sub or not sub.get('notify_enabled'):
                     continue
-                registered = sub.get('spots', [])
-                nicknames = sub.get('spot_nicknames', {})
+                registered = sub.get('spots') or []
+                nicknames = sub.get('spot_nicknames') or {}
                 if name in registered or name in nicknames.values():
                     block_reasons.append("LINE通知に登録しているユーザーがいる")
                     break
-        except Exception:
-            # LINE連携未設定・Upstash接続失敗時は安全側に倒してスキップ
-            pass
+        except Exception as e:
+            # 登録者の有無を確認できないときは「登録者なし」とみなさず断る
+            # （LINE連携未設定なら例外にならず、登録者なしとして進む）
+            app.logger.error('[delete_spot] cannot check LINE registrations: %s', e)
+            if not block_reasons:
+                return jsonify({
+                    "status": "error",
+                    "message": "LINE通知の登録者がいるか確認できないため、今は削除できません。少し待ってからもう一度お試しください。",
+                    "restriction_type": "line_subscriptions_unavailable",
+                }), 503
 
         if block_reasons:
             reason_text = "・" + "\n・".join(block_reasons)
