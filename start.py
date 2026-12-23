@@ -3378,6 +3378,27 @@ def _redis_blob_decode(raw: str) -> str:
         return raw
 
 
+# 復元状態は start.py と line_integration.py で共有する（同じファイル・同じキーを
+# 扱うため、フラグを別々に持つと後から復元した側がローカルだけの新しい記録を消す）。
+_records_restore_attempted = False
+# True の間は Redis へ保存しない: 復元に失敗した＝ローカルが最新とは限らず、
+# 保存すると Redis 上の（復旧できるかもしれない）値を上書きしてしまうため。
+_records_save_blocked = False
+# 片方のスレッドが復元中に、もう片方が復元前の古いファイルを読み書きするのを防ぐ。
+_records_restore_lock = threading.Lock()
+
+
+def _is_valid_records_csv(csv_str) -> bool:
+    """hoshiba_records.csv として妥当なヘッダーを持つ文字列かを判定する。
+
+    旧3カラム形式（date,name,result のみ）も有効。後続カラムは任意。
+    """
+    if not isinstance(csv_str, str):
+        return False
+    header = csv_str.split('\n', 1)[0].rstrip('\r').split(',')
+    return header[:3] == RECORD_COLUMNS[:3] and set(header) <= set(RECORD_COLUMNS)
+
+
 def _records_redis_save(df) -> bool:
     """hoshiba_records DataFrame を CSV 文字列として Redis に永続保存する。
 
@@ -3393,7 +3414,18 @@ def _records_redis_save(df) -> bool:
     再試行を追加し、呼び出し元（add_record）が戻り値を確認してレスポンスに
     含めるようにする。
     """
-    csv_str = df.to_csv(index=False)
+    return _records_redis_save_csv(df.to_csv(index=False))
+
+
+def _records_redis_save_csv(csv_str: str) -> bool:
+    """記録CSV文字列を圧縮して Redis に保存する（Web・LINE 共通の唯一の保存経路）。"""
+    if _records_save_blocked:
+        app.logger.error('[records_redis] save skipped: restore from Redis failed in this process; '
+                         'Redis value left untouched for manual recovery')
+        return False
+    if not _is_valid_records_csv(csv_str):
+        app.logger.error('[records_redis] save skipped: local data is not a valid records CSV')
+        return False
     blob = _redis_blob_encode(csv_str)
     last_error = None
     for attempt in range(2):
@@ -3411,10 +3443,7 @@ def _records_redis_save(df) -> bool:
     return False
 
 
-_records_restore_attempted = False
-
-
-def _records_redis_restore() -> bool:
+def _records_redis_restore(path: str | None = None) -> bool:
     """Redis から hoshiba_records.csv をローカルに復元する。
 
     2026-08-08修正: 以前は os.path.exists(RECORD_FILE) でスキップ判定していたが、
@@ -3426,24 +3455,37 @@ def _records_redis_restore() -> bool:
     プロセス単位の実行済みフラグに置き換え、Redisにデータがあれば
     ローカルファイルの内容に関わらず必ず1回は上書き復元する。
     _load_records() の先頭で呼ぶことでデプロイ後の記録消失を防ぐ。
+
+    2026-12-23修正: line_integration.py もこの関数を呼ぶ（以前の独自実装は
+    gzip+base64値をデコードせずCSVに書き、全記録を消していた）。Redisの値が
+    記録CSVとして読めない場合はローカルを上書きせず、このプロセスでの
+    Redis保存も止める（fail-closed）。
     Returns True if restored from Redis, False otherwise.
     """
-    global _records_restore_attempted
-    if _records_restore_attempted:
-        return False
-    _records_restore_attempted = True
-    raw = _obs_redis_get(_RECORDS_REDIS_KEY)
-    if not raw or not isinstance(raw, str):
-        return False
-    csv_str = _redis_blob_decode(raw)
-    try:
-        with open(RECORD_FILE, 'w', encoding='utf-8') as f:
-            f.write(csv_str)
-        app.logger.info('[records_redis] restored hoshiba_records.csv from Redis (%d chars)', len(csv_str))
-        return True
-    except Exception as e:
-        app.logger.error('[records_redis] restore error: %s', e)
-        return False
+    global _records_restore_attempted, _records_save_blocked
+    with _records_restore_lock:
+        if _records_restore_attempted:
+            return False
+        _records_restore_attempted = True
+        _records_save_blocked = False
+        raw = _obs_redis_get(_RECORDS_REDIS_KEY)
+        if raw is None:
+            return False
+        csv_str = _redis_blob_decode(raw)
+        if not _is_valid_records_csv(csv_str):
+            _records_save_blocked = True
+            app.logger.error('[records_redis] value in Redis is not a valid records CSV — '
+                             'local file kept, Redis saves disabled for this process')
+            return False
+        try:
+            with open(path or RECORD_FILE, 'w', encoding='utf-8', newline='') as f:
+                f.write(csv_str)
+            app.logger.info('[records_redis] restored hoshiba_records.csv from Redis (%d chars)', len(csv_str))
+            return True
+        except Exception as e:
+            _records_save_blocked = True
+            app.logger.error('[records_redis] restore error — Redis saves disabled for this process: %s', e)
+            return False
 
 def merge_records_with_spots(records_df, spots_df):
     """

@@ -841,9 +841,6 @@ def _parse_date_for_record(arg: str) -> 'str | None | str':
     return date_str
 
 
-_records_restore_attempted = False
-
-
 def _records_redis_restore() -> bool:
     """Redis から hoshiba_records.csv をローカルに復元する（start.pyと同一キーを共有）。
 
@@ -862,26 +859,17 @@ def _records_redis_restore() -> bool:
     （gitチェックアウト時点の古い内容で存在するだけ）、Redisの最新データが
     永久に読み込まれない事故が発生した（start.py側と同じ根本原因）。
     プロセス単位の実行済みフラグに置き換える。
+
+    2026-12-23緊急修正: start.py が2026-09-10から値をgzip+base64で保存している
+    のに、ここでは生の値をそのままCSVに書いていたため、全記録が消えていた。
+    独自実装をやめて start.py の復元処理に委譲する。実行済みフラグも共有され、
+    Web側で復元済みならLINE側の初回復元がローカルだけの新しい記録を消さない。
     """
-    global _records_restore_attempted
-    if _records_restore_attempted:
-        return False
-    _records_restore_attempted = True
     try:
-        from start import _obs_redis_get, _RECORDS_REDIS_KEY
+        import start
     except ImportError:
         return False
-    csv_str = _obs_redis_get(_RECORDS_REDIS_KEY)
-    if not csv_str or not isinstance(csv_str, str):
-        return False
-    try:
-        with open(RECORDS_CSV, 'w', encoding='utf-8', newline='') as f:
-            f.write(csv_str)
-        logger.info('restored hoshiba_records.csv from Redis (%d chars)', len(csv_str))
-        return True
-    except Exception as e:
-        logger.error('records restore error: %s', e)
-        return False
+    return start._records_redis_restore(RECORDS_CSV)
 
 
 def _records_redis_save_from_file() -> bool:
@@ -889,12 +877,12 @@ def _records_redis_save_from_file() -> bool:
 
     2026-08-06追加: 呼び出し元（write_line_record）が戻り値を確認せず
     「ローカル書き込み成功＝保存できた」と誤認し、実際にはこのRedis保存が
-    失敗していた記録を再デプロイで失う事故が発生した。start.py の
-    _records_redis_save() と同じ再試行を追加し、呼び出し元にも戻り値を
+    失敗していた記録を再デプロイで失う事故が発生した。呼び出し元に戻り値を
     伝播させ、失敗時はLINEのメッセージ上でユーザーに警告する。
+    2026-12-23: 圧縮・再試行・fail-closed判定は start.py の共通処理に委譲。
     """
     try:
-        from start import _obs_redis_set, _RECORDS_REDIS_KEY, _RECORDS_REDIS_TTL
+        import start
     except ImportError:
         return False
     try:
@@ -903,21 +891,7 @@ def _records_redis_save_from_file() -> bool:
     except Exception as e:
         logger.error('records save error (read local file): %s', e)
         return False
-
-    last_error = None
-    for attempt in range(2):
-        try:
-            ok = _obs_redis_set(_RECORDS_REDIS_KEY, csv_str, ttl=_RECORDS_REDIS_TTL)
-            if ok:
-                return True
-            last_error = 'Redis SET returned False'
-        except Exception as e:
-            last_error = str(e)
-        if attempt == 0:
-            import time as _time
-            _time.sleep(0.5)
-    logger.error('records Redis save failed after retry — record may be lost on next deploy: %s', last_error)
-    return False
+    return start._records_redis_save_csv(csv_str)
 
 
 def read_existing_record(spot_id: str, date_str: str) -> 'dict | None':

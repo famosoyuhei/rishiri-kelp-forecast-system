@@ -32,12 +32,14 @@ import line_integration as li
 
 
 @pytest.fixture(autouse=True)
-def _reset_records_restore_latch():
+def _reset_records_restore_latch(monkeypatch):
     """_records_redis_restore() only fires once per process (see 2026-08-08
     fix); reset the latch before each test so tests that exercise the
-    restore path don't depend on execution order."""
-    li._records_restore_attempted = False
-    yield
+    restore path don't depend on execution order. The latch lives in start.py
+    and is shared by the Web and LINE paths (2026-12-23 fix)."""
+    import start
+    monkeypatch.setattr(start, "_records_restore_attempted", False)
+    monkeypatch.setattr(start, "_records_save_blocked", False)
 
 
 # ---------------------------------------------------------------------------
@@ -2413,8 +2415,9 @@ def test_write_line_record_saves_to_redis(tmp_path, monkeypatch):
     assert len(redis_writes) == 1
     key, data, ttl = redis_writes[0]
     assert key == start._RECORDS_REDIS_KEY
-    assert "H_1631_1434" in data
-    assert "2026-08-05" in data
+    csv_str = start._redis_blob_decode(data)  # same gzip+base64 format as start.py
+    assert "H_1631_1434" in csv_str
+    assert "2026-08-05" in csv_str
     assert ttl == start._RECORDS_REDIS_TTL
 
 
