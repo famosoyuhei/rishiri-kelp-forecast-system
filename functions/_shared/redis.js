@@ -110,17 +110,47 @@ async function upstashGetRaw(env, key, { timeoutMs } = {}) {
  * (2026-12-21, 再々レビュー修正2) Further hardened per follow-up instruction:
  * - A registrant VALUE that is not an object at all (a bare string, number,
  *   or array) now THROWS instead of being silently `continue`'d past.
- *   `sub === null || sub === undefined` is still tolerated as a benign
- *   "no entry" (note `typeof null === 'object'` in JS, so the old
- *   `!sub || typeof sub !== 'object'` combination happened to catch null
- *   via the `!sub` half -- but an array is both truthy AND
- *   `typeof [] === 'object'`, so it used to slip through to the
- *   `notify_enabled` check entirely unflagged; it is now explicitly
- *   rejected alongside strings/numbers).
  * - Each ELEMENT of `sub.spots` (not just the array itself) must be a
  *   string, or this throws.
  * - Each VALUE of `sub.spot_nicknames` (not just the object itself) must be
  *   a string, or this throws.
+ *
+ * (2026-12-23, 再確認対応) Two further gaps closed:
+ * - `sub === null`/`undefined` is NO LONGER tolerated as a benign "no
+ *   entry". Checked directly against the real writer code
+ *   (line_integration.py): every registrant entry is created by
+ *   upsert_subscription() (line_integration.py:274-292), which always
+ *   builds a full dict (`source_id`, `source_type`, `spots: []`,
+ *   `areas: []`, `notify_enabled: True`, timestamps) on first write and
+ *   only ever `.update()`s it afterwards -- no code path in
+ *   line_integration.py ever assigns `None`/`null` to an entry, and there
+ *   is no "unsubscribe"/delete-entry function at all (disabling just sets
+ *   `notify_enabled: False` via upsert_subscription, keeping the dict).
+ *   So a `null` registrant is not a shape this system's own writers ever
+ *   produce. It is also not a shape Render's own reference read handles
+ *   gracefully: start.py's delete_spot() (start.py:3279-3280) does
+ *   `sub.get('notify_enabled')` with NO null-guard at all, so a `null`
+ *   entry there would raise `AttributeError`, caught by the surrounding
+ *   bare `except Exception: pass` (start.py:3287-3289) -- which silently
+ *   disables the WHOLE LINE-subscription check for every registrant on
+ *   that delete request, not just a "skip this one corrupted entry"
+ *   outcome. Since `null` is illegitimate on both sides and the closest
+ *   thing to a "spec" for it (Render's behavior) is itself a known
+ *   fail-open bug this file's design intentionally diverges from (see
+ *   this function's main docstring above), a `null`/`undefined` registrant
+ *   now throws here, the same as any other wrong-shaped value.
+ * - The `spots`/`spot_nicknames` element-type checks used to run AFTER
+ *   `if (!sub.notify_enabled) continue;`, so a DISABLED (or never-enabled,
+ *   i.e. `notify_enabled` missing) registrant's corrupted inner data was
+ *   silently skipped rather than rejected -- the data was validated only
+ *   for registrants that happened to also be enabled. These checks now run
+ *   unconditionally for every well-formed registrant object. The
+ *   notify_enabled gate itself is UNCHANGED in effect: a disabled
+ *   registrant still never blocks a delete (start.py:3280's own
+ *   `if not sub.get('notify_enabled'): continue` has the identical
+ *   semantics) -- what changed is only that corrupted data no longer slips
+ *   through unflagged just because the registrant that held it happened to
+ *   be disabled.
  */
 export async function isSpotLineSubscribed(env, name) {
   if (!upstashConfigured(env)) return false;
@@ -138,12 +168,13 @@ export async function isSpotLineSubscribed(env, name) {
   }
 
   for (const sub of Object.values(subs)) {
-    // A benign "no entry" -- tolerated, same as before.
-    if (sub === null || sub === undefined) continue;
-    if (typeof sub !== 'object' || Array.isArray(sub)) {
-      throw new Error(`line_subscriptions registrant value is not an object (got ${Array.isArray(sub) ? 'array' : typeof sub})`);
+    if (sub === null || sub === undefined || typeof sub !== 'object' || Array.isArray(sub)) {
+      throw new Error(
+        `line_subscriptions registrant value is not an object (got ${
+          sub === null ? 'null' : sub === undefined ? 'undefined' : Array.isArray(sub) ? 'array' : typeof sub
+        })`,
+      );
     }
-    if (!sub.notify_enabled) continue;
     if (sub.spots !== undefined && sub.spots !== null && !Array.isArray(sub.spots)) {
       throw new Error(`line_subscriptions entry's "spots" field is not an array (got ${typeof sub.spots})`);
     }
@@ -168,6 +199,11 @@ export async function isSpotLineSubscribed(env, name) {
         }
       }
     }
+    // Disabled/never-enabled registrants never block a delete (unchanged
+    // spec, start.py:3280) -- but this decision is made only AFTER the
+    // type checks above have already run, so corrupted data on a disabled
+    // registrant is still rejected instead of silently skipped.
+    if (!sub.notify_enabled) continue;
     const registered = Array.isArray(sub.spots) ? sub.spots : [];
     const nicknames = sub.spot_nicknames && typeof sub.spot_nicknames === 'object'
       ? Object.values(sub.spot_nicknames)
@@ -334,6 +370,12 @@ const RECORDS_NAME_COLUMN_INDEX = 1;
  * unterminated quoted field) now propagates as a thrown error from this
  * function too, since parseCsvRows() itself throws on those cases.
  *
+ * 2026-12-23 fix (N1): a data row whose "name" column is not EMPTY but is
+ * WHITESPACE-ONLY (e.g. `"   "`) used to pass this check, since the
+ * previous version only tested `=== ''`. A real `H_xxxx_xxxx`/`A_.../
+ * R_...` spot name is never whitespace, so this is just as corrupted as an
+ * empty name and is now rejected the same way (`.trim() === ''`).
+ *
  * 2026-12-22 fix (embedded-newline bug): previously this function split
  * `text` into "lines" with `text.split(/\r\n|\n/)` BEFORE parsing each line
  * -- which incorrectly treated a literal newline INSIDE a quoted field
@@ -361,8 +403,8 @@ function validateLegacyRecordsCsv(text) {
     if (fields.length !== RECORD_COLUMNS.length) {
       throw new Error(`records CSV row ${i} has ${fields.length} fields, expected ${RECORD_COLUMNS.length}`);
     }
-    if (fields[RECORDS_NAME_COLUMN_INDEX] === '') {
-      throw new Error(`records CSV row ${i} has an empty spot name (column ${RECORDS_NAME_COLUMN_INDEX})`);
+    if (fields[RECORDS_NAME_COLUMN_INDEX].trim() === '') {
+      throw new Error(`records CSV row ${i} has an empty or whitespace-only spot name (column ${RECORDS_NAME_COLUMN_INDEX})`);
     }
   }
   return text;
@@ -602,6 +644,22 @@ function parseCsvRows(text) {
     if (ch === '"' && field === '') {
       inQuotes = true;
       continue;
+    }
+    if (ch === '"') {
+      // 2026-12-23 fix (N1): a bare, unescaped double-quote appearing
+      // anywhere in a field OTHER than its very first character (e.g.
+      // `B"X`) is malformed RFC4180 -- a field that legitimately contains a
+      // quote must be fully quoted from its first character (`"B""X"`),
+      // with the inner quote doubled, exactly as pandas' to_csv() always
+      // writes it. The PREVIOUS version had no check here at all: this
+      // branch simply fell through to the final `field += ch` below and
+      // silently kept the stray quote as a literal character, which let a
+      // corrupted/truncated-quoting row through unflagged instead of being
+      // rejected the same way the already-handled malformed-quoting shapes
+      // (stray char after a closing quote, unterminated quote) are.
+      throw new Error(
+        `records CSV row has a stray double-quote in the middle of an unquoted field (got ${JSON.stringify(field)} before it)`,
+      );
     }
     if (ch === ',') {
       endField();

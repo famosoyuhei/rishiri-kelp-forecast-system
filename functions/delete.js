@@ -94,6 +94,19 @@ export async function onRequest({ request, env }) {
       return json({ status: 'error', message: '干場名が指定されていません' }, 400);
     }
 
+    // 2026-12-23 (推奨修正5): `!name` alone only rejects falsy values
+    // (undefined/null/''/0/false/NaN) -- a truthy NON-STRING body.name
+    // (a number, an object, an array, a boolean) used to sail straight
+    // through to PROTECTED_SPOT_NAMES.includes(name) (always false for a
+    // non-string) and then into getSpotByName()/recordsCsvContainsSpot(),
+    // which both ultimately compare it against string spot names. No real
+    // spot name is ever anything but a string, so this is rejected here
+    // with the same 400 shape as the empty-name case, rather than being
+    // let through to fail confusingly (or not at all) several calls later.
+    if (typeof name !== 'string') {
+      return json({ status: 'error', message: '干場名の形式が不正です' }, 400);
+    }
+
     if (PROTECTED_SPOT_NAMES.includes(name)) {
       return json(
         {

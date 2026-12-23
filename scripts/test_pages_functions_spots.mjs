@@ -437,6 +437,27 @@ async function run() {
     },
   );
 
+  // ── 2026-12-23 (推奨修正5) required test: a truthy but NON-STRING
+  //    `name` (a number here; `!name` alone does not reject it, since a
+  //    non-zero number is truthy) must be rejected with 400, not reach
+  //    PROTECTED_SPOT_NAMES.includes()/getSpotByName()/recordsCsvContainsSpot(),
+  //    none of which are meaningful against a non-string value. ──
+  {
+    const fakeD1 = makeFakeD1(initialSpots);
+    const env = { SPOTS_D1_ENABLED: 'true', SPOTS_D1_WRITES_ENABLED: 'true', SPOTS_DB: fakeD1 };
+    const request = new Request('https://example.pages.dev/delete', {
+      method: 'POST',
+      body: JSON.stringify({ name: 1631 }),
+    });
+    const response = await deleteOnRequest({ request, env });
+    const body = await response.json();
+    check('delete.js rejects a non-string "name" (a number) with 400 rather than reaching the spot/records/LINE checks', () => {
+      assert.equal(response.status, 400);
+      assert.equal(body.status, 'error');
+      assert.equal(fakeD1._rows.size, initialSpots.length, 'no spot must have been touched');
+    });
+  }
+
   console.log(`\n${passed} passed, ${failures} failed`);
   if (failures > 0) {
     process.exit(1);
