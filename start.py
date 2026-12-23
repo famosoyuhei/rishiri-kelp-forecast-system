@@ -6,6 +6,8 @@ Version: 2.6.0
 import os
 import sys
 import io
+import csv
+import functools
 import math
 import gzip
 import base64
@@ -3384,8 +3386,20 @@ _records_restore_attempted = False
 # True の間は Redis へ保存しない: 復元に失敗した＝ローカルが最新とは限らず、
 # 保存すると Redis 上の（復旧できるかもしれない）値を上書きしてしまうため。
 _records_save_blocked = False
-# 片方のスレッドが復元中に、もう片方が復元前の古いファイルを読み書きするのを防ぐ。
-_records_restore_lock = threading.Lock()
+# Redisに接続できず復元が保留中なら、その開始時刻（JST文字列, recorded_atと同形式）。
+_records_restore_pending_since = None
+# 復元と「読み込み→追記→保存」が別スレッドで交錯すると、復元前の古い内容を
+# Redisに保存しうるため、記録の更新処理全体でもこのロックを保持する（再入可能）。
+_records_restore_lock = threading.RLock()
+
+
+def _with_records_lock(fn):
+    """記録CSVの読み込み→更新→保存を、復元処理と排他にするデコレータ。"""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _records_restore_lock:
+            return fn(*args, **kwargs)
+    return wrapper
 
 
 def _is_valid_records_csv(csv_str) -> bool:
@@ -3443,6 +3457,44 @@ def _records_redis_save_csv(csv_str: str) -> bool:
     return False
 
 
+def _records_redis_fetch(attempts: int) -> tuple[bool, object]:
+    """記録の値を Redis から読む。戻り値は (読み取りが確定したか, 値)。
+
+    _obs_redis_get() は「キーなし」と「通信失敗」をどちらも None で返すため、
+    None のときは EXISTS で本当にキーがないことを確かめる。
+    """
+    import time as _time
+    for attempt in range(attempts):
+        if attempt:
+            _time.sleep(0.5)
+        raw = _obs_redis_get(_RECORDS_REDIS_KEY)
+        if raw is not None:
+            return True, raw
+        if _obs_redis_confirm_missing(_RECORDS_REDIS_KEY):
+            return True, None
+    return False, None
+
+
+def _merge_pending_local_records(csv_str: str, path: str, since: str) -> str | None:
+    """復元の保留中にローカルへ書かれた記録を、Redisの内容に重ねたCSVを返す。
+
+    同じ日付・干場はローカル（新しい方）を優先する。重ねる行がなければ None。
+    """
+    if not os.path.exists(path):
+        return None
+    with open(path, 'r', encoding='utf-8', newline='') as f:
+        pending = [row for row in csv.DictReader(f) if (row.get('recorded_at') or '') >= since]
+    if not pending:
+        return None
+    rows = {(row['date'], row['name']): row for row in csv.DictReader(io.StringIO(csv_str))}
+    rows.update({(row['date'], row['name']): row for row in pending})
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=RECORD_COLUMNS, restval='', extrasaction='ignore', lineterminator='\n')
+    writer.writeheader()
+    writer.writerows(rows.values())
+    return out.getvalue()
+
+
 def _records_redis_restore(path: str | None = None) -> bool:
     """Redis から hoshiba_records.csv をローカルに復元する。
 
@@ -3460,15 +3512,27 @@ def _records_redis_restore(path: str | None = None) -> bool:
     gzip+base64値をデコードせずCSVに書き、全記録を消していた）。Redisの値が
     記録CSVとして読めない場合はローカルを上書きせず、このプロセスでの
     Redis保存も止める（fail-closed）。
+    Redisに接続できない場合も保存を止めるが、こちらは次の呼び出しで復元を
+    再試行し、その間にローカルへ書かれた記録を取り込んでから保存を再開する。
     Returns True if restored from Redis, False otherwise.
     """
-    global _records_restore_attempted, _records_save_blocked
+    global _records_restore_attempted, _records_save_blocked, _records_restore_pending_since
+    path = path or RECORD_FILE
     with _records_restore_lock:
         if _records_restore_attempted:
             return False
+        # 障害が続く間は呼び出しごとの待ち時間を抑えるため、再試行は初回だけ行う
+        known, raw = _records_redis_fetch(attempts=2 if _records_restore_pending_since is None else 1)
+        if not known:
+            _records_save_blocked = True
+            if _records_restore_pending_since is None:
+                _records_restore_pending_since = datetime.now(tz=JST).strftime('%Y-%m-%dT%H:%M:%S+09:00')
+            app.logger.error('[records_redis] cannot read Redis — saves paused, restore will be retried '
+                             '(pending since %s)', _records_restore_pending_since)
+            return False
+        pending_since, _records_restore_pending_since = _records_restore_pending_since, None
         _records_restore_attempted = True
         _records_save_blocked = False
-        raw = _obs_redis_get(_RECORDS_REDIS_KEY)
         if raw is None:
             return False
         csv_str = _redis_blob_decode(raw)
@@ -3478,8 +3542,11 @@ def _records_redis_restore(path: str | None = None) -> bool:
                              'local file kept, Redis saves disabled for this process')
             return False
         try:
-            with open(path or RECORD_FILE, 'w', encoding='utf-8', newline='') as f:
-                f.write(csv_str)
+            merged = _merge_pending_local_records(csv_str, path, pending_since) if pending_since else None
+            with open(path, 'w', encoding='utf-8', newline='') as f:
+                f.write(merged or csv_str)
+            if merged:
+                _records_redis_save_csv(merged)
             app.logger.info('[records_redis] restored hoshiba_records.csv from Redis (%d chars)', len(csv_str))
             return True
         except Exception as e:
@@ -4277,6 +4344,7 @@ def _load_records():
     return df
 
 @app.route('/record', methods=['POST'])
+@_with_records_lock
 def add_record():
     """記録を追加または更新（v2.6.0: 9カラム拡張版）"""
     try:
@@ -4433,6 +4501,7 @@ def _check_admin_secret():
 
 @app.route('/record/<name>/<date>', methods=['DELETE'])
 @limiter.limit("10 per hour")
+@_with_records_lock
 def delete_record(name, date):
     """誤登録された記録を削除する（管理者専用、LINE_ADMIN_NOTIFY_SECRETで保護）。"""
     auth_error = _check_admin_secret()
@@ -4736,6 +4805,27 @@ def _obs_redis_get(key: str):
         return json.loads(result) if result else None
     except Exception:
         return None
+
+
+def _obs_redis_confirm_missing(key: str) -> bool:
+    """キーが存在しないと確認できたときだけ True（通信失敗・応答異常は False）。
+
+    Redis未設定（ローカル開発など）は、守るべき値がないので True。
+    """
+    rest_url = os.environ.get('UPSTASH_REDIS_REST_URL', '').strip().rstrip('/')
+    token    = os.environ.get('UPSTASH_REDIS_REST_TOKEN', '')
+    if not rest_url or not token:
+        return True
+    try:
+        resp = requests.post(
+            f'{rest_url}/pipeline',
+            headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+            json=[['EXISTS', key]],
+            timeout=3,
+        )
+        return resp.status_code == 200 and resp.json()[0].get('result') == 0
+    except Exception:
+        return False
 
 
 def _obs_redis_set(key: str, data, ttl: int = _OBS_KEY_TTL) -> bool:

@@ -931,6 +931,18 @@ def write_line_record_detailed(spot_id: str, date_str: str, result: str,
     なかった。この関数は両方の成否を返すので、呼び出し元（確認フロー）が
     Redis保存失敗時にユーザーへ警告できるようにする。
     """
+    try:
+        import start
+    except ImportError:
+        return _write_line_record_locked(spot_id, date_str, result, stop_cause)
+    # 復元と交錯して古い内容を保存しないよう、読み込みから保存まで排他にする
+    with start._records_restore_lock:
+        return _write_line_record_locked(spot_id, date_str, result, stop_cause)
+
+
+def _write_line_record_locked(spot_id: str, date_str: str, result: str,
+                              stop_cause: str) -> tuple[bool, bool]:
+    """write_line_record_detailed() の本体。直接呼ばないこと。"""
     _records_redis_restore()  # デプロイ後にローカルファイルが消えていれば Redis から復元
     now_jst = datetime.now(JST).strftime('%Y-%m-%dT%H:%M:%S+09:00')
     did_dry = '1' if result in ('完全乾燥', '概ね乾燥') else '0'

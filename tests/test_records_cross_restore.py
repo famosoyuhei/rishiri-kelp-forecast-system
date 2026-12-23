@@ -69,6 +69,7 @@ def records(tmp_path, monkeypatch):
     # raising=False: these latches moved/appeared with the fix under test.
     monkeypatch.setattr(start, "_records_restore_attempted", False)
     monkeypatch.setattr(start, "_records_save_blocked", False, raising=False)
+    monkeypatch.setattr(start, "_records_restore_pending_since", None)
     monkeypatch.setattr(li, "_records_restore_attempted", False, raising=False)
     return path
 

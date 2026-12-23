@@ -40,6 +40,7 @@ def _reset_records_restore_latch(monkeypatch):
     import start
     monkeypatch.setattr(start, "_records_restore_attempted", False)
     monkeypatch.setattr(start, "_records_save_blocked", False)
+    monkeypatch.setattr(start, "_records_restore_pending_since", None)
 
 
 # ---------------------------------------------------------------------------
