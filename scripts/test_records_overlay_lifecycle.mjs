@@ -210,6 +210,23 @@ await check('recent_list_includes_overlay_records_and_keeps_auth', async (use) =
   assert.equal(body.count, 2);
 });
 
+await check('missing_upstash_settings_are_an_error_not_an_absent_record', async (use) => {
+  const w = use(world({ d1: ['H_C', 'H_B'], csv: ['H_B'] }));
+  await record(w, 'H_C', '完全乾燥'); // overlay only
+  await record(w, 'H_B', '半乾燥'); // Render only
+  delete w.env.UPSTASH_REDIS_REST_URL;
+  const missing = await byPath(w, 'GET', 'H_C');
+  assert.deepEqual([missing.status, (await missing.json()).exists], [503, undefined]);
+  assert.equal((await (await byPath(w, 'GET', 'H_B')).json()).exists, true, "Render's own record is still shown");
+  const recent = (headers) => recentRoute({ request: new Request('http://pages.test/api/records/recent', { headers }), env: w.env });
+  assert.equal((await recent({ 'X-Admin-Secret': 's' })).status, 500);
+  assert.equal((await recent({})).status, 401);
+  assert.equal((await byPath(w, 'DELETE', 'H_B', { 'X-Admin-Secret': 's' })).status, 500);
+  assert.ok(w.render.has(field('H_B')), 'nothing may be deleted by half');
+  w.env.SPOTS_D1_ENABLED = 'false';
+  assert.equal((await byPath(w, 'GET', 'H_C')).status, 200, 'D1 off: plain proxy as before');
+});
+
 await check('correction_after_csv_export_updates_one_single_record', async (use) => {
   const w = use(world({ d1: ['H_C'] }));
   await record(w, 'H_C', '完全乾燥');

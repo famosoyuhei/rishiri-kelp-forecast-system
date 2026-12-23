@@ -486,6 +486,8 @@ Pages側が次のように補う。
 
 `SPOTS_D1_ENABLED=true`なのに`SPOTS_DB`バインディングがないときは、上のどの操作も
 Renderへ問い合わせず500（`d1_binding_missing`）を返す。
+PagesにUpstashの設定（`UPSTASH_REDIS_REST_URL`・`UPSTASH_REDIS_REST_TOKEN`）が
+ないときも、「記録なし」とは答えずエラーを返す（Renderに記録があれば、それは返す）。
 
 統合・削除された元の行は`hoshiba_records:d1_fallback_overlay:archive`
 （期限なし）に残る。
@@ -743,6 +745,15 @@ Yuhei自身が初回実行時に本節の各手順を1つずつ確認しなが�
    実行間隔より早く反映させたい場合は手動トリガー（`gh workflow run`）も可。
    その上で`scripts/compare_d1_to_csv.py`（上記2.手順4.で使用したものと
    同一）を再実行してD1とCSVの件数・内容が完全一致することを確認する
+7b. **残った削除済みの印を外す**（上記「地点のない記録を残さない仕組み」）。
+   途中で失敗した`/delete`の印が、存在する地点に残っていることがある。残すと
+   RenderとLINEからの記録が断られ続け、D1読み取りをOFFにすると自動でも外れない。
+   必ず手順2の書き込み停止と待機のあと、手順8より前に行う:
+   1. Upstashコンソールで`HKEYS spots:d1_deleted`を実行する
+   2. 出た地点名のうち、手順7で一致を確認した`hoshiba_spots.csv`に**ある**ものだけ
+      `HDEL spots:d1_deleted <地点名>`で外す
+   3. CSVに**ない**地点（本当に削除された地点）の印は残す。外すと、遅れて届いた
+      記録が地点のないまま保存される
 8. **（新設）本スライス自体（Cloudflare D1経由の運用）を最終的に取りやめる
    場合は、先に「フォールバック記録の統合手順」を実施し、
    残件0（終了コード0）を確認してから、Pagesプロジェクトの環境変数`SPOTS_D1_ENABLED`を削除 or

@@ -1,5 +1,7 @@
 // checkExistingRecord() in kelp_drying_map.html must not present a failed
 // lookup as "no record", nor show an answer for a date no longer selected.
+// submitRecord() must not report plain success for a record that was not
+// persisted (redis_persisted: false): it disappears on Render's next deploy.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -34,6 +36,26 @@ async function lookup(fetch, { changeDateTo } = {}) {
   return { notice: notice.style.display === 'none' ? '' : notice.innerHTML, canEnter: elements.recordStep1.style.display === 'block' };
 }
 
+async function submit(fetch) {
+  const from = html.indexOf('async function submitRecord(');
+  const to = html.indexOf('function closeRecordForm(', from);
+  assert.ok(from > 0 && to > from, 'submitRecord() not found');
+  const seen = { alerts: [], closed: false };
+  const context = vm.createContext({
+    fetch,
+    document: { getElementById: () => ({ value: '2026-08-01' }) },
+    alert: (text) => seen.alerts.push(text),
+    closeRecordForm: () => { seen.closed = true; },
+    hoshibaSpots: [{ name: 'H_1' }],
+    currentRecordSpotIndex: 0,
+    recordState: { result: '完全乾燥', stopCause: null, didDry: null, isCorrection: false },
+  });
+  vm.runInContext(html.slice(from, to), context);
+  await context.submitRecord();
+  return seen;
+}
+const saved = (extra) => reply(200, JSON.stringify({ status: 'success', message: '記録が追加されました', ...extra }));
+
 const failures = {
   'HTTP 500': reply(500, '{"status":"error","message":"x"}'),
   'HTTP 503': reply(503, '{"status":"error","message":"x"}'),
@@ -58,6 +80,16 @@ const cases = [
   }],
   ...[['record', found], ['error', failures['HTTP 500']]].map(([name, fetch]) => [`late ${name} for another date is ignored`, async () => {
     assert.deepEqual(await lookup(fetch, { changeDateTo: '2026-08-02' }), { notice: '', canEnter: true });
+  }]),
+  ['a record that was not persisted is not reported as plain success', async () => {
+    const { alerts, closed } = await submit(saved({ redis_persisted: false }));
+    assert.equal(alerts.length, 1);
+    assert.match(alerts[0], /⚠️/);
+    assert.doesNotMatch(alerts[0], /✅/);
+    assert.equal(closed, false, 'the input must stay for another try');
+  }],
+  ...[{ redis_persisted: true }, {}].map((extra) => [`success is reported for ${JSON.stringify(extra)}`, async () => {
+    assert.deepEqual(await submit(saved(extra)), { alerts: ['✅ 記録が追加されました'], closed: true });
   }]),
 ];
 

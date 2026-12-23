@@ -811,7 +811,7 @@ function overlayFieldKey(name, date) {
  */
 async function upstashPipeline(env, commands) {
   if (!upstashConfigured(env)) {
-    throw new Error('Upstash is not configured; cannot persist the drying record');
+    throw new Error('Upstash is not configured (UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN)');
   }
   const url = String(env.UPSTASH_REDIS_REST_URL).replace(/\/+$/, '');
   const resp = await fetch(`${url}/pipeline`, {

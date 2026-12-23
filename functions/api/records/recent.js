@@ -2,10 +2,11 @@
 // Adds records held in the D1-fallback overlay, which Render cannot see, to
 // Render's answer. Render performs the authentication: nothing is added
 // unless it answered 200. D1 reads off: plain proxy. D1 binding missing: an
-// error, since a list without the overlay records would look complete.
+// error, since a list without the overlay records would look complete. The
+// same goes for missing Upstash settings: the overlay read below throws.
 import { proxyToRender } from '../../_shared/proxy.js';
 import { spotsD1Enabled, spotsD1Misconfigured, d1BindingMissingResponse } from '../../_shared/d1.js';
-import { overlayConfigured, readRecordsFallbackOverlay } from '../../_shared/redis.js';
+import { readRecordsFallbackOverlay } from '../../_shared/redis.js';
 import { overlayRowIsNewer } from '../../_shared/records_overlay.js';
 
 const json = (body, status) => new Response(JSON.stringify(body), {
@@ -16,7 +17,7 @@ const keyOf = (row) => `${row.name}|${row.date}`;
 export async function onRequest({ request, env }) {
   if (spotsD1Misconfigured(env)) return d1BindingMissingResponse();
   const response = await proxyToRender(request, env, '/api/records/recent');
-  if (request.method !== 'GET' || response.status !== 200 || !spotsD1Enabled(env) || !overlayConfigured(env)) {
+  if (request.method !== 'GET' || response.status !== 200 || !spotsD1Enabled(env)) {
     return response;
   }
   try {

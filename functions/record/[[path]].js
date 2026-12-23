@@ -18,8 +18,12 @@ const json = (body, status) => new Response(JSON.stringify(body), {
 export async function onRequest({ request, env, params }) {
   if (spotsD1Misconfigured(env)) return d1BindingMissingResponse();
   const segments = Array.isArray(params.path) ? params.path : (params.path ? [params.path] : []);
+  if (request.method === 'DELETE' && spotsD1Enabled(env) && !overlayConfigured(env)) {
+    // Render would delete its copy while an overlay copy stays behind.
+    return json({ status: 'error', message: 'Upstashの設定がないため、記録を削除できません。設定を確認してください。' }, 500);
+  }
   const response = await proxyToRender(request, env, '/record/' + segments.join('/'));
-  if (!spotsD1Enabled(env) || !overlayConfigured(env) || segments.length !== 2) return response;
+  if (!spotsD1Enabled(env) || segments.length !== 2) return response;
 
   const [name, date] = segments;
   if (request.method === 'GET') return withOverlayRecord(response, env, name, date);
