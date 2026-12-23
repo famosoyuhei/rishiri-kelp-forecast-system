@@ -36,8 +36,12 @@ def _reset_records_restore_latch():
     """_records_redis_restore() only fires once per process (see 2026-08-08
     fix); reset the latch before each test so tests that exercise the
     restore path don't depend on execution order."""
-    li._records_restore_attempted = False
+    import start
+    start._records_restore_attempted = False
+    start._records_restore_blocked = False
     yield
+    start._records_restore_attempted = False
+    start._records_restore_blocked = False
 
 
 # ---------------------------------------------------------------------------
@@ -1422,6 +1426,11 @@ def test_notify_all_run_lock_skips_before_fetching_forecasts(tmp_sub_file, monke
 
     monkeypatch.setattr(li, "datetime", _FakeDatetime)
     monkeypatch.setattr(li, "_upstash_available", lambda: True)
+    fake_redis = {}
+    monkeypatch.setattr(li, "_upstash_get", lambda key: fake_redis.get(key))
+    monkeypatch.setattr(li, "_upstash_get_or_raise", lambda key: fake_redis.get(key))
+    monkeypatch.setattr(li, "_upstash_set",
+                        lambda key, value, ttl=None: fake_redis.__setitem__(key, value) or True)
 
     class _FakeResp:
         status_code = 200
@@ -1461,6 +1470,7 @@ def test_notify_all_run_lock_proceeds_when_lock_acquired(tmp_sub_file, monkeypat
     monkeypatch.setattr(li, "_upstash_available", lambda: True)
     fake_redis = {}
     monkeypatch.setattr(li, "_upstash_get", lambda key: fake_redis.get(key))
+    monkeypatch.setattr(li, "_upstash_get_or_raise", lambda key: fake_redis.get(key))
     monkeypatch.setattr(li, "_upstash_set",
                         lambda key, value, ttl=None: fake_redis.__setitem__(key, value) or True)
 
@@ -1758,6 +1768,7 @@ def test_notify_all_evening_then_morning_shows_diff(tmp_sub_file, monkeypatch):
     monkeypatch.setattr(li, "_upstash_set",
                         lambda key, value, ttl=None: fake_redis.__setitem__(key, value) or True)
     monkeypatch.setattr(li, "_upstash_get", lambda key: fake_redis.get(key))
+    monkeypatch.setattr(li, "_upstash_get_or_raise", lambda key: fake_redis.get(key))
 
     li.upsert_subscription("user", "U_diff", {"notify_enabled": True, "spots": ["H_1631_1434"]})
 
@@ -2413,8 +2424,10 @@ def test_write_line_record_saves_to_redis(tmp_path, monkeypatch):
     assert len(redis_writes) == 1
     key, data, ttl = redis_writes[0]
     assert key == start._RECORDS_REDIS_KEY
-    assert "H_1631_1434" in data
-    assert "2026-08-05" in data
+    csv_str = start._redis_blob_decode(data)
+    assert csv_str != data  # same compressed format as start.py
+    assert "H_1631_1434" in csv_str
+    assert "2026-08-05" in csv_str
     assert ttl == start._RECORDS_REDIS_TTL
 
 

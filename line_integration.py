@@ -24,6 +24,7 @@ import json
 import hmac
 import hashlib
 import base64
+import contextlib
 import logging
 import re
 import csv
@@ -194,6 +195,18 @@ def _upstash_get(key: str):
         return None
 
 
+def _upstash_get_or_raise(key: str):
+    """_upstash_get() と違い、読めなければ例外を投げる。None は「キーなし」だけを表す。"""
+    resp = _requests.get(
+        f'{_upstash_url()}/get/{key}',
+        headers={'Authorization': f'Bearer {_upstash_token()}'},
+        timeout=8,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f'HTTP {resp.status_code}')
+    return resp.json()['result']  # キーなしは result: null。result自体がなければ異常応答
+
+
 def _upstash_set(key: str, value, ttl: 'int | None' = None) -> bool:
     """SET a value in Upstash Redis via the pipeline endpoint.
 
@@ -238,6 +251,50 @@ def load_subscriptions() -> dict:
         logger.warning('load_subscriptions: Upstash returned None, falling back to local file')
     else:
         logger.warning('load_subscriptions: Upstash NOT available (env vars missing?), using local file')
+    return _load_local_subscriptions()
+
+
+class SubscriptionsUnavailable(RuntimeError):
+    """登録データ（全員分）を確認できない。「登録者なし」とは区別すること。"""
+
+
+# 登録データの「読み込み→変更→全体の書き戻し」を1つずつ実行する
+_subscriptions_lock = threading.RLock()
+
+
+def load_subscriptions_strict() -> dict:
+    """登録データを確認できなければ SubscriptionsUnavailable を投げる版の load_subscriptions()。
+
+    load_subscriptions() は通信失敗でもローカルファイルや空の辞書を返すため、
+    「登録者がいない」ことを確認する用途（干場の削除可否など）や、変更して
+    書き戻す用途には使えない（書き戻すと全員の登録が消える。2026-12-23修正）。
+    """
+    if not _upstash_available():
+        return _load_local_subscriptions()
+    last_error = None
+    for attempt in range(2):
+        if attempt:
+            time.sleep(0.5)
+        try:
+            raw = _upstash_get_or_raise(_UPSTASH_REDIS_KEY)
+            break
+        except Exception as e:
+            last_error = e
+    else:
+        logger.error('load_subscriptions_strict: cannot read Upstash: %s', last_error)
+        raise SubscriptionsUnavailable(f'cannot read {_UPSTASH_REDIS_KEY}: {last_error}')
+    if raw is None:
+        return _load_local_subscriptions()
+    try:
+        subs = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError as e:
+        raise SubscriptionsUnavailable(f'{_UPSTASH_REDIS_KEY} is not valid JSON: {e}') from e
+    if not isinstance(subs, dict):
+        raise SubscriptionsUnavailable(f'{_UPSTASH_REDIS_KEY} is not an object: {type(subs).__name__}')
+    return subs
+
+
+def _load_local_subscriptions() -> dict:
     if not os.path.exists(SUBSCRIPTIONS_FILE):
         return {}
     try:
@@ -248,48 +305,65 @@ def load_subscriptions() -> dict:
         return {}
 
 
+class SubscriptionsNotSaved(SubscriptionsUnavailable):
+    """登録データの保存を確認できない（通信の都合で実際は保存済みのこともある）。"""
+
+
 def save_subscriptions(subs: dict) -> None:
+    """全員分を保存する。保存を確認できなければ SubscriptionsNotSaved を投げる。
+
+    Upstash設定済みで保存に失敗したとき、ローカルファイルには書かない
+    （次の読み込みはUpstashが優先され、利用者に成功と伝えても反映されないため）。
+    """
     if _upstash_available():
-        logger.info('save_subscriptions: saving %d entries to Upstash', len(subs))
-        ok = _upstash_set(_UPSTASH_REDIS_KEY, subs)
-        if not ok:
-            logger.error('save_subscriptions: Upstash save FAILED, falling back to local file')
-        else:
-            logger.info('save_subscriptions: Upstash save OK')
-            return
-    else:
-        logger.warning('save_subscriptions: Upstash NOT available, saving to local file (will be lost on redeploy!)')
+        for attempt in range(2):
+            if attempt:
+                time.sleep(0.5)
+            if _upstash_set(_UPSTASH_REDIS_KEY, subs):
+                logger.info('save_subscriptions: saved %d entries to Upstash', len(subs))
+                return
+        raise SubscriptionsNotSaved(f'cannot write {_UPSTASH_REDIS_KEY} to Upstash')
+    logger.warning('save_subscriptions: Upstash NOT available, saving to local file (will be lost on redeploy!)')
     try:
         with open(SUBSCRIPTIONS_FILE, 'w', encoding='utf-8') as f:
             json.dump(subs, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        logger.error('Failed to save subscriptions: %s', e)
+        raise SubscriptionsNotSaved(f'cannot write {SUBSCRIPTIONS_FILE}: {e}') from e
 
 
 def get_subscription(source_type: str, source_id: str) -> dict | None:
-    subs = load_subscriptions()
-    return subs.get(_sub_key(source_type, source_id))
+    """登録1件を返す。未登録なら None、確認できなければ SubscriptionsUnavailable。
+
+    呼び出し元は結果を元に一覧を作り直して upsert するため、読み取り失敗を
+    「未登録」として返すと、その人の既存の干場や呼び名が消える。
+    """
+    return load_subscriptions_strict().get(_sub_key(source_type, source_id))
 
 
 def upsert_subscription(source_type: str, source_id: str, updates: dict) -> dict:
-    """Create or update a subscription entry. Returns the updated entry."""
-    subs = load_subscriptions()
-    key = _sub_key(source_type, source_id)
-    now = datetime.now(JST).isoformat()
-    if key not in subs:
-        subs[key] = {
-            'source_id': source_id,
-            'source_type': source_type,
-            'spots': [],
-            'areas': [],
-            'notify_enabled': True,
-            'created_at': now,
-            'updated_at': now,
-        }
-    subs[key].update(updates)
-    subs[key]['updated_at'] = now
-    save_subscriptions(subs)
-    return subs[key]
+    """Create or update a subscription entry. Returns the updated entry.
+
+    全員分を書き戻すため、読み込めないときは何も保存せず
+    SubscriptionsUnavailable を投げる。
+    """
+    with _subscriptions_lock:
+        subs = load_subscriptions_strict()
+        key = _sub_key(source_type, source_id)
+        now = datetime.now(JST).isoformat()
+        if key not in subs:
+            subs[key] = {
+                'source_id': source_id,
+                'source_type': source_type,
+                'spots': [],
+                'areas': [],
+                'notify_enabled': True,
+                'created_at': now,
+                'updated_at': now,
+            }
+        subs[key].update(updates)
+        subs[key]['updated_at'] = now
+        save_subscriptions(subs)
+        return subs[key]
 
 # ---------------------------------------------------------------------------
 # Spots data helpers
@@ -841,47 +915,36 @@ def _parse_date_for_record(arg: str) -> 'str | None | str':
     return date_str
 
 
-_records_restore_attempted = False
-
-
 def _records_redis_restore() -> bool:
-    """Redis から hoshiba_records.csv をローカルに復元する（start.pyと同一キーを共有）。
+    """記録CSVをRedisから復元する。Web側と同じ start._records_redis_restore() を使う。
 
-    2026-08-05緊急修正: write_line_record()（LINE経由の記録）が
-    start.py側のRedis永続化修正（2026-08-04, _records_redis_save/_restore）を
-    一切通らない独立実装になっており、依然としてRenderのその場限りの
-    ディスクにしか保存されていなかった不具合の修正。start.pyの低レベル
-    Redisヘルパー（_obs_redis_get/_obs_redis_set）と_RECORDS_REDIS_KEYを
-    関数スコープimportで共有し、Web側(/record)とLINE側の両方が同一の
-    永続化データを読み書きするようにする（start.pyは重量級モジュールの
-    ためモジュールレベルでは import せず、このファイル内の既存の
-    get_enhanced_forecasts_for_line 呼び出しと同じ遅延import方式を踏襲）。
-
-    2026-08-08緊急修正: hoshiba_records.csv は git管理下のファイルのため
-    os.path.exists(RECORDS_CSV) は再デプロイ直後も常にTrueになり
-    （gitチェックアウト時点の古い内容で存在するだけ）、Redisの最新データが
-    永久に読み込まれない事故が発生した（start.py側と同じ根本原因）。
-    プロセス単位の実行済みフラグに置き換える。
+    以前はここに独自の復元処理があり、2026-09-10にstart.py側だけが圧縮保存へ
+    変わった結果、圧縮された文字列をそのままCSVへ書き込み、起動後最初のLINE記録で
+    既存の全記録を消していた（2026-12-23修正）。形式と「復元済み」の状態を
+    2か所に持たないこと。start.pyは重量級のため、importは関数内で行う。
     """
-    global _records_restore_attempted
-    if _records_restore_attempted:
-        return False
-    _records_restore_attempted = True
     try:
-        from start import _obs_redis_get, _RECORDS_REDIS_KEY
+        import start
     except ImportError:
         return False
-    csv_str = _obs_redis_get(_RECORDS_REDIS_KEY)
-    if not csv_str or not isinstance(csv_str, str):
-        return False
+    return start._records_redis_restore(RECORDS_CSV)
+
+
+def _records_write_blocked() -> bool:
+    """Redisの記録を確認できておらず、書き込むと全記録を失うおそれがあるか。"""
     try:
-        with open(RECORDS_CSV, 'w', encoding='utf-8', newline='') as f:
-            f.write(csv_str)
-        logger.info('restored hoshiba_records.csv from Redis (%d chars)', len(csv_str))
-        return True
-    except Exception as e:
-        logger.error('records restore error: %s', e)
+        import start
+    except ImportError:
         return False
+    return start._records_restore_blocked
+
+
+def _records_lock():
+    try:
+        import start
+    except ImportError:
+        return contextlib.nullcontext()
+    return start._records_lock
 
 
 def _records_redis_save_from_file() -> bool:
@@ -894,12 +957,12 @@ def _records_redis_save_from_file() -> bool:
     伝播させ、失敗時はLINEのメッセージ上でユーザーに警告する。
     """
     try:
-        from start import _obs_redis_set, _RECORDS_REDIS_KEY, _RECORDS_REDIS_TTL
+        from start import _obs_redis_set, _redis_blob_encode, _RECORDS_REDIS_KEY, _RECORDS_REDIS_TTL
     except ImportError:
         return False
     try:
         with open(RECORDS_CSV, 'r', encoding='utf-8', newline='') as f:
-            csv_str = f.read()
+            blob = _redis_blob_encode(f.read())
     except Exception as e:
         logger.error('records save error (read local file): %s', e)
         return False
@@ -907,7 +970,7 @@ def _records_redis_save_from_file() -> bool:
     last_error = None
     for attempt in range(2):
         try:
-            ok = _obs_redis_set(_RECORDS_REDIS_KEY, csv_str, ttl=_RECORDS_REDIS_TTL)
+            ok = _obs_redis_set(_RECORDS_REDIS_KEY, blob, ttl=_RECORDS_REDIS_TTL)
             if ok:
                 return True
             last_error = 'Redis SET returned False'
@@ -956,8 +1019,18 @@ def write_line_record_detailed(spot_id: str, date_str: str, result: str,
     見て True を返し、呼び出し元はRedis保存が実際に成功したかを知る術が
     なかった。この関数は両方の成否を返すので、呼び出し元（確認フロー）が
     Redis保存失敗時にユーザーへ警告できるようにする。
+
+    保存済みの記録をRedisで確認できないときは、何も書かずに (False, False) を返す。
     """
+    with _records_lock():
+        return _write_line_record_locked(spot_id, date_str, result, stop_cause)
+
+
+def _write_line_record_locked(spot_id: str, date_str: str, result: str,
+                              stop_cause: str) -> tuple[bool, bool]:
     _records_redis_restore()  # デプロイ後にローカルファイルが消えていれば Redis から復元
+    if _records_write_blocked():
+        return False, False
     now_jst = datetime.now(JST).strftime('%Y-%m-%dT%H:%M:%S+09:00')
     did_dry = '1' if result in ('完全乾燥', '概ね乾燥') else '0'
     new_row = {
@@ -1079,17 +1152,15 @@ def _needs_stop_cause(result: str) -> bool:
 def handle_record_start(source_type: str, source_id: str) -> str:
     """Initiate record flow: ask which spot.
 
-    Reply is built before state is persisted so that a storage error
-    (Upstash down, Render ephemeral write failure) never causes a silent
-    no-reply.  If set_pending_action fails the user still sees the prompt;
-    the next message they send will re-trigger parse_command instead of
-    entering the flow, which is the safe degraded behaviour.
+    If the state cannot be saved, SubscriptionsUnavailable propagates and
+    process_event() asks the user to resend: prompting anyway would leave
+    them answering a question the bot no longer remembers.  Any other error
+    still returns the prompt so there is never a silent no-reply.
     """
     nicknames = get_spot_nicknames(source_type, source_id)
     sub = get_subscription(source_type, source_id)
     registered_spots = sub.get('spots', []) if sub else []
 
-    # Build reply first — always returned regardless of storage outcome
     lines = ['📝 乾燥記録を入力します。\nどの干場の記録ですか？']
     if nicknames:
         lines.append('\n登録済み干場:')
@@ -1115,6 +1186,8 @@ def handle_record_start(source_type: str, source_id: str) -> str:
             'nickname': None, 'spot_id': None, 'date': None,
             'result': None, 'stop_cause': None,
         })
+    except SubscriptionsUnavailable:
+        raise
     except Exception:
         logger.exception(
             'handle_record_start: set_pending_action failed for %s:%s '
@@ -1316,15 +1389,13 @@ def handle_register_spot_nickname(source_type: str, source_id: str,
     if old_nick:
         del nicknames[old_nick]
     nicknames[nickname] = spot_id
-    upsert_subscription(source_type, source_id, {'spot_nicknames': nicknames})
+    updates = {'spot_nicknames': nicknames}
 
     # Also add to notification list if not already subscribed
     newly_added = spot_id not in existing_spots
     if newly_added:
-        upsert_subscription(source_type, source_id, {
-            'spots': existing_spots + [spot_id],
-            'notify_enabled': True,
-        })
+        updates.update({'spots': existing_spots + [spot_id], 'notify_enabled': True})
+    upsert_subscription(source_type, source_id, updates)  # 1回で保存し、片方だけ残さない
 
     _undo_hint = f'\n\n解除するときは「登録解除 {nickname}」と送ってください。'
 
@@ -2006,7 +2077,10 @@ def _auto_display_name(spot: dict) -> str:
 
 def _get_spot_label(source_type: str, source_id: str, spot_id: str) -> str:
     """Return user's nickname for a spot, or auto display name, or spot_id as last resort."""
-    nicknames = get_spot_nicknames(source_type, source_id)  # {nickname: spot_id}
+    try:
+        nicknames = get_spot_nicknames(source_type, source_id)  # {nickname: spot_id}
+    except SubscriptionsUnavailable:
+        nicknames = {}  # 表示名だけの問題なので、通知の一斉配信を止めない
     for nick, sid in nicknames.items():
         if sid == spot_id:
             return nick
@@ -2047,6 +2121,8 @@ def _execute_intent(source_type: str, source_id: str,
         }
         try:
             set_pending_action(source_type, source_id, pa)
+        except SubscriptionsUnavailable:
+            raise
         except Exception:
             logger.exception('_execute_intent: set_pending_action failed for record')
         return (
@@ -2101,6 +2177,8 @@ def handle_select_spot(source_type: str, source_id: str, intent: str):
             'intent': intent,
             'choices': choices,
         })
+    except SubscriptionsUnavailable:
+        raise
     except Exception:
         logger.exception('handle_select_spot: set_pending_action failed')
 
@@ -2134,13 +2212,15 @@ def handle_select_spot_flow(source_type: str, source_id: str, text: str):
         idx = int(text) - 1
         if 0 <= idx < len(choices):
             c = choices[idx]
-            clear_pending_action(source_type, source_id)
+            if intent != 'record':  # 記録は次の質問の状態で上書きする（失敗時も選び直せる）
+                clear_pending_action(source_type, source_id)
             return _execute_intent(source_type, source_id, c['spot_id'], c['label'], intent)
         return f'1〜{len(choices)}の番号で入力してください。\n「キャンセル」で中止'
 
     for c in choices:
         if text in (c['label'], c['spot_id']):
-            clear_pending_action(source_type, source_id)
+            if intent != 'record':  # 記録は次の質問の状態で上書きする（失敗時も選び直せる）
+                clear_pending_action(source_type, source_id)
             return _execute_intent(source_type, source_id, c['spot_id'], c['label'], intent)
 
     return (
@@ -2316,19 +2396,14 @@ def handle_subscribe(source_type: str, source_id: str, target: str,
         if target in existing:
             display = _get_spot_label(source_type, source_id, target)
             return f'「{display}」はすでに登録済みです。'
-        upsert_subscription(source_type, source_id, {
-            'spots': existing + [target],
-            'notify_enabled': True,
-        })
+        updates = {'spots': existing + [target], 'notify_enabled': True}
         # Always save/overwrite nickname when provided (Web app is source of truth)
         if nickname:
-            sub_after = get_subscription(source_type, source_id)
-            existing_nicks = sub_after.get('spot_nicknames', {}) if sub_after else {}
+            existing_nicks = (sub.get('spot_nicknames') or {}) if sub else {}
             # Remove any old entry mapping a different key to this spot_id first
             cleaned = {k: v for k, v in existing_nicks.items() if v != target}
-            upsert_subscription(source_type, source_id, {
-                'spot_nicknames': {**cleaned, nickname: target}
-            })
+            updates['spot_nicknames'] = {**cleaned, nickname: target}
+        upsert_subscription(source_type, source_id, updates)  # 1回で保存し、片方だけ残さない
         display = nickname or _auto_display_name(spot)
         undo = f'\n\n解除するときは「登録解除 {display}」と送ってください。' if display else ''
         return {
@@ -2385,7 +2460,8 @@ def _register_nogo_date(source_type: str, source_id: str, target: str) -> str:
     nogo = [d for d in (sub.get('nogo_dates', []) if sub else []) if d >= today_str]
     if target not in nogo:
         nogo.append(target)
-    upsert_subscription(source_type, source_id, {'nogo_dates': sorted(nogo)})
+    # 日付の確認待ちも同時に終える（別々に保存すると、失敗後の再送が効かない）
+    upsert_subscription(source_type, source_id, {'nogo_dates': sorted(nogo), 'pending_action': None})
     dt = datetime.strptime(target, '%Y-%m-%d')
     prev = dt - timedelta(days=1)
     return (
@@ -2402,6 +2478,8 @@ def handle_set_nogo(source_type: str, source_id: str, date_arg: 'str | None') ->
         # No date given — ask the user which date to register
         try:
             set_pending_action(source_type, source_id, {'type': 'nogo_date'})
+        except SubscriptionsUnavailable:
+            raise
         except Exception:
             logger.exception('handle_set_nogo: set_pending_action failed for %s:%s',
                              source_type, source_id)
@@ -2431,7 +2509,6 @@ def handle_nogo_date_flow(source_type: str, source_id: str, text: str) -> str:
             '例: 「6/25」「6月25日」「2026/6/25」\n'
             '「キャンセル」で中止。'
         )
-    clear_pending_action(source_type, source_id)
     return _register_nogo_date(source_type, source_id, target)
 
 
@@ -2978,8 +3055,38 @@ def _get_source(event: dict) -> tuple:
     return 'user', src.get('userId', '')
 
 
+_SUBS_UNAVAILABLE_TEXT = (
+    '⚠️ 登録データを読み込めませんでした。登録内容は変わっていません。\n'
+    '少し時間をおいてから、もう一度送ってください。'
+)
+
+_SUBS_NOT_SAVED_TEXT = (
+    '⚠️ 保存を確認できませんでした。今の操作は反映されていない可能性があります。\n'
+    '少し時間をおいてから、もう一度送ってください。'
+)
+
+
 def process_event(event: dict) -> None:
-    """Dispatch a single LINE webhook event."""
+    """Dispatch a single LINE webhook event.
+
+    登録データの読み込みや保存を確認できないときは、再送をお願いする。
+    """
+    try:
+        _dispatch_event(event)
+    except SubscriptionsUnavailable as e:
+        logger.error('process_event: subscriptions unavailable: %s', e)
+        reply_token = event.get('replyToken')
+        if not reply_token:
+            return
+        if event.get('type') in ('follow', 'join'):
+            # 登録行は次に何か操作したときに作られるので、案内だけ先に送る
+            reply_with_quick_reply(reply_token, _WELCOME_TEXT, _HELP_QR)
+        else:
+            not_saved = isinstance(e, SubscriptionsNotSaved)
+            reply_text(reply_token, _SUBS_NOT_SAVED_TEXT if not_saved else _SUBS_UNAVAILABLE_TEXT)
+
+
+def _dispatch_event(event: dict) -> None:
     event_type = event.get('type')
     reply_token = event.get('replyToken')
     source_type, source_id = _get_source(event)
