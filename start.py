@@ -5,6 +5,7 @@ Version: 2.6.0
 """
 import os
 import sys
+import csv
 import io
 import math
 import functools
@@ -3433,6 +3434,12 @@ _records_restore_blocked = False
 # 記録CSVの復元と「読み込み→変更→保存」を1つずつ実行する。LINEのWebhookは別スレッドで
 # 動くため、これがないとWeb側の/recordと同時に書いたとき片方の記録が消える。
 _records_lock = threading.RLock()
+# ローカルのCSVとRedisが最後に一致していたときの内容。ローカルとの差が、Redisへの
+# 保存に失敗したままの変更になる（_records_redis_refresh）。
+_records_synced_csv = None
+# 直前にRedisの最新の記録を読めなかった。上書きすると別のプロセスの記録を消しうるため、
+# ローカルにだけ書き、Redisへの保存は次に読めたときに回す。
+_records_stale = False
 
 
 def _records_key_confirmed_absent() -> bool:
@@ -3476,10 +3483,11 @@ def _records_redis_restore(path=None) -> bool:
     再試行する（その間は _records_restore_blocked が書き込みを止める）。
     Returns True if restored from Redis, False otherwise.
     """
-    global _records_restore_attempted, _records_restore_blocked
+    global _records_restore_attempted, _records_restore_blocked, _records_synced_csv
     with _records_lock:
         if _records_restore_attempted:
             return False
+        _records_synced_csv = None
         raw = _obs_redis_get(_RECORDS_REDIS_KEY)
         if raw is None and _records_key_confirmed_absent():
             _records_restore_attempted, _records_restore_blocked = True, False
@@ -3497,8 +3505,80 @@ def _records_redis_restore(path=None) -> bool:
             app.logger.error('[records_redis] restore error: %s', e)
             return False
         _records_restore_attempted, _records_restore_blocked = True, False
+        _records_synced_csv = csv_str
         app.logger.info('[records_redis] restored hoshiba_records.csv from Redis (%d chars)', len(csv_str))
         return True
+
+
+def _records_redis_refresh(path=None) -> None:
+    """復元済みのローカルCSVに、別のプロセスがRedisへ保存した変更を取り込む。
+
+    デプロイの切り替え中は新旧2つのプロセスが並行して動く。保存はCSV全体の上書き
+    なので、取り込まずに保存すると、もう一方が保存した記録を消してしまう。
+    読めなければ _records_stale を立てる（保存側はRedisを上書きしない）。
+    """
+    global _records_stale, _records_synced_csv
+    path = path or RECORD_FILE
+    with _records_lock:
+        _records_stale = False
+        if not _records_restore_attempted:
+            return
+        raw = _obs_redis_get(_RECORDS_REDIS_KEY)
+        if raw is None and _records_key_confirmed_absent():
+            return
+        stored = _redis_blob_decode(raw) if isinstance(raw, str) else ''
+        if not _looks_like_records_csv(stored):
+            _records_stale = True
+            app.logger.error('[records_redis] could not re-read the stored records — saving locally only until it succeeds')
+            return
+        if stored != _records_synced_csv:
+            try:
+                with open(path, 'r', encoding='utf-8', newline='') as f:
+                    local = f.read()
+            except FileNotFoundError:
+                local = stored
+            merged = _merge_unsaved_records(stored, local, _records_synced_csv or local)
+            tmp = f'{path}.tmp'
+            with open(tmp, 'w', encoding='utf-8', newline='') as f:
+                f.write(merged)
+            os.replace(tmp, path)
+            _records_synced_csv = stored
+
+
+def _records_mark_synced(path=None) -> None:
+    """Redisへの保存が成功した直後に呼ぶ。今のローカルCSVをRedisと一致した内容とみなす。"""
+    global _records_synced_csv
+    with open(path or RECORD_FILE, 'r', encoding='utf-8', newline='') as f:
+        _records_synced_csv = f.read()
+
+
+def _merge_unsaved_records(stored: str, local: str, base: str) -> str:
+    """stored（Redis）に、base から local までの変更（保存に失敗した分）を重ねたCSVを返す。
+
+    同じ記録をもう一方のプロセスがより後に変更していれば、そちらを優先する。
+    """
+    def by_key(csv_str):
+        return {(r.get('date'), r.get('name')): r for r in csv.DictReader(io.StringIO(csv_str))}
+
+    def version(row):
+        return row and (row.get('result'), row.get('recorded_at') or '')
+
+    rows, ours, before = by_key(stored), by_key(local), by_key(base)
+    unsaved = [k for k in {**before, **ours} if version(ours.get(k)) != version(before.get(k))]
+    if not unsaved:
+        return stored
+    for key in unsaved:
+        ours_at = (ours.get(key) or before[key]).get('recorded_at') or ''
+        if key in rows and (rows[key].get('recorded_at') or '') > ours_at:
+            continue
+        rows.pop(key, None)
+        if key in ours:
+            rows[key] = ours[key]
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=RECORD_COLUMNS, restval='', extrasaction='ignore', lineterminator='\n')
+    writer.writeheader()
+    writer.writerows(rows.values())
+    return out.getvalue()
 
 
 def _load_records_for_update():
@@ -4292,7 +4372,8 @@ def _load_records():
     自体が初めて動く初回デプロイ時など）は、この場でRedisへ書き戻しておく
     ——次の add_record() の書き込みを待たずに、既存データを保護するため。
     """
-    _records_redis_restore()
+    if not _records_redis_restore():
+        _records_redis_refresh()
     try:
         df = pd.read_csv(RECORD_FILE)
     except FileNotFoundError:
@@ -4398,12 +4479,14 @@ def add_record():
         # 2026-08-06: 戻り値をレスポンスに含める（呼び出し元がRedis保存の成否を
         # 推測せず直接確認できるようにする — 過去に「ローカル読み取りが成功した
         # からRedisも成功したはず」という誤認で記録を失った事故の再発防止）。
-        redis_persisted = _records_redis_save(df)
+        redis_persisted = not _records_stale and _records_redis_save(df)
         if not redis_persisted:
             app.logger.error(
                 '[add_record] Redis persistence failed for %s (%s) — local-only, at risk on next deploy',
                 name, date,
             )
+        else:
+            _records_mark_synced()
 
         # 予報精度フィードバックを自動記録（失敗してもメインの記録保存には影響しない）
         _record_forecast_feedback(name, date, result)
@@ -4484,12 +4567,14 @@ def delete_record(name, date):
         removed = df[mask].iloc[0].to_dict()
         df = df[~mask].reset_index(drop=True)
         df.to_csv(RECORD_FILE, index=False, encoding="utf-8")
-        redis_persisted = _records_redis_save(df)
+        redis_persisted = not _records_stale and _records_redis_save(df)
         if not redis_persisted:
             app.logger.error(
                 '[delete_record] Redis persistence failed for %s (%s) — local-only, at risk on next deploy',
                 name, date,
             )
+        else:
+            _records_mark_synced()
         return jsonify({
             "status": "success",
             "message": f"記録を削除しました: {name} ({date})",
@@ -8189,7 +8274,7 @@ def _auto_compare_precip_forecast(date_str: str, spot_name: str | None = None) -
     # ── 3. 干し記録（records）を事前に日付で絞り込む ─────────────────────
     target_date_fmt = f'{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}'  # YYYY-MM-DD
     records_on_date: dict[str, str] = {}  # spot_name → result
-    _records_redis_restore()  # デプロイ後にローカルファイルが消えていれば Redis から復元
+    _load_records()  # Redisにある最新の記録をローカルCSVへ取り込む
     try:
         if os.path.exists(RECORD_FILE):
             with open(RECORD_FILE, 'r', encoding='utf-8') as rf:
