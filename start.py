@@ -4291,6 +4291,12 @@ def _load_records():
         _records_redis_save(df)
     return df
 
+def _correction_count(row) -> int:
+    """訂正回数。この列がなかった2025年の記録はNaNになる（NaNは真なので `or 0` では防げない）。"""
+    value = row.get("correction_count")
+    return 0 if pd.isna(value) else int(value)
+
+
 @app.route('/record', methods=['POST'])
 @_with_records_lock
 def add_record():
@@ -4349,7 +4355,7 @@ def add_record():
         existing = df[mask]
 
         if len(existing) > 0:
-            current_count = int(existing.iloc[0].get("correction_count") or 0)
+            current_count = _correction_count(existing.iloc[0])
             df.loc[mask, "result"] = result
             df.loc[mask, "stop_cause"] = stop_cause
             df.loc[mask, "did_dry"] = did_dry
@@ -4426,7 +4432,7 @@ def get_record(name, date):
                     "did_dry": _val(row.get("did_dry")),
                     "collection_time": _val(row.get("collection_time")),
                     "recorded_at": _val(row.get("recorded_at")),
-                    "correction_count": int(row.get("correction_count") or 0),
+                    "correction_count": _correction_count(row),
                     "correction_reason": _val(row.get("correction_reason"))
                 }
             })
