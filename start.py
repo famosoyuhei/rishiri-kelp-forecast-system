@@ -3283,19 +3283,25 @@ def delete_spot():
 
         # 制限3: LINE通知登録チェック（v2.6.5以降、通知はLINEに一本化）
         try:
-            from line_integration import load_subscriptions
-            subs = load_subscriptions()
-            for _sub_key, sub in subs.items():
-                if not sub.get('notify_enabled'):
+            from line_integration import load_subscriptions_strict
+            for sub in load_subscriptions_strict().values():
+                if not sub or not sub.get('notify_enabled'):
                     continue
-                registered = sub.get('spots', [])
-                nicknames = sub.get('spot_nicknames', {})
+                registered = sub.get('spots') or []
+                nicknames = sub.get('spot_nicknames') or {}
                 if name in registered or name in nicknames.values():
                     block_reasons.append("LINE通知に登録しているユーザーがいる")
                     break
-        except Exception:
-            # LINE連携未設定・Upstash接続失敗時は安全側に倒してスキップ
-            pass
+        except Exception as e:
+            # 登録者の有無を確認できないときは「登録者なし」とみなさず断る
+            # （LINE連携未設定なら例外にならず、登録者なしとして進む）
+            app.logger.error('[delete_spot] cannot check LINE registrations: %s', e)
+            if not block_reasons:
+                return jsonify({
+                    "status": "error",
+                    "message": "LINE通知の登録者がいるか確認できないため、今は削除できません。少し待ってからもう一度お試しください。",
+                    "restriction_type": "line_subscriptions_unavailable",
+                }), 503
 
         if block_reasons:
             reason_text = "・" + "\n・".join(block_reasons)

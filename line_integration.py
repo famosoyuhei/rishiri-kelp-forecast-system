@@ -239,6 +239,34 @@ def load_subscriptions() -> dict:
         logger.warning('load_subscriptions: Upstash returned None, falling back to local file')
     else:
         logger.warning('load_subscriptions: Upstash NOT available (env vars missing?), using local file')
+    return _load_local_subscriptions()
+
+
+def load_subscriptions_strict() -> dict:
+    """登録データを確認できなければ例外を投げる版の load_subscriptions()。
+
+    load_subscriptions() は通信失敗でもローカルファイルや空の辞書を返すため、
+    「登録者がいない」ことを確認する用途（干場の削除可否など）には使えない。
+    """
+    if not _upstash_available():
+        return _load_local_subscriptions()
+    resp = _requests.get(
+        f'{_upstash_url()}/get/{_UPSTASH_REDIS_KEY}',
+        headers={'Authorization': f'Bearer {_upstash_token()}'},
+        timeout=8,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f'Upstash GET {_UPSTASH_REDIS_KEY} -> HTTP {resp.status_code}')
+    raw = resp.json()['result']  # キーなしは result: null。result自体がなければ異常応答
+    if raw is None:
+        return _load_local_subscriptions()
+    subs = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(subs, dict):
+        raise ValueError(f'{_UPSTASH_REDIS_KEY} is not an object: {type(subs).__name__}')
+    return subs
+
+
+def _load_local_subscriptions() -> dict:
     if not os.path.exists(SUBSCRIPTIONS_FILE):
         return {}
     try:
