@@ -1426,6 +1426,11 @@ def test_notify_all_run_lock_skips_before_fetching_forecasts(tmp_sub_file, monke
 
     monkeypatch.setattr(li, "datetime", _FakeDatetime)
     monkeypatch.setattr(li, "_upstash_available", lambda: True)
+    fake_redis = {}
+    monkeypatch.setattr(li, "_upstash_get", lambda key: fake_redis.get(key))
+    monkeypatch.setattr(li, "_upstash_get_or_raise", lambda key: fake_redis.get(key))
+    monkeypatch.setattr(li, "_upstash_set",
+                        lambda key, value, ttl=None: fake_redis.__setitem__(key, value) or True)
 
     class _FakeResp:
         status_code = 200
@@ -1465,6 +1470,7 @@ def test_notify_all_run_lock_proceeds_when_lock_acquired(tmp_sub_file, monkeypat
     monkeypatch.setattr(li, "_upstash_available", lambda: True)
     fake_redis = {}
     monkeypatch.setattr(li, "_upstash_get", lambda key: fake_redis.get(key))
+    monkeypatch.setattr(li, "_upstash_get_or_raise", lambda key: fake_redis.get(key))
     monkeypatch.setattr(li, "_upstash_set",
                         lambda key, value, ttl=None: fake_redis.__setitem__(key, value) or True)
 
@@ -1762,6 +1768,7 @@ def test_notify_all_evening_then_morning_shows_diff(tmp_sub_file, monkeypatch):
     monkeypatch.setattr(li, "_upstash_set",
                         lambda key, value, ttl=None: fake_redis.__setitem__(key, value) or True)
     monkeypatch.setattr(li, "_upstash_get", lambda key: fake_redis.get(key))
+    monkeypatch.setattr(li, "_upstash_get_or_raise", lambda key: fake_redis.get(key))
 
     li.upsert_subscription("user", "U_diff", {"notify_enabled": True, "spots": ["H_1631_1434"]})
 
