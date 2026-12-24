@@ -49,11 +49,11 @@ async function mergeEntry(env, entry, { apply }) {
   if (saved.status === 400 && saved.body.message === `干場 '${name}' は存在しません。先に干場を登録してください。`) {
     return 'pending_csv_export';
   }
-  if (saved.status !== 200 || saved.body.status !== 'success') {
+  // Saved on Render's ephemeral disk only (HTTP 503): keep our durable copy.
+  if (saved.body.redis_persisted === false) return 'render_not_persisted';
+  if (saved.status !== 200 || saved.body.status !== 'success' || saved.body.redis_persisted !== true) {
     throw new Error(`Render POST /record -> HTTP ${saved.status}`);
   }
-  // Saved on Render's ephemeral disk only: keep our durable copy.
-  if (saved.body.redis_persisted !== true) return 'render_not_persisted';
   return (await archiveOverlayEntry(env, entry)) ? 'merged' : 'changed_meanwhile';
 }
 

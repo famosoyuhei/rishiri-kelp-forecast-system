@@ -46,11 +46,14 @@ class FakeRedis:
             self.data[command[1]] = command[2]
             return "OK"
         if command[0] == "EVAL":  # start._SAVE_RECORDS_LUA
-            _script, _numkeys, records_key, marks_key, blob, _ttl, *names = command[1:]
+            _script, _numkeys, records_key, marks_key, blob, _ttl, expected, *names = command[1:]
+            if (self.data.get(records_key) or "") != expected:
+                return ["conflict"]
             gone = [n for n in names if n in self.data.get(marks_key, {})]
-            if not gone:
-                self.data[records_key] = blob
-            return gone
+            if gone:
+                return ["deleted", *gone]
+            self.data[records_key] = blob
+            return ["saved"]
         if command[0] == "HDEL":
             return int(self.data.get(command[1], {}).pop(command[2], None) is not None)
         raise AssertionError(command)

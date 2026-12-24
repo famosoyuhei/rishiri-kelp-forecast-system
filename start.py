@@ -8,6 +8,8 @@ import sys
 import io
 import csv
 import math
+import random
+import time
 import functools
 import gzip
 import shutil
@@ -3410,18 +3412,30 @@ def _redis_blob_decode(raw: str) -> str:
 # 確認する前に付ける（functions/_shared/redis.js の DELETED_SPOTS_KEY と同じキー）。
 _DELETED_SPOTS_KEY = 'spots:d1_deleted'
 
-# 「印がなければ保存」を1回の不可分な操作で行う。先に確認して後で保存すると、その間に
-# 地点が削除されて、地点のない記録が残る。
+# 「読み込んだときの内容（ARGV[3]、なければ空文字）から変わっておらず、印もなければ保存」を
+# 1回の不可分な操作で行う。
+# - 内容の比較がないと、同じ内容を読んだ2つのプロセスが続けて保存したとき、後の保存が
+#   先の記録を消す（どちらも成功を返す。2026-12-24に再現）。
+# - 印を先に確認して後で保存すると、その間に地点が削除されて、地点のない記録が残る。
 _SAVE_RECORDS_LUA = (
-    "local gone = {} "
-    "for i = 3, #ARGV do "
-    "if redis.call('HEXISTS', KEYS[2], ARGV[i]) == 1 then gone[#gone + 1] = ARGV[i] end end "
-    "if #gone == 0 then redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2]) end "
-    "return gone"
+    "if (redis.call('GET', KEYS[1]) or '') ~= ARGV[3] then return {'conflict'} end "
+    "local reply = {'deleted'} "
+    "for i = 4, #ARGV do "
+    "if redis.call('HEXISTS', KEYS[2], ARGV[i]) == 1 then reply[#reply + 1] = ARGV[i] end end "
+    "if #reply > 1 then return reply end "
+    "redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2]) "
+    "return {'saved'}"
 )
+# 保存が競合したときに、読み直してやり直す回数の上限。
+_RECORDS_CONFLICT_RETRIES = 20
 
 # 直前の保存で、地点が削除済みのため保存されなかった干場名。_records_lock の中で参照する。
 _records_refused_spots = set()
+# 直前の保存で、別のプロセスがより後に変更していたため反映されなかった (日付, 干場名)。
+_records_superseded = set()
+# 直前の保存で新しくRedisへ入った変更の (日付, 干場名)。以前の保存に失敗して持ち越した
+# 分も含む（削除は含まない）。
+_records_newly_saved = set()
 
 
 def _upstash_command(command: list, timeout: int = 5):
@@ -3442,12 +3456,18 @@ def _upstash_command(command: list, timeout: int = 5):
     return item['result']
 
 
-def _records_set_unless_deleted(blob: str, names: list) -> list:
-    """削除済みの印が names に1つもなければ保存する。印のある名前を返す（空なら保存済み）。"""
-    return _upstash_command([
+def _records_set_unless_deleted(blob: str, names: list, expected: str | None) -> list | None:
+    """Redisの値が expected（None はキーなし）のままで、削除済みの印が names に1つもなければ保存する。
+
+    印のある名前を返す（空なら保存済み）。値が変わっていれば何もせずNoneを返す。
+    """
+    status, *gone = _upstash_command([
         'EVAL', _SAVE_RECORDS_LUA, '2', _RECORDS_REDIS_KEY, _DELETED_SPOTS_KEY,
-        json.dumps(blob), str(_RECORDS_REDIS_TTL), *names,
+        json.dumps(blob), str(_RECORDS_REDIS_TTL), expected or '', *names,
     ])
+    if status not in ('saved', 'deleted', 'conflict'):
+        raise RuntimeError(f'unexpected reply to the records save: {status}')
+    return None if status == 'conflict' else gone
 
 
 def _records_redis_save(df) -> bool:
@@ -3474,52 +3494,90 @@ def _records_redis_save_csv(csv_str: str, path: str) -> bool:
 
 
 def _records_redis_save_csv_locked(csv_str: str, path: str) -> bool:
-    """記録CSV全体をRedisへ保存する（Web・LINE共通）。
+    """記録CSV全体をRedisへ保存する（Web・LINE共通）。Trueは保存を確認できたときだけ返す。
+
+    読み込んだあとに別のプロセスが保存していたら、その内容を読み直し、こちらの変更だけを
+    重ねて保存し直す。path のローカルCSVも同じ内容にする。
 
     D1で削除された地点の行は保存せず、path のローカルCSVからも除く（残すと、次の
     別地点の保存で一緒にRedisへ入ってしまう）。除いた干場名は _records_refused_spots に入る。
     """
-    global _records_refused_spots, _records_synced_csv
-    _records_refused_spots = set()
+    global _records_refused_spots, _records_superseded, _records_newly_saved
+    _records_refused_spots, _records_superseded, _records_newly_saved = set(), set(), set()
     if _records_stale:
         app.logger.error('[records_redis] stored records could not be re-read — kept locally, saved with the next record')
         return False
-    rows = list(csv.DictReader(io.StringIO(csv_str)))
-    names = {r['name'] for r in rows if r.get('name')}
-    failures, last_error = 0, None
-    while failures < 2:
+    changed = _unsaved_record_keys(csv_str, _records_base_csv())
+
+    def write_local():
+        with open(path, 'w', encoding='utf-8', newline='') as f:
+            f.write(csv_str)
+
+    def saved(raw):
+        global _records_newly_saved
+        _records_mark_synced(raw, csv_str)
+        _records_newly_saved = {k for k in changed - _records_superseded if k in _records_by_key(csv_str)}
+        return True
+
+    failures, conflicts, last_error = 0, 0, None
+    present = set()  # 記録がすでにRedisにあると確認できた、印のある干場
+    blob = _redis_blob_encode(csv_str)
+    while failures < 2 and conflicts < _RECORDS_CONFLICT_RETRIES:
         try:
-            marked = set(_records_set_unless_deleted(_redis_blob_encode(csv_str), sorted(names)))
-            if not marked:
-                _records_synced_csv = csv_str
-                return True
+            names = {k[1] for k in _records_by_key(csv_str) if k[1]} - present
+            marked = _records_set_unless_deleted(blob, sorted(names), _records_synced_raw)
+            if marked == []:
+                return saved(json.dumps(blob))
+            if marked is None:
+                raw = _upstash_command(['GET', _RECORDS_REDIS_KEY])
+                if raw == json.dumps(blob):
+                    return saved(raw)  # 前回の保存は届いていて、応答だけが失われていた
+                conflicts += 1
+                stored = _decode_stored_records(raw)
+                csv_str = _merge_unsaved_records(stored, csv_str, _records_base_csv())
+                write_local()
+                _records_mark_synced(raw, stored)
+                blob, present = _redis_blob_encode(csv_str), set()
+                app.logger.warning('[records_redis] another process saved first — reapplied our changes (%d)', conflicts)
+                if conflicts > 1:
+                    time.sleep(random.uniform(0, 0.05 * conflicts))
+                continue
             # 記録がすでにRedisにある地点は削除されない（/deleteが記録を見つけて印を外す）。
             # その途中に当たっただけなので、保存済みの記録を捨てないこと。
+            marked = set(marked)
             stored = {r['name'] for r in csv.DictReader(io.StringIO(_stored_records_csv()))}
-            names -= marked
+            present |= marked & stored
             gone = marked - stored
             if gone:
-                for r in rows:
-                    if r['name'] in gone:
-                        app.logger.error('[records_redis] dropped a record of a deleted spot: %s', dict(r))
-                rows = [r for r in rows if r['name'] not in gone]
+                for key, row in _records_by_key(csv_str).items():
+                    if key[1] in gone:
+                        app.logger.error('[records_redis] dropped a record of a deleted spot: %s', dict(row))
                 csv_str = _drop_spots_from_csv(csv_str, gone)
-                with open(path, 'w', encoding='utf-8', newline='') as f:
-                    f.write(csv_str)
+                write_local()
+                blob = _redis_blob_encode(csv_str)
                 _records_refused_spots |= gone
         except Exception as e:
             last_error = str(e)
             failures += 1
             if failures == 1:
-                import time as _time
-                _time.sleep(0.5)
-    app.logger.error('[records_redis] save failed after retry — record may be lost on next deploy: %s', last_error)
+                time.sleep(0.5)
+    try:  # 最後の保存が届いていて、応答だけが失われた場合
+        raw = _upstash_command(['GET', _RECORDS_REDIS_KEY])
+        if raw == json.dumps(blob):
+            return saved(raw)
+    except Exception as e:
+        last_error = last_error or str(e)
+    app.logger.error('[records_redis] save failed after retry — record may be lost on next deploy: %s (conflicts=%d)',
+                     last_error, conflicts)
     return False
 
 
 def _stored_records_csv() -> str:
     """Redisにある記録CSV。まだなければヘッダーだけ。読めなければ例外を投げる。"""
-    raw = _upstash_command(['GET', _RECORDS_REDIS_KEY])
+    return _decode_stored_records(_upstash_command(['GET', _RECORDS_REDIS_KEY]))
+
+
+def _decode_stored_records(raw: str | None) -> str:
     if raw is None:
         return ','.join(RECORD_COLUMNS)
     csv_str = _redis_blob_decode(json.loads(raw))
@@ -3547,13 +3605,30 @@ _records_lock = threading.RLock()
 # ローカルのCSVとRedisが最後に一致していたときの内容。ローカルとの差が、Redisへの
 # 保存に失敗したままの変更になる（_records_redis_refresh）。
 _records_synced_csv = None
+# そのときのRedisの値そのもの（キーがなければNone）。保存は、Redisがこの値のままのとき
+# だけ成功する（_SAVE_RECORDS_LUA）。
+_records_synced_raw = None
 # 直前にRedisの最新の記録を読めなかった。上書きすると別のプロセスの記録を消しうるため、
 # ローカルにだけ書き、Redisへの保存は次に読めたときに回す。
 _records_stale = False
 
 
+def _records_mark_synced(raw: str | None, csv_str: str) -> None:
+    global _records_synced_raw, _records_synced_csv
+    _records_synced_raw, _records_synced_csv = raw, csv_str
+
+
+def _records_base_csv() -> str:
+    """ローカルの未保存の変更を求める基準。わからなければ、すべて未保存とみなす。"""
+    return ','.join(RECORD_COLUMNS) if _records_synced_csv is None else _records_synced_csv
+
+
 def _records_key_confirmed_absent() -> bool:
     """Redisに記録が本当に無いか。_obs_redis_get()のNoneは通信失敗と区別できない。"""
+    return _redis_key_confirmed_absent(_RECORDS_REDIS_KEY)
+
+
+def _redis_key_confirmed_absent(key: str) -> bool:
     rest_url = os.environ.get('UPSTASH_REDIS_REST_URL', '').strip().rstrip('/')
     token    = os.environ.get('UPSTASH_REDIS_REST_TOKEN', '')
     if not rest_url or not token:
@@ -3562,7 +3637,7 @@ def _records_key_confirmed_absent() -> bool:
         resp = requests.post(
             f'{rest_url}/pipeline',
             headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
-            json=[['EXISTS', _RECORDS_REDIS_KEY]],
+            json=[['EXISTS', key]],
             timeout=3,
         )
         return resp.json()[0].get('result') == 0
@@ -3573,6 +3648,14 @@ def _records_key_confirmed_absent() -> bool:
 def _looks_like_records_csv(csv_str: str) -> bool:
     header = csv_str.lstrip('\ufeff').split('\n', 1)[0].strip().split(',')
     return {'date', 'name', 'result'} <= set(header)
+
+
+def _read_local_records(path) -> str | None:
+    try:
+        with open(path, 'r', encoding='utf-8', newline='') as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
 
 
 def _records_redis_restore(path=None) -> bool:
@@ -3593,14 +3676,15 @@ def _records_redis_restore(path=None) -> bool:
     再試行する（その間は _records_restore_blocked が書き込みを止める）。
     Returns True if restored from Redis, False otherwise.
     """
-    global _records_restore_attempted, _records_restore_blocked, _records_synced_csv, _records_stale
+    global _records_restore_attempted, _records_restore_blocked, _records_synced_csv, _records_stale, _records_synced_raw
     with _records_lock:
         if _records_restore_attempted:
             return False
-        _records_synced_csv, _records_stale = None, False
+        _records_synced_csv, _records_synced_raw, _records_stale = None, None, False
         raw = _obs_redis_get(_RECORDS_REDIS_KEY)
         if raw is None and _records_key_confirmed_absent():
             _records_restore_attempted, _records_restore_blocked = True, False
+            _records_synced_csv = _read_local_records(path or RECORD_FILE)
             return False
         csv_str = _redis_blob_decode(raw) if isinstance(raw, str) else ''
         if not _looks_like_records_csv(csv_str):
@@ -3615,7 +3699,7 @@ def _records_redis_restore(path=None) -> bool:
             app.logger.error('[records_redis] restore error: %s', e)
             return False
         _records_restore_attempted, _records_restore_blocked = True, False
-        _records_synced_csv = csv_str
+        _records_mark_synced(json.dumps(raw), csv_str)
         app.logger.info('[records_redis] restored hoshiba_records.csv from Redis (%d chars)', len(csv_str))
         return True
 
@@ -3624,10 +3708,11 @@ def _records_redis_refresh(path=None) -> None:
     """復元済みのローカルCSVに、別のプロセスがRedisへ保存した変更を取り込む。
 
     デプロイの切り替え中は新旧2つのプロセスが並行して動く。保存はCSV全体の上書き
-    なので、取り込まずに保存すると、もう一方が保存した記録を消してしまう。
+    なので、先に取り込んでおく。取り込んだ後に保存された分は、保存時の比較で見つける
+    （_records_redis_save_csv_locked）。
     読めなければ _records_stale を立てる（保存側はRedisを上書きしない）。
     """
-    global _records_stale, _records_synced_csv
+    global _records_stale, _records_synced_raw
     path = path or RECORD_FILE
     with _records_lock:
         _records_stale = False
@@ -3635,6 +3720,7 @@ def _records_redis_refresh(path=None) -> None:
             return
         raw = _obs_redis_get(_RECORDS_REDIS_KEY)
         if raw is None and _records_key_confirmed_absent():
+            _records_synced_raw = None
             return
         stored = _redis_blob_decode(raw) if isinstance(raw, str) else ''
         if not _looks_like_records_csv(stored):
@@ -3642,46 +3728,71 @@ def _records_redis_refresh(path=None) -> None:
             app.logger.error('[records_redis] could not re-read the stored records — saving locally only until it succeeds')
             return
         if stored != _records_synced_csv:
-            try:
-                with open(path, 'r', encoding='utf-8', newline='') as f:
-                    local = f.read()
-            except FileNotFoundError:
-                local = stored
-            merged = _merge_unsaved_records(stored, local, _records_synced_csv or local)
+            local = _read_local_records(path)
+            if local is None:
+                merged = stored
+            else:
+                merged = _merge_unsaved_records(stored, local, local if _records_synced_csv is None else _records_synced_csv)
             tmp = f'{path}.tmp'
             with open(tmp, 'w', encoding='utf-8', newline='') as f:
                 f.write(merged)
             os.replace(tmp, path)
-            _records_synced_csv = stored
+        _records_mark_synced(json.dumps(raw), stored)
+
+
+def _records_by_key(csv_str: str) -> dict:
+    return {(r.get('date'), r.get('name')): r for r in csv.DictReader(io.StringIO(csv_str))}
+
+
+def _record_version(row):
+    return row and (row.get('result'), row.get('recorded_at') or '')
+
+
+def _unsaved_record_keys(local: str, base: str) -> set:
+    """base から local までに追加・変更・削除された記録の (日付, 干場名)。"""
+    ours, before = _records_by_key(local), _records_by_key(base)
+    return {k for k in {**before, **ours} if _record_version(ours.get(k)) != _record_version(before.get(k))}
 
 
 def _merge_unsaved_records(stored: str, local: str, base: str) -> str:
-    """stored（Redis）に、base から local までの変更（保存に失敗した分）を重ねたCSVを返す。
+    """stored（Redis）に、base から local までの変更（まだ保存できていない分）を重ねたCSVを返す。
 
-    同じ記録をもう一方のプロセスがより後に変更していれば、そちらを優先する。
+    別の干場・別の日の記録は両方とも残る。同じ干場・同じ日の記録をもう一方のプロセスが
+    より後に変更していれば、そちらを優先して _records_superseded に入れる。こちらが後なら、
+    もう一方の記録の訂正として扱う。
     """
-    def by_key(csv_str):
-        return {(r.get('date'), r.get('name')): r for r in csv.DictReader(io.StringIO(csv_str))}
-
-    def version(row):
-        return row and (row.get('result'), row.get('recorded_at') or '')
-
-    rows, ours, before = by_key(stored), by_key(local), by_key(base)
-    unsaved = [k for k in {**before, **ours} if version(ours.get(k)) != version(before.get(k))]
+    rows, ours, before = _records_by_key(stored), _records_by_key(local), _records_by_key(base)
+    unsaved = _unsaved_record_keys(local, base)
     if not unsaved:
         return stored
-    for key in unsaved:
-        ours_at = (ours.get(key) or before[key]).get('recorded_at') or ''
-        if key in rows and (rows[key].get('recorded_at') or '') > ours_at:
+    for key in [k for k in {**before, **ours} if k in unsaved]:
+        mine, theirs = ours.get(key), rows.get(key)
+        if mine and _record_version(theirs) == _record_version(mine):
+            continue  # すでに保存されている
+        ours_at = (mine or before[key]).get('recorded_at') or ''
+        if theirs and (theirs.get('recorded_at') or '') > ours_at:
+            app.logger.warning('[records_redis] a newer change by another process was kept: %s, ours was: %s', theirs, mine)
+            _records_superseded.add(key)
             continue
         rows.pop(key, None)
-        if key in ours:
-            rows[key] = ours[key]
+        if mine:
+            if theirs and _record_version(theirs) != _record_version(before.get(key)):
+                app.logger.warning('[records_redis] another process saved the same record first: %s, now: %s', theirs, mine)
+                mine = {**mine, 'correction_count': max(_int_or_zero(mine.get('correction_count')),
+                                                        _int_or_zero(theirs.get('correction_count')) + 1)}
+            rows[key] = mine
     out = io.StringIO()
     writer = csv.DictWriter(out, fieldnames=RECORD_COLUMNS, restval='', extrasaction='ignore', lineterminator='\n')
     writer.writeheader()
     writer.writerows(rows.values())
     return out.getvalue()
+
+
+def _int_or_zero(value) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _load_records_for_update():
@@ -3815,6 +3926,11 @@ def _read_feedback_rows(match) -> pd.DataFrame:
     return df
 
 
+def _feedback_log_readable() -> bool:
+    """ローカルに feedback_log.csv があるか、Redisにもまだ無いと確認できたか。"""
+    return os.path.exists(FEEDBACK_FILE) or _redis_key_confirmed_absent(_FEEDBACK_REDIS_KEY)
+
+
 def _replace_feedback_rows(match, df) -> int:
     """match が真の行を df の行で置き換え、ほかの行は書き換えずに残す。残した行数を返す。
 
@@ -3822,6 +3938,9 @@ def _replace_feedback_rows(match, df) -> int:
     行を取り除くための空のDataFrame）。一時ファイルに書き終えてから差し替えるので、
     途中で落ちても元のファイルは壊れない。
     """
+    if not _feedback_log_readable():
+        # 復元に失敗したまま書くと、この日の行だけのファイルでRedisの全履歴を上書きする
+        raise RuntimeError('the stored feedback log could not be restored — refusing to overwrite it')
     kept = 0
     tmp_path = f'{FEEDBACK_FILE}.tmp'
     new_rows = csv.reader(io.StringIO(df.to_csv(index=False)))
@@ -4463,128 +4582,156 @@ def get_accuracy_sheet_summaries():
 
 
 @_with_feedback_lock
-def _record_forecast_feedback(name, date_str, result):
-    """
-    記録追加・更新のたびに呼び出す。
-    forecast:hist:{name}:{target_date}（Redis, 主）と forecast_history/{name}/
-    （ローカル, 副）から対象日の予報スナップショットを検索し、予報判定と実結果の
-    正誤を feedback_log.csv に記録する。記録が訂正された場合は既存行を上書きする。
+def _saved_forecasts_for(name: str, target_yyyymmdd: str) -> tuple[list, bool]:
+    """対象日の予報スナップショット（Redis, 主 / ローカルJSON, 副）。
 
-    2026-08-08修正: 以前はローカルディスクのJSONファイルのみを参照していたが、
-    Renderのディスクは再デプロイのたびに消去されるため、記録が提出される時点で
-    対象の予報スナップショットがローカルに残っている確率は非常に低く、
-    judgment_correct が実質的に一度も書き込まれていなかった
-    （本番で has_drying_record=True の行が0件という形で発覚）。
-    _save_forecast_history() が既に書き込んでいる forecast:hist:{name}:{YYYYMMDD}
-    のRedisリスト（保存側は既にRedis主体で永続化済み）を主として読み、
-    ローカルJSONはRedis欠落時のフォールバックとする。
+    2つ目は「確認できたか」。空のリストとFalseの組は、予報がないのではなく読めなかった。
+    """
+    key = f'forecast:hist:{name}:{target_yyyymmdd}'
+    found = _obs_redis_get(key)
+    confirmed = bool(found) or _redis_key_confirmed_absent(key)
+    if not confirmed:
+        found = _obs_redis_get(key)
+        confirmed = bool(found)
+    if found:
+        return found, True
+
+    import glob as _glob
+    found = []
+    for fc_file in _glob.glob(os.path.join(FORECAST_HISTORY_DIR, name, f'forecast_*_for_{target_yyyymmdd}.json')):
+        try:
+            with open(fc_file, 'r', encoding='utf-8') as f:
+                found.append(json.load(f))
+        except Exception as e:
+            app.logger.error('[feedback] parse error %s: %s', fc_file, e)
+    return found, confirmed or bool(found)
+
+
+def _plan_record_feedback(name: str, date_str: str, result: str, now_jst: str):
+    """記録1件を精度検証データへ反映した場合の、対象日の全行を作る（書き込みはしない）。
+
+    照合に使うのは当時保存された予報だけ。予報履歴（90日で消える）と、すでに
+    feedback_log にある行（予報の判定つき。365日残る）の両方を見る。
+
+    Returns: (状態, 対象日の行, 反映する days_ahead のリスト)
+      状態は reflect（反映する行がある）/ already（反映済み）/ no_forecast（当時の予報が
+      どこにもなく照合できない）/ unconfirmed（予報の有無を確認できなかった）
+    """
+    target_date_str = date_str.replace('-', '')
+    forecasts, confirmed = _saved_forecasts_for(name, target_date_str)
+    actual_label = _result_to_label(result)
+    spot_meta = _load_spot_metadata_map().get(name, {})
+    fb_df = _read_feedback_rows(lambda d: d == date_str)
+    confirmed = confirmed and _feedback_log_readable()
+
+    new_rows, touched, found = [], [], False
+
+    def reflect(mask, label):
+        """既存の行に反映する。干し記録の列だけを変える（降水照合の列は _auto_compare が担当）。"""
+        correct = (actual_label == label)
+        rows = fb_df[mask]
+        if ((rows['has_drying_record'] == True) & (rows['actual_result'] == result)  # noqa: E712
+                & (rows['judgment_correct'] == correct)).all():
+            return False
+        fb_df.loc[mask, 'actual_result']     = result
+        fb_df.loc[mask, 'actual_label']      = actual_label
+        fb_df.loc[mask, 'judgment_correct']  = correct
+        fb_df.loc[mask, 'has_drying_record'] = True
+        fb_df.loc[mask, 'recorded_at']       = now_jst
+        for meta_col in ('town', 'district', 'buraku'):
+            if spot_meta.get(meta_col) is not None:
+                fb_df.loc[mask, meta_col] = spot_meta[meta_col]
+        return True
+
+    seen = set()
+    for fc_data in forecasts:
+        try:
+            forecast_date_str = fc_data.get('forecast_date', '')
+            if not forecast_date_str:
+                continue
+            try:
+                days_ahead = (datetime.strptime(target_date_str, '%Y%m%d')
+                              - datetime.strptime(forecast_date_str, '%Y%m%d')).days
+            except ValueError:
+                days_ahead = None
+            found = True
+            seen.add(days_ahead)
+
+            fc_suit   = fc_data.get('suitability', '')
+            # precipitation_0416（04:00-16:00積算）を優先。旧データは24時間積算で代替
+            fc_precip = fc_data.get('precipitation_0416', fc_data.get('precipitation')) or 0.0
+            fc_label  = _suitability_to_label(fc_suit)
+
+            # 同一 date + spot_name + days_ahead の行は上書き（訂正対応）
+            mask = (fb_df['spot_name'] == name) & (fb_df['days_ahead'] == days_ahead)
+            if mask.any():
+                if reflect(mask, fc_label):
+                    touched.append(days_ahead)
+                continue
+            touched.append(days_ahead)
+            new_rows.append({
+                'date':                  date_str,
+                'spot_name':             name,
+                'days_ahead':            days_ahead,
+                'town':                  spot_meta.get('town'),
+                'district':              spot_meta.get('district'),
+                'buraku':                spot_meta.get('buraku'),
+                'actual_result':         result,
+                'actual_label':          actual_label,
+                'forecast_score':        fc_data.get('drying_score'),
+                'forecast_suitability':  fc_suit,
+                'forecast_precip_mm':    fc_precip,
+                'forecast_rain':         fc_precip > 0.0,
+                'forecast_label':        fc_label,
+                'judgment_correct':      actual_label == fc_label,
+                'has_drying_record':     True,
+                'recorded_at':           now_jst,
+            })
+        except Exception as e:
+            app.logger.error('[feedback] parse error for %s %s: %s', name, date_str, e)
+
+    # 予報履歴はもうないが、当時の予報との照合行が残っている場合
+    kept = fb_df[(fb_df['spot_name'] == name) & fb_df['forecast_label'].notna() & ~fb_df['days_ahead'].isin(seen)]
+    for idx, row in kept.iterrows():
+        found = True
+        if reflect(fb_df.index == idx, row['forecast_label']):
+            touched.append(row['days_ahead'])
+
+    if new_rows:
+        fb_df = pd.concat([fb_df, pd.DataFrame(new_rows)], ignore_index=True)
+    if touched:
+        return 'reflect', fb_df, [None if d is None or pd.isna(d) else int(d) for d in touched]
+    if found:
+        return 'already', fb_df, []
+    return ('no_forecast' if confirmed else 'unconfirmed'), fb_df, []
+
+
+@_with_feedback_lock
+def _record_forecast_feedback(name, date_str, result):
+    """記録の追加・訂正のたびに、当時の予報の判定と実際の結果を照合して feedback_log.csv に書く。
+
+    Web（/record）とLINE（line_integration.py）の両方から、記録の保存を確認できたあとに
+    _reflect_saved_records() 経由で呼ぶ。毎日3:00の照合は前日の記録しか拾わないため、
+    ここを通らない記録は、日付が前日より前だと精度検証に入らない。
+
+    失敗しても例外は投げない。反映できなかった記録は /api/validation/feedback/reapply で
+    あとから反映できる。
+    Returns: _plan_record_feedback() の状態。反映したら 'reflected'、失敗したら 'error'
     """
     try:
-        from datetime import datetime as _dt, timezone as _tz2, timedelta as _td2
-
-        target_date_str = date_str.replace('-', '')
-
-        fc_data_list = []
-        try:
-            fc_data_list = _obs_redis_get(f'forecast:hist:{name}:{target_date_str}') or []
-        except Exception as e:
-            print(f'[feedback] redis history read error {name} {target_date_str}: {e}')
-
-        if not fc_data_list:
-            import glob as _glob
-            spot_dir = os.path.join(FORECAST_HISTORY_DIR, name)
-            fc_files = _glob.glob(os.path.join(spot_dir, f'forecast_*_for_{target_date_str}.json'))
-            for fc_file in fc_files:
-                try:
-                    with open(fc_file, 'r', encoding='utf-8') as f:
-                        fc_data_list.append(json.load(f))
-                except Exception as e:
-                    print(f'[feedback] parse error {fc_file}: {e}')
-
-        if not fc_data_list:
-            return  # 予報履歴なし（Redis・ローカル共に無し）→ フィードバック不可
-
-        actual_label = _result_to_label(result)
-        jst = _tz2(_td2(hours=9))
-        now_jst = _dt.now(jst).strftime("%Y-%m-%dT%H:%M:%S+09:00")
-        spot_meta = _load_spot_metadata_map().get(name, {})
-
-        # 既存フィードバックログを読み込み
         _feedback_log_redis_restore()  # デプロイ後にローカルファイルが消えていれば Redis から復元
-        def same_day(d):
-            return d == date_str
-        fb_df = _read_feedback_rows(same_day)
-
-        new_rows = []
-        for fc_data in fc_data_list:
-            try:
-                forecast_date_str = fc_data.get('forecast_date', '')
-                if not forecast_date_str:
-                    continue
-
-                try:
-                    fc_dt = _dt.strptime(forecast_date_str, '%Y%m%d')
-                    tg_dt = _dt.strptime(target_date_str, '%Y%m%d')
-                    days_ahead = (tg_dt - fc_dt).days
-                except ValueError:
-                    days_ahead = None
-
-                fc_score  = fc_data.get('drying_score')
-                fc_suit   = fc_data.get('suitability', '')
-                # precipitation_0416（04:00-16:00積算）を優先。旧データは24時間積算で代替
-                fc_precip = fc_data.get('precipitation_0416', fc_data.get('precipitation')) or 0.0
-                fc_label  = _suitability_to_label(fc_suit)
-                correct   = (actual_label == fc_label)
-
-                # 同一 date + spot_name + days_ahead の行は上書き（訂正対応）
-                mask = (
-                    (fb_df['date'] == date_str) &
-                    (fb_df['spot_name'] == name) &
-                    (fb_df['days_ahead'] == days_ahead)
-                )
-                if mask.any():
-                    # 干し記録フィールドのみ更新（降水照合フィールドは _auto_compare が担当）
-                    fb_df.loc[mask, 'actual_result']    = result
-                    fb_df.loc[mask, 'actual_label']     = actual_label
-                    fb_df.loc[mask, 'judgment_correct'] = correct
-                    fb_df.loc[mask, 'has_drying_record'] = True
-                    fb_df.loc[mask, 'recorded_at']      = now_jst
-                    for meta_col in ('town', 'district', 'buraku'):
-                        if spot_meta.get(meta_col) is not None:
-                            fb_df.loc[mask, meta_col] = spot_meta[meta_col]
-                else:
-                    new_rows.append({
-                        'date':                  date_str,
-                        'spot_name':             name,
-                        'days_ahead':            days_ahead,
-                        'town':                  spot_meta.get('town'),
-                        'district':              spot_meta.get('district'),
-                        'buraku':                spot_meta.get('buraku'),
-                        'actual_result':         result,
-                        'actual_label':          actual_label,
-                        'forecast_score':        fc_score,
-                        'forecast_suitability':  fc_suit,
-                        'forecast_precip_mm':    fc_precip,
-                        'forecast_rain':         fc_precip > 0.0,
-                        'forecast_label':        fc_label,
-                        'judgment_correct':      correct,
-                        'has_drying_record':     True,
-                        'recorded_at':           now_jst,
-                    })
-            except Exception as e:
-                print(f'[feedback] parse error for {name} {date_str}: {e}')
-
-        if new_rows:
-            fb_df = pd.concat([fb_df, pd.DataFrame(new_rows)], ignore_index=True)
-
-        _replace_feedback_rows(same_day, fb_df)
-        # 主: デプロイをまたいで永続化（_auto_compare_precip_forecast()の定期実行を待たず、
-        # 記録提出のたびに即座に保護する。records/2026-08-08と同じ理由）。
-        _feedback_log_redis_save(FEEDBACK_FILE)
-        print(f'[feedback] {name} {date_str} → {result} ({len(fc_data_list)} forecast(s) evaluated)')
-
+        now_jst = datetime.now(tz=JST).strftime('%Y-%m-%dT%H:%M:%S+09:00')
+        status, day_rows, touched = _plan_record_feedback(name, date_str, result, now_jst)
+        if status == 'reflect':
+            _replace_feedback_rows(lambda d: d == date_str, day_rows)
+            # 主: デプロイをまたいで永続化（毎日の照合を待たず、すぐ保護する）
+            status = 'reflected' if _feedback_log_redis_save(FEEDBACK_FILE) else 'not_persisted'
+        log = app.logger.info if status in ('reflected', 'already') else app.logger.warning
+        log('[feedback] %s %s → %s: %s (%d forecast(s) updated)', name, date_str, result, status, len(touched))
+        return status
     except Exception as e:
-        print(f'[feedback] error: {e}')
+        app.logger.error('[feedback] %s %s not reflected: %s', name, date_str, e)
+        return 'error'
 
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -4599,6 +4746,16 @@ def _load_records():
     """
     if not _records_redis_restore():
         _records_redis_refresh()
+    df = _read_records_file()
+    if len(df) > 0 and _obs_redis_get(_RECORDS_REDIS_KEY) is None and _records_key_confirmed_absent():
+        _records_redis_save(df)
+        # 保存が競合すると、ローカルCSVは別のプロセスが先に保存した内容に置き換わる。
+        # 古い df を返すと、次の保存でその内容を消してしまう。
+        df = _read_records_file()
+    return df
+
+
+def _read_records_file():
     try:
         df = pd.read_csv(RECORD_FILE)
     except FileNotFoundError:
@@ -4606,10 +4763,30 @@ def _load_records():
     for col in RECORD_COLUMNS:
         if col not in df.columns:
             df[col] = None
-    df = df[RECORD_COLUMNS]
-    if len(df) > 0 and _obs_redis_get(_RECORDS_REDIS_KEY) is None and _records_key_confirmed_absent():
-        _records_redis_save(df)
-    return df
+    return df[RECORD_COLUMNS]
+
+def _record_superseded_response():
+    return jsonify({
+        "status": "error",
+        "message": "同じ干場・同じ日の記録が、別の操作で先に更新されました。今の記録を確認してから、必要ならもう一度操作してください。",
+        "restriction_type": "record_conflict",
+    }), 409
+
+
+def _reflect_saved_records(df, own_key=None) -> None:
+    """直前の保存でRedisに入った記録を、精度検証データへ反映する。
+
+    前の保存に失敗して持ち越した記録も、ここで一緒に反映する（保存を確認できるまで
+    反映しないため、反映されるのは保存されている記録だけになる）。
+    """
+    keys = set(_records_newly_saved)
+    if own_key:
+        keys.add(own_key)
+    for date, name in sorted(keys - _records_superseded):
+        rows = df[(df["name"] == name) & (df["date"] == date)]
+        if len(rows):
+            _record_forecast_feedback(name, date, rows.iloc[-1]["result"])
+
 
 def _correction_count(row) -> int:
     """訂正回数。この列がなかった2025年の記録はNaNになる（NaNは真なので `or 0` では防げない）。"""
@@ -4717,14 +4894,21 @@ def add_record():
                 '[add_record] Redis persistence failed for %s (%s) — local-only, at risk on next deploy',
                 name, date,
             )
-
+            return jsonify({
+                "status": "error",
+                "message": "記録を確実に保存できませんでした。このままだと消える可能性があります。"
+                           "少し時間をおいて、もう一度保存してください。",
+                "redis_persisted": False,
+            }), 503
         # 予報精度フィードバックを自動記録（失敗してもメインの記録保存には影響しない）
-        _record_forecast_feedback(name, date, result)
+        _reflect_saved_records(df, (date, name))
+        if (date, name) in _records_superseded:
+            return _record_superseded_response()
 
         return jsonify({
             "status": "success",
             "message": message,
-            "redis_persisted": redis_persisted,
+            "redis_persisted": True,
         })
 
     except Exception as e:
@@ -4803,14 +4987,67 @@ def delete_record(name, date):
                 '[delete_record] Redis persistence failed for %s (%s) — local-only, at risk on next deploy',
                 name, date,
             )
+            return jsonify({
+                "status": "error",
+                "message": "記録の削除を確実に保存できませんでした。元に戻る可能性があります。"
+                           "少し時間をおいてから、記録が残っていないか確認してください。",
+                "redis_persisted": False,
+            }), 503
+        _reflect_saved_records(df)
+        if (date, name) in _records_superseded:
+            return _record_superseded_response()
         return jsonify({
             "status": "success",
             "message": f"記録を削除しました: {name} ({date})",
             "removed": removed,
-            "redis_persisted": redis_persisted,
+            "redis_persisted": True,
         })
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route('/api/validation/feedback/reapply', methods=['POST'])
+@limiter.limit("20 per hour")
+@_with_records_lock
+def reapply_record_feedback():
+    """保存済みの乾燥記録を精度検証データへ反映し直す（管理者専用）。
+
+    JSON: start, end（記録の対象日 YYYY-MM-DD、両端を含む31日以内）、spot（任意）、
+    apply（trueのときだけ書き込む。省略時は何も書かず、反映される内容だけを返す）。
+    当時の予報がない記録は no_forecast として返し、何も作らない。
+    """
+    auth_error = _check_admin_secret()
+    if auth_error:
+        return auth_error
+    data = request.get_json(silent=True) or {}
+    try:
+        start_date = datetime.strptime(str(data.get('start')), '%Y-%m-%d').date()
+        end_date = datetime.strptime(str(data.get('end')), '%Y-%m-%d').date()
+    except ValueError:
+        return jsonify({'status': 'error', 'message': 'start and end must both be YYYY-MM-DD'}), 400
+    if not 0 <= (end_date - start_date).days <= 30:
+        return jsonify({'status': 'error', 'message': 'the range must be 1 to 31 days'}), 400
+    apply_changes = data.get('apply') is True
+    try:
+        df = _load_records_for_update()
+        df = df[df['date'].astype(str).between(start_date.isoformat(), end_date.isoformat())]
+        if data.get('spot'):
+            df = df[df['name'] == data['spot']]
+        with _feedback_lock:
+            _feedback_log_redis_restore()
+            results = []
+            for _, row in df.sort_values(['date', 'name']).iterrows():
+                status, _rows, days = _plan_record_feedback(row['name'], row['date'], row['result'], '')
+                if apply_changes and status == 'reflect':
+                    status = _record_forecast_feedback(row['name'], row['date'], row['result'])
+                results.append({'date': row['date'], 'name': row['name'], 'result': row['result'],
+                                'status': status, 'days_ahead': days})
+        counts = {}
+        for r in results:
+            counts[r['status']] = counts.get(r['status'], 0) + 1
+        return jsonify({'status': 'ok', 'applied': apply_changes, 'counts': counts, 'records': results})
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
 
 @app.route('/api/records/recent', methods=['GET'])
 @limiter.limit("20 per hour")
@@ -10436,6 +10673,19 @@ def _check_redis_persistence(date_str: str) -> dict:
     return {'all_ok': all_ok, 'checks': checks}
 
 
+def _why_not_reflected(date_str, name) -> str:
+    """feedback_log に予報の行がない記録が、精度検証に入っていない理由。
+
+    unreflected: 当時の予報があるのに反映されていない（不具合。reapplyで反映できる）
+    no_forecast: 当時の予報がどこにも保存されておらず、照合できない
+    unconfirmed: 予報の有無を確認できなかった
+    """
+    forecasts, confirmed = _saved_forecasts_for(str(name), str(date_str).replace('-', ''))
+    if forecasts:
+        return 'unreflected'
+    return 'no_forecast' if confirmed and _feedback_log_readable() else 'unconfirmed'
+
+
 def _check_records_have_feedback(hours_back: int = 48) -> dict:
     """記録が提出されたのに feedback_log.csv に一切反映されていないケースを検出する。
 
@@ -10452,29 +10702,39 @@ def _check_records_have_feedback(hours_back: int = 48) -> dict:
         return {'ok': True, 'checked': 0, 'missing_count': 0, 'missing': [],
                 'note': '直近の記録なし'}
 
+    cutoff = pd.Timestamp.now(tz='UTC') - pd.Timedelta(hours=hours_back)
+    recorded_at = pd.to_datetime(records_df['recorded_at'], errors='coerce', utc=True)
+    recent = records_df[recorded_at >= cutoff]
+    recent_dates = set(recent['date'])
+
     _feedback_log_redis_restore()
-    has_feedback = set()
+    has_feedback, has_forecast_row = set(), set()
     if os.path.exists(FEEDBACK_FILE):
-        wanted = {'date', 'spot_name', 'has_drying_record'}
+        wanted = {'date', 'spot_name', 'has_drying_record', 'forecast_label'}
         for chunk in pd.read_csv(FEEDBACK_FILE, usecols=lambda c: c in wanted, chunksize=20000):
             if 'has_drying_record' in chunk.columns:
                 matched = chunk[chunk['has_drying_record'] == True]
                 has_feedback.update(zip(matched.get('date', []), matched.get('spot_name', [])))
-
-    cutoff = pd.Timestamp.now(tz='UTC') - pd.Timedelta(hours=hours_back)
-    recorded_at = pd.to_datetime(records_df['recorded_at'], errors='coerce', utc=True)
-    recent = records_df[recorded_at >= cutoff]
+            if 'forecast_label' in chunk.columns:
+                judged = chunk[chunk['date'].isin(recent_dates) & chunk['forecast_label'].notna()]
+                has_forecast_row.update(zip(judged['date'], judged['spot_name']))
 
     missing = []
     for _, row in recent.iterrows():
         key = (row.get('date'), row.get('name'))
         if key not in has_feedback:
-            missing.append({'date': row.get('date'), 'name': row.get('name'), 'result': row.get('result')})
+            missing.append({'date': row.get('date'), 'name': row.get('name'), 'result': row.get('result'),
+                            'recorded_at': row.get('recorded_at'),
+                            'reason': 'unreflected' if key in has_forecast_row else _why_not_reflected(*key)})
 
+    # 未反映は理由によらずすべて missing_count に数える。内訳は、直せるもの（unreflected）と
+    # 当時の予報がなく照合できないもの（no_forecast）を分けるためだけに使う。
+    reasons = [m['reason'] for m in missing]
     return {
         'ok':            len(missing) == 0,
         'checked':       len(recent),
         'missing_count': len(missing),
+        'missing_by_reason': {r: reasons.count(r) for r in ('unreflected', 'no_forecast', 'unconfirmed')},
         'missing':       missing[:20],  # レポート肥大化防止のため上限
         'note':          f'直近{hours_back}時間に提出された記録のうちfeedback_log.csvに未反映のもの',
     }
@@ -10547,7 +10807,7 @@ def _daily_data_integrity_check(target_date: str | None = None) -> dict:
         records_feedback = _check_records_have_feedback()
     except Exception as e:
         app.logger.warning('[integrity] records_feedback error: %s', e)
-        records_feedback = {'ok': True, 'checked': 0, 'missing_count': 0, 'missing': [],
+        records_feedback = {'ok': False, 'checked': 0, 'missing_count': 0, 'missing': [],
                              'note': 'チェック自体が例外で失敗（要調査）'}
 
     # F. レポートをまとめて Redis に保存
@@ -10574,17 +10834,20 @@ def _daily_data_integrity_check(target_date: str | None = None) -> dict:
     status = 'OK' if report['overall_ok'] else 'INCOMPLETE'
     log_fn = app.logger.info if report['overall_ok'] else app.logger.warning
     log_fn(
-        '[integrity] %s %s | fc_spots=%d/334 | redis_all_ok=%s | amedas=%s | drying=%s | records_missing_feedback=%d',
+        '[integrity] %s %s | fc_spots=%d/334 | redis_all_ok=%s | amedas=%s | drying=%s | records_missing_feedback=%d %s',
         yesterday, status, fc_count, persistence['all_ok'],
         {sid: r.get('status', r.get('metrics', {}).get('precip_correct')) for sid, r in amedas_cmp.items()},
-        drying_accuracy, records_feedback['missing_count'],
+        drying_accuracy, records_feedback['missing_count'], records_feedback.get('missing_by_reason', ''),
     )
     if records_feedback['missing_count'] > 0:
+        by_reason = records_feedback['missing_by_reason']
         app.logger.error(
             '[integrity] CRITICAL: %d record(s) submitted recently have NO matching '
-            'feedback_log row (has_drying_record=True) — accuracy pipeline may be broken '
-            'again, same class of bug as 2026-08. Details: %s',
-            records_feedback['missing_count'], records_feedback['missing'],
+            'feedback_log row (has_drying_record=True): %d have a saved forecast and can be '
+            'reapplied (accuracy pipeline broken, same class of bug as 2026-08), %d have no '
+            'saved forecast to compare with, %d could not be checked. Details: %s',
+            records_feedback['missing_count'], by_reason['unreflected'], by_reason['no_forecast'],
+            by_reason['unconfirmed'], records_feedback['missing'],
         )
     return report
 

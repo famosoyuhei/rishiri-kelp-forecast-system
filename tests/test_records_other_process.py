@@ -11,6 +11,7 @@ Run from project root:
 """
 import csv
 import io
+import json
 
 import pytest
 
@@ -24,6 +25,7 @@ OLD, OTHER, MINE = "2026-07-01", "2026-08-11", "2026-08-12"
 class FakeRedis:
     def __init__(self):
         self.value, self.readable, self.writable = None, True, True
+        self.just_before_save = []  # what the other process does between our read and our save
 
     def rows(self):
         return {r["date"]: r for r in csv.DictReader(io.StringIO(start._redis_blob_decode(self.value)))}
@@ -49,11 +51,24 @@ def redis(tmp_path, monkeypatch):
     fake = FakeRedis()
     fake.store({OLD: {"date": OLD, "name": SPOT, "result": "完全乾燥", "recorded_at": "2026-07-01T16:00:00+09:00"}})
 
-    def write(blob, names):
+    def raw():
+        return None if fake.value is None else json.dumps(fake.value)
+
+    def write(blob, names, expected):  # same contract as start._SAVE_RECORDS_LUA
         if not fake.writable:
             raise RuntimeError("write failed")
+        if fake.just_before_save:
+            fake.just_before_save.pop(0)()
+        if raw() != expected:
+            return None
         fake.value = blob
         return []
+
+    def command(cmd):
+        assert cmd == ["GET", start._RECORDS_REDIS_KEY]
+        if not fake.readable:
+            raise RuntimeError("read failed")
+        return raw()
 
     path = str(tmp_path / "hoshiba_records.csv")
     monkeypatch.setattr(start, "RECORD_FILE", path)
@@ -64,6 +79,7 @@ def redis(tmp_path, monkeypatch):
     monkeypatch.setattr(start, "_records_stale", False, raising=False)
     monkeypatch.setattr(start, "_obs_redis_get", lambda key: fake.value if fake.readable else None)
     monkeypatch.setattr(start, "_records_set_unless_deleted", write)
+    monkeypatch.setattr(start, "_upstash_command", command)
     monkeypatch.setattr(start, "_records_key_confirmed_absent", lambda: fake.readable and fake.value is None)
     monkeypatch.setattr(start, "_record_forecast_feedback", lambda *a, **k: None)
     monkeypatch.setattr("time.sleep", lambda s: None)
@@ -148,10 +164,90 @@ def test_a_deletion_that_failed_to_persist_is_not_undone(redis):
 def test_nothing_is_overwritten_while_the_stored_records_cannot_be_read(redis, save):
     redis.other_process(OTHER)
     redis.readable = False
-    assert save(MINE) in [(200, {"status": "success", "redis_persisted": False,
-                                 "message": f"記録が追加されました: {SPOT} ({MINE}) - 完全乾燥"}), (True, False)]
+    if save is web:
+        status, body = web(MINE)
+        assert status == 503 and body["status"] == "error" and body["redis_persisted"] is False
+    else:
+        assert line(MINE) == (True, False)
     assert set(redis.rows()) == {OLD, OTHER}
     assert start.app.test_client().get(f"/record/{SPOT}/{OLD}").get_json()["exists"] is True
     redis.readable = True
     save("2026-08-13")
     assert set(redis.rows()) == {OLD, OTHER, MINE, "2026-08-13"}
+
+
+# --- the other process saves between our read and our save (T-022 P0-1) ---
+
+LATER, EARLIER = "2099-01-01T00:00:00+09:00", "2020-01-01T00:00:00+09:00"
+
+
+@pytest.mark.parametrize("save", [web, line])
+def test_independent_record_saved_in_between_is_kept(redis, save):
+    redis.just_before_save = [lambda: redis.other_process(OTHER), lambda: redis.other_process("2026-08-13")]
+    assert save(MINE)[0] in (200, True)
+    assert set(redis.rows()) == {OLD, OTHER, "2026-08-13", MINE}
+    assert start._records_synced_raw == json.dumps(redis.value)
+
+
+def test_same_record_saved_in_between_becomes_a_correction_of_it(redis):
+    redis.just_before_save = [lambda: redis.other_process(MINE, "半乾燥", EARLIER)]
+    assert web(MINE)[0] == 200
+    assert redis.rows()[MINE]["result"] == "完全乾燥" and redis.rows()[MINE]["correction_count"] == "1"
+
+
+def test_older_change_of_the_same_record_is_not_reported_as_saved(redis):
+    redis.just_before_save = [lambda: redis.other_process(MINE, "半乾燥", LATER)]
+    status, body = web(MINE)
+    assert status == 409 and body["status"] == "error"
+    assert redis.rows()[MINE]["result"] == "半乾燥"
+
+    redis.just_before_save = [lambda: redis.other_process(OTHER, "半乾燥", LATER)]
+    with pytest.raises(li.RecordSupersededError):
+        line(OTHER)
+
+    redis.just_before_save = [lambda: redis.other_process(OLD, "半乾燥", LATER)]
+    assert delete(OLD) == 409
+    assert OLD in redis.rows()
+
+
+def test_record_deleted_in_between_stays_deleted(redis):
+    redis.just_before_save = [lambda: redis.other_process(OLD, None)]
+    web(MINE)
+    assert set(redis.rows()) == {MINE}
+
+
+def test_gives_up_without_success_when_every_save_conflicts(redis):
+    n = iter(range(1000))
+    redis.just_before_save = [lambda: redis.other_process(OTHER, recorded_at=f"2026-08-11T10:{next(n):02d}:00+09:00")] * 50
+    status, body = web(MINE)
+    assert status == 503 and body["redis_persisted"] is False
+    assert MINE not in redis.rows()
+    redis.just_before_save = []
+    web("2026-08-13")  # nothing was lost meanwhile
+    assert set(redis.rows()) == {OLD, OTHER, MINE, "2026-08-13"}
+
+
+def test_first_save_to_an_empty_store_keeps_what_another_process_put_there(redis, monkeypatch):
+    """The git copy is written to an empty Redis; the other process gets there first."""
+    seed = redis.value
+    redis.value = None
+    monkeypatch.setattr(start, "_records_restore_attempted", False)
+
+    def other():
+        redis.value = seed
+        redis.other_process(OTHER)
+
+    redis.just_before_save = [other]
+    assert web(MINE)[0] == 200
+    assert set(redis.rows()) == {OLD, OTHER, MINE}
+
+
+def test_carried_over_record_is_reflected_when_it_is_finally_saved(redis, monkeypatch):
+    seen = []
+    monkeypatch.setattr(start, "_record_forecast_feedback", lambda name, date, result: seen.append(date))
+    redis.writable = False
+    web(MINE)
+    assert seen == []
+    redis.writable = True
+    line(OTHER)
+    assert sorted(seen) == sorted([MINE, OTHER])

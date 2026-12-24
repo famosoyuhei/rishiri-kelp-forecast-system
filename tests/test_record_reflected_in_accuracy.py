@@ -1,0 +1,174 @@
+"""
+Every stored drying record whose forecast of that time still exists must reach the
+accuracy data, whichever way it was entered; one without a forecast must be reported
+as such, never invented and never hidden (T-022 P0-2, 11 unreflected records on
+2026-12-24).
+
+    python -m pytest tests/test_record_reflected_in_accuracy.py -v
+"""
+import csv
+import json
+
+import pytest
+
+import start  # noqa: E402  (import before any env monkeypatching, see test_field_cache.py)
+import line_integration as li
+from test_line_record_preserves_history import HISTORY, redis, store  # noqa: F401
+
+SPOT, DAY = "H_1631_1434", "2026-08-01"
+REAL_FEEDBACK = start._record_forecast_feedback
+FC_KEY = f"forecast:hist:{SPOT}:20260801"
+
+# The records behind "records_missing_feedback=11" in the 2026-12-24 05:00 log.
+PRODUCTION_11 = [("H_2480_2198", d) for d in ("11", "12", "13", "16", "30")] + \
+                [("H_1631_1434", d) for d in ("15", "20", "21", "22", "23")] + [("H_1094_2687", "23")]
+
+
+def forecast(issued="20260731", suitability="poor"):
+    return {"forecast_date": issued, "suitability": suitability, "drying_score": 30, "precipitation_0416": 0.0}
+
+
+@pytest.fixture
+def app(redis, tmp_path, monkeypatch):  # noqa: F811
+    store(redis, HISTORY)
+    monkeypatch.setattr(start, "_record_forecast_feedback", REAL_FEEDBACK)
+    monkeypatch.setattr(start, "FEEDBACK_FILE", str(tmp_path / "feedback_log.csv"))
+    monkeypatch.setattr(start, "FORECAST_HISTORY_DIR", str(tmp_path / "none"))
+    monkeypatch.setattr(start, "_load_spot_metadata_map", lambda: {})
+    monkeypatch.setenv("LINE_ADMIN_NOTIFY_SECRET", "s")
+    (tmp_path / "hoshiba_spots.csv").write_text(
+        "name,lat,lon\nH_1631_1434,45.1,141.1\nH_2480_2198,45.2,141.2\nH_1094_2687,45.1,141.2\n", encoding="utf-8")
+    redis.feedback = tmp_path / "feedback_log.csv"
+    return redis
+
+
+def web(name=SPOT, date=DAY, result="完全乾燥"):
+    return start.app.test_client().post("/record", json={"name": name, "date": date, "result": result}).get_json()
+
+
+def line(name=SPOT, date=DAY, result="完全乾燥"):
+    return li.write_line_record_detailed(name, date, result)
+
+
+def judged(fake):
+    """{(date, spot, days_ahead): judgment_correct} of rows that carry a record."""
+    if not fake.feedback.exists():
+        return {}
+    with open(fake.feedback, encoding="utf-8", newline="") as f:
+        return {(r["date"], r["spot_name"], r["days_ahead"]): r["judgment_correct"]
+                for r in csv.DictReader(f) if r["has_drying_record"] == "True"}
+
+
+def reapply(**body):
+    resp = start.app.test_client().post("/api/validation/feedback/reapply", headers={"X-Admin-Secret": "s"},
+                                        json={"start": DAY, "end": DAY, **body})
+    return resp.status_code, resp.get_json()
+
+
+@pytest.mark.parametrize("save", [web, line])
+def test_record_of_a_past_day_is_reflected(app, save):
+    app.data[FC_KEY] = json.dumps([forecast("20260731"), forecast("20260801", "good")])
+    save()
+    assert judged(app) == {(DAY, SPOT, "1"): "False", (DAY, SPOT, "0"): "True"}
+    stored = start._redis_blob_decode(json.loads(app.data[start._FEEDBACK_REDIS_KEY]))
+    assert stored == app.feedback.read_text(encoding="utf-8")
+    assert start._check_records_have_feedback()["ok"] is True
+
+
+@pytest.mark.parametrize("save", [web, line])
+def test_correction_updates_the_judgment(app, save):
+    app.data[FC_KEY] = json.dumps([forecast()])
+    save()
+    save(result="ほぼ乾燥なし")
+    assert judged(app) == {(DAY, SPOT, "1"): "True"}
+
+
+def test_the_eleven_records_have_no_forecast_and_are_still_counted(app):
+    for name, day in PRODUCTION_11:
+        assert web(name, f"2026-06-{day}")["status"] == "success"
+    check = start._check_records_have_feedback()
+    assert check["missing_count"] == 11 and check["ok"] is False
+    assert check["missing_by_reason"] == {"unreflected": 0, "no_forecast": 11, "unconfirmed": 0}
+    status, body = reapply(start="2026-06-01", end="2026-06-30", apply=True)
+    assert status == 200 and body["counts"] == {"no_forecast": 11}
+    assert judged(app) == {} and start._FEEDBACK_REDIS_KEY not in app.data
+
+
+def test_failed_forecast_lookup_is_reported_and_can_be_reapplied(app):
+    app.data[FC_KEY] = json.dumps([forecast()])
+    run = app.run
+
+    def flaky(command):
+        if FC_KEY in command:
+            raise ConnectionError("simulated Upstash failure")
+        return run(command)
+
+    app.run = flaky
+    assert web()["status"] == "success"  # the record itself is safe
+    assert judged(app) == {}
+    assert start._check_records_have_feedback()["missing_by_reason"]["unconfirmed"] == 1
+    assert reapply()[1]["counts"] == {"unconfirmed": 1}
+    app.run = run
+    check = start._check_records_have_feedback()
+    assert check["missing_count"] == 1 and check["missing_by_reason"]["unreflected"] == 1
+
+    before = dict(app.data)
+    status, body = reapply()  # dry run by default
+    assert status == 200 and body["applied"] is False
+    assert body["records"] == [{"date": DAY, "name": SPOT, "result": "完全乾燥", "status": "reflect", "days_ahead": [1]}]
+    assert app.data == before and judged(app) == {}
+    assert reapply(apply="true")[1]["applied"] is False  # only a JSON true writes
+
+    assert reapply(apply=True)[1]["counts"] == {"reflected": 1}
+    assert judged(app) == {(DAY, SPOT, "1"): "False"}
+    before = dict(app.data)
+    assert reapply(apply=True)[1]["counts"] == {"already": 1}
+    assert app.data == before
+
+
+def log_rows(*rows):
+    out = ",".join(start.FEEDBACK_COLUMNS) + "\n"
+    for r in rows:
+        out += ",".join(str(r.get(c, "")) for c in start.FEEDBACK_COLUMNS) + "\n"
+    return out
+
+
+def test_forecast_kept_only_in_the_feedback_log_is_used(app):
+    """forecast:hist expires after 90 days, the judged rows stay for 365."""
+    text = log_rows({"date": DAY, "spot_name": SPOT, "days_ahead": 2, "forecast_label": "可", "actual_precip_0416_mm": 0.4,
+                     "has_drying_record": False},
+                    {"date": "2026-08-02", "spot_name": SPOT, "days_ahead": 2, "forecast_label": "可"})
+    store_key(app, text)
+    line()
+    assert judged(app) == {(DAY, SPOT, "2"): "True"}
+    with open(app.feedback, encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 2 and "0.4" in [r["actual_precip_0416_mm"] for r in rows]
+
+
+def store_key(fake, text):
+    fake.data[start._FEEDBACK_REDIS_KEY] = json.dumps(start._redis_blob_encode(text))
+
+
+@pytest.mark.parametrize("save", [web, line])
+def test_unreadable_feedback_log_is_not_overwritten(app, save):
+    """A failed restore must not leave Redis with only the day just written."""
+    app.data[FC_KEY] = json.dumps([forecast()])
+    store_key(app, log_rows({"date": "2026-07-01", "spot_name": SPOT, "days_ahead": 0, "forecast_label": "可"}))
+    before, run = app.data[start._FEEDBACK_REDIS_KEY], app.run
+
+    def flaky(command):
+        if command[0] in ("GET", "EXISTS") and command[1] == start._FEEDBACK_REDIS_KEY:
+            raise ConnectionError("simulated Upstash failure")
+        return run(command)
+
+    app.run = flaky
+    save()
+    assert app.data[start._FEEDBACK_REDIS_KEY] == before
+
+
+def test_reapply_needs_the_secret_and_a_valid_range(app):
+    client = start.app.test_client()
+    assert client.post("/api/validation/feedback/reapply", json={"start": DAY, "end": DAY}).status_code == 401
+    assert reapply(start="x")[0] == 400
+    assert reapply(start="2026-01-01")[0] == 400
