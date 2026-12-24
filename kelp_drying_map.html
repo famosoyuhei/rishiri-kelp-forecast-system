@@ -4568,7 +4568,7 @@
                     })
                 });
                 const data = await response.json();
-                if (data.status === 'success' && data.redis_persisted === false) {
+                if (data.redis_persisted === false) {
                     // サーバーの次の再起動で消えるため、成功とは表示しない。入力は残す
                     alert('⚠️ 記録を確実に保存できませんでした。このままだと消える可能性があります。\n\n少し時間をおいて、もう一度保存してください。');
                 } else if (data.status === 'success') {

@@ -87,7 +87,7 @@ def test_redis_blob_decode_falls_back_to_input_for_legacy_uncompressed_values():
 # _records_redis_save / _records_redis_restore
 # ---------------------------------------------------------------------------
 
-def _redis_down(blob, names):
+def _redis_down(blob, names, expected):
     raise ConnectionError("simulated Upstash failure")
 
 
@@ -95,7 +95,7 @@ def test_records_redis_save_writes_csv_string_with_long_ttl(monkeypatch):
     calls = []
     monkeypatch.setattr(
         start, "_upstash_command",
-        lambda command: calls.append(command) or [],
+        lambda command: calls.append(command) or ["saved"],
     )
     df = start.pd.DataFrame([{"date": "2026-07-01", "name": "H_1631_1434", "result": "完全乾燥"}])
 
@@ -103,7 +103,7 @@ def test_records_redis_save_writes_csv_string_with_long_ttl(monkeypatch):
 
     assert ok is True
     assert len(calls) == 1
-    _eval, _script, _numkeys, key, _marks, data, ttl, *names = calls[0]
+    _eval, _script, _numkeys, key, _marks, data, ttl, _expected, *names = calls[0]
     ttl = int(ttl)
     assert key == start._RECORDS_REDIS_KEY
     assert names == ["H_1631_1434"]
@@ -253,9 +253,9 @@ def test_add_record_writes_to_redis(record_file, monkeypatch, tmp_path):
     assert "H_1631_1434" in saved_df["name"].values
 
 
-def test_add_record_still_succeeds_when_redis_save_fails(record_file, monkeypatch, tmp_path):
-    """Redis being briefly unavailable must not block a fisherman from recording
-    -- the local file write (already happening) is the last-resort fallback."""
+def test_add_record_keeps_the_row_but_reports_no_success_when_redis_save_fails(record_file, monkeypatch, tmp_path):
+    """The row stays in the local file and goes out with the next save, but until
+    then a redeploy would lose it, so it must not be reported as saved."""
     spots_file = tmp_path / "hoshiba_spots.csv"
     spots_file.write_text("name,lat,lon\nH_1631_1434,45.1631,141.1434\n", encoding="utf-8")
     monkeypatch.setattr(start, "CSV_FILE", str(spots_file))
@@ -269,9 +269,9 @@ def test_add_record_still_succeeds_when_redis_save_fails(record_file, monkeypatc
         "name": "H_1631_1434", "date": "2026-08-04", "result": "完全乾燥",
     })
 
-    assert resp.status_code == 200
-    assert resp.get_json()["status"] == "success"
-    assert record_file.exists()  # local write still happened
+    assert resp.status_code == 503
+    assert resp.get_json()["status"] == "error" and resp.get_json()["redis_persisted"] is False
+    assert "2026-08-04" in record_file.read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------

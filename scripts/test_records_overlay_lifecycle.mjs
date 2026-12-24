@@ -91,7 +91,8 @@ function world({ d1 = [], csv = [] } = {}) {
         collection_time: b.collection_time ?? null, recorded_at: nowJst(),
         correction_count: old ? old.correction_count + 1 : 0, correction_reason: old ? b.correction_reason ?? null : null,
       });
-      return reply({ status: 'success', message: `記録が${old ? '更新' : '追加'}されました`, redis_persisted: w.persisted });
+      if (!w.persisted) return reply({ status: 'error', message: '記録を確実に保存できませんでした。', redis_persisted: false }, 503);
+      return reply({ status: 'success', message: `記録が${old ? '更新' : '追加'}されました`, redis_persisted: true });
     }
     const [, , name, date] = u.pathname.split('/');
     const row = w.render.get(`${name}|${date}`);

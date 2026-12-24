@@ -82,7 +82,7 @@ const cases = [
     assert.deepEqual(await lookup(fetch, { changeDateTo: '2026-08-02' }), { notice: '', canEnter: true });
   }]),
   ['a record that was not persisted is not reported as plain success', async () => {
-    const { alerts, closed } = await submit(saved({ redis_persisted: false }));
+    const { alerts, closed } = await submit(reply(503, '{"status":"error","message":"x","redis_persisted":false}'));
     assert.equal(alerts.length, 1);
     assert.match(alerts[0], /⚠️/);
     assert.doesNotMatch(alerts[0], /✅/);

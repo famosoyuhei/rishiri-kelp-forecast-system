@@ -985,6 +985,29 @@ def _spot_refused_by_last_save(spot_id: str) -> bool:
     return spot_id in start._records_refused_spots
 
 
+def _raise_if_superseded(spot_id: str, date_str: str) -> None:
+    import start
+    if (date_str, spot_id) in start._records_superseded:
+        raise RecordSupersededError(f'{spot_id} {date_str}')
+
+
+def _reflect_saved_records(spot_id: str, date_str: str) -> None:
+    """保存できた記録を精度検証データへ反映する（Webの /record と同じ処理）。
+
+    これがないと、前日より前の日付をLINEで記録したとき精度検証に入らない（毎日3:00の
+    照合は前日分しか見ない）。失敗しても記録は保存済みなので、例外は投げない。
+    """
+    try:
+        import start
+        start._reflect_saved_records(start.pd.read_csv(RECORDS_CSV), (date_str, spot_id))
+    except Exception as e:
+        logger.error('record saved but not reflected in the accuracy data: %s', e)
+
+
+class RecordSupersededError(Exception):
+    """同じ干場・同じ日の記録が、別の操作でより後に更新されていた。"""
+
+
 class SpotDeletedError(Exception):
     """記録しようとした干場が、すでに削除されている。"""
 
@@ -1028,6 +1051,7 @@ def write_line_record_detailed(spot_id: str, date_str: str, result: str,
 
     保存済みの記録をRedisで確認できないときは、何も書かずに (False, False) を返す。
     干場がすでに削除されていれば、記録を残さず SpotDeletedError を投げる。
+    同じ記録が別の操作でより後に更新されていれば RecordSupersededError を投げる。
     """
     with _records_lock():
         return _write_line_record_locked(spot_id, date_str, result, stop_cause)
@@ -1073,8 +1097,11 @@ def _write_line_record_locked(spot_id: str, date_str: str, result: str,
                 'Redis persistence failed for %s %s — local-only, at risk on next deploy',
                 spot_id, date_str,
             )
+        else:
+            _reflect_saved_records(spot_id, date_str)
+            _raise_if_superseded(spot_id, date_str)
         return True, redis_persisted
-    except SpotDeletedError:
+    except (SpotDeletedError, RecordSupersededError):
         raise
     except Exception as e:
         logger.error('Failed to write line record: %s', e)
@@ -1302,7 +1329,12 @@ def handle_record_flow(source_type: str, source_id: str, text: str) -> str:
                 local_ok, redis_persisted = write_line_record_detailed(spot_id, date_str, result, stop_cause)
             except SpotDeletedError:
                 return f'⚠️ 干場「{pa["nickname"]}」は削除されているため、記録できませんでした。'
-            if local_ok:
+            except RecordSupersededError:
+                return (
+                    '⚠️ 同じ干場・同じ日の記録が、別の操作で先に更新されました。\n'
+                    '今回の内容は保存していません。訂正が必要なら、もう一度「記録」と送ってください。'
+                )
+            if local_ok and redis_persisted:
                 dt = datetime.strptime(date_str, '%Y-%m-%d')
                 msg = (
                     f'✅ 記録しました。\n'
@@ -1310,16 +1342,20 @@ def handle_record_flow(source_type: str, source_id: str, text: str) -> str:
                     f'日付: {dt.month}/{dt.day}\n'
                     f'結果: {result}'
                 )
-                # 2026-08-06: Redis保存に失敗した場合、以前は誰も気づかないまま
-                # 次の再デプロイで記録が消えていた。ここで直接ユーザーに伝え、
-                # 再送信を促す（サイレント消失の再発防止）。
-                if not redis_persisted:
-                    msg += (
-                        '\n\n⚠️ 保存処理で一部エラーが発生した可能性があります。'
-                        '念のため少し時間をおいてから、同じ内容をもう一度「記録」で送信してください。'
-                    )
                 return msg
-            return '⚠️ 記録の保存に失敗しました。もう一度お試しください。'
+            # 保存を確認できないうちは「記録しました」と言わない。入力を残し、「確定」と
+            # 送り直すだけでやり直せるようにする。
+            pa.pop('started_at', None)
+            try:
+                set_pending_action(source_type, source_id, pa)
+            except Exception as e:  # 入力も保存できないほどRedisに接続できない
+                logger.error('could not keep the record input for a retry: %s', e)
+                return '⚠️ 記録を保存できませんでした。\n少し時間をおいてから、もう一度「記録」と送ってください。'
+            return (
+                '⚠️ 記録をまだ保存できていません。\n'
+                '少し時間をおいてから、もう一度「確定」と送ってください。\n'
+                '「キャンセル」で中止できます。'
+            )
         if text in ('いいえ', 'キャンセル', 'やり直し', 'no'):
             clear_pending_action(source_type, source_id)
             return '記録をキャンセルしました。'
