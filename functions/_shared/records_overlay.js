@@ -51,6 +51,9 @@ async function mergeEntry(env, entry, { apply }) {
   }
   // Saved on Render's ephemeral disk only (HTTP 503): keep our durable copy.
   if (saved.body.redis_persisted === false) return 'render_not_persisted';
+  // Changed or deleted on Render between our GET and POST. Keep our copy: the
+  // next merge reads the new row and decides against that one.
+  if (saved.status === 409) return 'render_conflict';
   if (saved.status !== 200 || saved.body.status !== 'success' || saved.body.redis_persisted !== true) {
     throw new Error(`Render POST /record -> HTTP ${saved.status}`);
   }

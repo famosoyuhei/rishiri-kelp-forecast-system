@@ -8,6 +8,7 @@ as such, never invented and never hidden (T-022 P0-2, 11 unreflected records on
 """
 import csv
 import json
+import threading
 
 import pytest
 
@@ -244,3 +245,138 @@ def test_reapply_writes_a_limited_number_of_records_per_call(app, monkeypatch):
     assert reapply(**span)[1]["counts"] == {"reflected": 1, "reflect": 1}
     assert reapply(**span)[1]["counts"] == {"already": 1, "reflected": 1}
     assert reapply(**span)[1]["counts"] == {"already": 2}
+
+
+def stored_judgments(fake):
+    raw = fake.data.get(start._FEEDBACK_REDIS_KEY)
+    if raw is None:
+        return set()
+    rows = csv.DictReader(start._redis_blob_decode(json.loads(raw)).splitlines())
+    return {r["date"] for r in rows if r["has_drying_record"] == "True"}
+
+
+@pytest.mark.parametrize("worker_restarts", [False, True])
+def test_reapplying_repairs_a_feedback_log_that_was_not_stored(app, monkeypatch, worker_restarts):
+    """2nd review of PR #53, 3: the local file had the row, so it was "already" there for ever."""
+    days = [f"2026-08-{d:02d}" for d in range(1, 4)]
+    for day in days:
+        app.data[f"forecast:hist:{SPOT}:{day.replace('-', '')}"] = json.dumps([forecast()])
+    with monkeypatch.context() as m:
+        m.setattr(start, "_record_forecast_feedback", lambda *a: None)
+        for day in days:
+            web(date=day)
+    span = {"end": days[-1], "apply": True}
+    real, calls = start._obs_redis_set, []
+
+    def third_save_fails(key, *a, **k):
+        calls.append(key)
+        return False if len(calls) == 3 else real(key, *a, **k)
+
+    with monkeypatch.context() as m:
+        m.setattr(start, "_obs_redis_set", third_save_fails)
+        assert reapply(**span)[1]["counts"] == {"reflected": 2, "not_persisted": 1}
+    assert stored_judgments(app) == set(days[:2])
+    if worker_restarts:  # gunicorn starts a new worker on the same disk
+        monkeypatch.setattr(start, "_records_restore_attempted", False)
+
+    assert reapply(end=days[-1])[1]["counts"] == {"not_persisted": 3}  # a dry run says so and writes nothing
+    assert stored_judgments(app) == set(days[:2])
+    assert reapply(**span)[1]["counts"] == {"already": 3}
+    assert stored_judgments(app) == set(days)
+    assert reapply(end=days[-1])[1]["counts"] == {"already": 3}
+
+
+def test_record_whose_save_was_confirmed_later_is_reflected(app, monkeypatch):
+    app.data[FC_KEY] = json.dumps([forecast()])
+    run, state = app.run, {"saved": False}
+
+    def blackout_after_save(command):
+        if state["saved"]:
+            raise ConnectionError("no connection")
+        reply = run(command)
+        if command[0] == "EVAL":
+            state["saved"] = True
+            raise ConnectionError("reply lost")
+        return reply
+
+    app.run = blackout_after_save
+    assert web()["redis_persisted"] is False
+    app.run = run
+    assert judged(app) == {}
+    assert web(date="2026-08-02")["status"] == "success"
+    assert judged(app) == {(DAY, SPOT, "1"): "False"}
+
+
+def test_reapply_with_a_damaged_store_answers_503(app):
+    app.data[start._RECORDS_REDIS_KEY] = json.dumps("H4sIbroken")
+    before = dict(app.data)
+    for apply in (False, True):
+        assert reapply(apply=apply)[0] == 503
+    assert app.data == before
+
+
+def test_reapply_does_not_write_a_result_that_changed_meanwhile(app, monkeypatch):
+    app.data[FC_KEY] = json.dumps([forecast()])
+    with monkeypatch.context() as m:
+        m.setattr(start, "_record_forecast_feedback", lambda *a: None)
+        web()
+    plan = start._plan_record_feedback
+
+    def corrected_after_planning(*args):
+        monkeypatch.setattr(start, "_plan_record_feedback", plan)
+        text = start._redis_blob_decode(json.loads(app.data[start._RECORDS_REDIS_KEY]))
+        store(app, text.replace(f"{DAY},{SPOT},完全乾燥", f"{DAY},{SPOT},ほぼ乾燥なし"))
+        return plan(*args)
+
+    monkeypatch.setattr(start, "_plan_record_feedback", corrected_after_planning)
+    assert reapply(apply=True)[1]["counts"] == {"changed": 1}
+    assert judged(app) == {}
+
+
+def test_correction_during_the_daily_comparison_is_not_undone(app, monkeypatch):
+    """2nd review of PR #53, 8: records were read first and written to the log later, unlocked."""
+    app.data[FC_KEY] = json.dumps([forecast()])
+    web()
+    monkeypatch.setattr(start, "_obs_redis_scan_keys", lambda pattern: [FC_KEY])
+    monkeypatch.setattr(start, "_load_nowcast_daily_summary_rows", lambda *a, **k: (
+        [{"spot_name": SPOT, "coverage_pct": 100.0, "observed_rain_0416": False}], {}))
+    real, others = start._write_feedback_day, []
+
+    def corrected_meanwhile(*args):
+        t = threading.Thread(target=web, kwargs={"result": "ほぼ乾燥なし"})
+        t.start()
+        t.join(0.5)
+        others.append(t)
+        return real(*args)
+
+    monkeypatch.setattr(start, "_write_feedback_day", corrected_meanwhile)
+    start._auto_compare_precip_forecast("20260801")
+    others[0].join()
+    with open(app.feedback, encoding="utf-8", newline="") as f:
+        assert [r["actual_result"] for r in csv.DictReader(f)] == ["ほぼ乾燥なし"]
+
+
+def test_reapplying_lets_other_saves_in_between(app, monkeypatch):
+    days = [f"2026-08-{d:02d}" for d in range(1, 9)]
+    with monkeypatch.context() as m:
+        m.setattr(start, "_record_forecast_feedback", lambda *a: None)
+        for day in days:
+            web(date=day)
+    plan, planned, others = start._plan_record_feedback, [], []
+
+    def slow_plan(*args):
+        if not planned:
+            others.append(threading.Thread(target=save_meanwhile))
+            others[0].start()
+        planned.append(args[1])
+        threading.Event().wait(0.05)
+        return plan(*args)
+
+    def save_meanwhile():
+        with start._records_lock:
+            others.append(len(planned))
+
+    monkeypatch.setattr(start, "_plan_record_feedback", slow_plan)
+    reapply(end=days[-1])
+    others[0].join()
+    assert len(planned) == 8 and others[1] <= 2

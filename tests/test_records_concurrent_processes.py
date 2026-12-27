@@ -213,3 +213,36 @@ def test_continuous_saving_by_three_processes(world):
     rows = stored(workers[0])
     print(f"success={sum(r['ok'] for r in results)}/30 kept={len(rows) - 1}/30")
     assert all(r["ok"] for r in results) and len(rows) == 31
+
+
+@pytest.mark.parametrize("op", ["web", "line"])
+def test_record_saved_without_our_knowing_and_then_deleted_stays_deleted(world, op):
+    """2nd review of PR #53, 1: the reply and every check after it are lost, another process
+    deletes the record, and our next save must not bring it back."""
+    p, q, reader = start_round(world)
+    assert not p(op, name=B, date="2026-07-02", result="完全乾燥", blackout=True)["ok"]
+    assert ("2026-07-02", B) in stored(reader)
+    assert q("delete", name=B, date="2026-07-02")["ok"]
+    assert p("web", name=B, date="2026-07-03", result="完全乾燥")["ok"]
+    assert set(stored(reader)) == {("2026-07-01", A), ("2026-07-03", B)}
+
+
+def test_deletion_saved_without_our_knowing_does_not_remove_the_record_entered_again(world):
+    p, q, reader = start_round(world)
+    assert not p("delete", name=A, date="2026-07-01", blackout=True)["ok"]
+    assert q("web", name=A, date="2026-07-01", result="半乾燥")["ok"]
+    assert p("web", name=B, date="2026-07-03", result="完全乾燥")["ok"]
+    assert set(stored(reader)) == {("2026-07-01", A), ("2026-07-03", B)}
+
+
+def test_change_that_loses_a_conflict_writes_nothing(world):
+    p, q, _ = start_round(world)
+    p.send("web", name=A, date="2026-07-01", result="半乾燥", barrier="barrier", parties=2)
+    while int(world[0]("GET", "barrier") or 0) < 1:
+        time.sleep(0.002)
+    assert q("web", name=A, date="2026-07-01", result="完全乾燥")["ok"]
+    before = world[0]("GET", KEY)
+    time.sleep(1.1)  # gzip carries the time in seconds, so writing the same again would show
+    world[0]("INCR", "barrier")
+    assert p.result()["http"] == 409
+    assert world[0]("GET", KEY) == before

@@ -12,6 +12,7 @@ import random
 import time
 import functools
 import gzip
+import hashlib
 import shutil
 import base64
 import hmac
@@ -3417,15 +3418,22 @@ _DELETED_SPOTS_KEY = 'spots:d1_deleted'
 # - 内容の比較がないと、同じ内容を読んだ2つのプロセスが続けて保存したとき、後の保存が
 #   先の記録を消す（どちらも成功を返す。2026-12-24に再現）。
 # - 印を先に確認して後で保存すると、その間に地点が削除されて、地点のない記録が残る。
+# - 保存と同時に受領証（KEYS[3]）を残す。応答を失った保存が届いていたかは、記録の内容だけでは
+#   わからない（届いたあとで別のプロセスがその記録を消すと、届かなかったときと同じ内容に
+#   戻る。未保存とみなして送り直すと、消した記録が復活する）。
 _SAVE_RECORDS_LUA = (
+    "if redis.call('EXISTS', KEYS[3]) == 1 then return {'repeated'} end "
     "if (redis.call('GET', KEYS[1]) or '') ~= ARGV[3] then return {'conflict'} end "
     "local reply = {'deleted'} "
-    "for i = 4, #ARGV do "
+    "for i = 5, #ARGV do "
     "if redis.call('HEXISTS', KEYS[2], ARGV[i]) == 1 then reply[#reply + 1] = ARGV[i] end end "
     "if #reply > 1 then return reply end "
     "redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2]) "
+    "redis.call('SET', KEYS[3], '1', 'EX', ARGV[4]) "
     "return {'saved'}"
 )
+# 受領証の保存期間。確認するのは同じプロセスの中だけなので、プロセスの寿命より長ければよい。
+_RECORDS_RECEIPT_TTL = 180 * 24 * 3600
 # 保存が競合したときに、読み直してやり直す回数の上限。
 _RECORDS_CONFLICT_RETRIES = 20
 
@@ -3459,15 +3467,36 @@ def _upstash_command(command: list, timeout: int = 5):
 def _records_set_unless_deleted(blob: str, names: list, expected: str | None) -> list | None:
     """Redisの値が expected（None はキーなし）のままで、削除済みの印が names に1つもなければ保存する。
 
-    印のある名前を返す（空なら保存済み）。値が変わっていれば何もせずNoneを返す。
+    印のある名前を返す（空なら保存済み）。値が変わっているか、同じ保存がすでに届いていれば、
+    何もせずNoneを返す。
     """
     status, *gone = _upstash_command([
-        'EVAL', _SAVE_RECORDS_LUA, '2', _RECORDS_REDIS_KEY, _DELETED_SPOTS_KEY,
-        json.dumps(blob), str(_RECORDS_REDIS_TTL), expected or '', *names,
+        'EVAL', _SAVE_RECORDS_LUA, '3', _RECORDS_REDIS_KEY, _DELETED_SPOTS_KEY, _records_receipt_key(blob, expected),
+        json.dumps(blob), str(_RECORDS_REDIS_TTL), expected or '', str(_RECORDS_RECEIPT_TTL), *names,
     ])
-    if status not in ('saved', 'deleted', 'conflict'):
+    if status not in ('saved', 'deleted', 'conflict', 'repeated'):
         raise RuntimeError(f'unexpected reply to the records save: {status}')
-    return None if status == 'conflict' else gone
+    return None if status in ('conflict', 'repeated') else gone
+
+
+def _records_receipt_key(blob: str, expected: str | None) -> str:
+    """同じ保存の再送なら同じキーになる。"""
+    return 'hoshiba_records:saved:' + hashlib.sha256(f'{expected}\n{blob}'.encode()).hexdigest()
+
+
+def _records_settle_unconfirmed() -> None:
+    """応答を失った保存が届いていたかを受領証で確かめ、届いていれば、その内容を基準にする。
+
+    確かめられなければ例外を投げる。届いていないものは、遅れて届くことがあるため残しておく。
+    """
+    if not _records_unconfirmed:
+        return
+    arrived = _upstash_command(['MGET', *[key for key, _csv in _records_unconfirmed]])
+    for i in reversed(range(len(arrived))):
+        if arrived[i] is not None:
+            _records_mark_synced(None, _records_unconfirmed[i][1])
+            del _records_unconfirmed[:i + 1]
+            return
 
 
 def _records_redis_save(df) -> bool:
@@ -3516,7 +3545,10 @@ def _records_redis_save_csv_locked(csv_str: str, path: str) -> bool:
     def saved(raw):
         global _records_newly_saved
         _records_mark_synced(raw, csv_str)
-        _records_newly_saved = {k for k in changed - _records_superseded if k in _records_by_key(csv_str)}
+        _records_newly_saved = {k for k in (changed | _records_unreflected) - _records_superseded
+                                if k in _records_by_key(csv_str)}
+        _records_unreflected.clear()
+        _records_unconfirmed.clear()
         return True
 
     failures, conflicts, last_error = 0, 0, None
@@ -3525,7 +3557,13 @@ def _records_redis_save_csv_locked(csv_str: str, path: str) -> bool:
     while failures < 2 and conflicts < _RECORDS_CONFLICT_RETRIES:
         try:
             names = {k[1] for k in _records_by_key(csv_str) if k[1]} - present
-            marked = _records_set_unless_deleted(blob, sorted(names), _records_synced_raw)
+            try:
+                marked = _records_set_unless_deleted(blob, sorted(names), _records_synced_raw)
+            except Exception:
+                receipt = _records_receipt_key(blob, _records_synced_raw)
+                if all(key != receipt for key, _csv in _records_unconfirmed):
+                    _records_unconfirmed.append((receipt, csv_str))
+                raise
             if marked == []:
                 return saved(json.dumps(blob))
             if marked is None:
@@ -3534,9 +3572,16 @@ def _records_redis_save_csv_locked(csv_str: str, path: str) -> bool:
                     return saved(raw)  # 前回の保存は届いていて、応答だけが失われていた
                 conflicts += 1
                 stored = _decode_stored_records(raw)
+                _records_settle_unconfirmed()
+                ours, base, theirs = (_records_by_key(c) for c in (csv_str, _records_base_csv(), stored))
+                _records_superseded |= {  # 一度は保存できたが、そのあと別のプロセスが変更・削除した
+                    k for k in changed if _record_version(base.get(k)) == _record_version(ours.get(k))
+                    and _record_version(theirs.get(k)) != _record_version(ours.get(k))}
                 csv_str = _merge_unsaved_records(stored, csv_str, _records_base_csv())
                 write_local()
                 _records_mark_synced(raw, stored)
+                if csv_str == stored:  # 保存する変更が残っていない。相手の内容に触らない
+                    return saved(raw)
                 blob, present = _redis_blob_encode(csv_str), set()
                 app.logger.warning('[records_redis] another process saved first — reapplied our changes (%d)', conflicts)
                 if conflicts > 1:
@@ -3549,9 +3594,9 @@ def _records_redis_save_csv_locked(csv_str: str, path: str) -> bool:
             present |= marked & stored
             gone = marked - stored
             if gone:
-                for key, row in _records_by_key(csv_str).items():
+                for key, rows in _records_by_key(csv_str).items():
                     if key[1] in gone:
-                        app.logger.error('[records_redis] dropped a record of a deleted spot: %s', dict(row))
+                        app.logger.error('[records_redis] dropped a record of a deleted spot: %s', rows)
                 csv_str = _drop_spots_from_csv(csv_str, gone)
                 write_local()
                 blob = _redis_blob_encode(csv_str)
@@ -3611,6 +3656,10 @@ _records_synced_raw = None
 # 直前にRedisの最新の記録を読めなかった。上書きすると別のプロセスの記録を消しうるため、
 # ローカルにだけ書き、Redisへの保存は次に読めたときに回す。
 _records_stale = False
+# 応答を失い、届いたかわからない保存の (受領証のキー, 保存しようとしたCSV)。古い順。
+_records_unconfirmed = []
+# 失敗と答えたあとで、保存できていたとわかった (日付, 干場名)。次の保存で精度検証へ反映する。
+_records_unreflected = set()
 
 
 def _records_mark_synced(raw: str | None, csv_str: str) -> None:
@@ -3681,6 +3730,8 @@ def _records_redis_restore(path=None) -> bool:
         if _records_restore_attempted:
             return False
         _records_synced_csv, _records_synced_raw, _records_stale = None, None, False
+        _records_unconfirmed.clear()
+        _records_unreflected.clear()
         raw = _obs_redis_get(_RECORDS_REDIS_KEY)
         if raw is None and _records_key_confirmed_absent():
             _records_restore_attempted, _records_restore_blocked = True, False
@@ -3727,34 +3778,58 @@ def _records_redis_refresh(path=None) -> None:
             _records_stale = True
             app.logger.error('[records_redis] could not re-read the stored records — saving locally only until it succeeds')
             return
+        before = _records_synced_csv
+        try:
+            _records_settle_unconfirmed()
+        except Exception as e:
+            _records_stale = True
+            app.logger.error('[records_redis] could not check whether the last save arrived — saving locally only: %s', e)
+            return
         if stored != _records_synced_csv:
             local = _read_local_records(path)
             if local is None:
                 merged = stored
             else:
                 merged = _merge_unsaved_records(stored, local, local if _records_synced_csv is None else _records_synced_csv)
+                if before is not None:
+                    ours, theirs = _records_by_key(local), _records_by_key(stored)
+                    _records_unreflected.update(
+                        k for k in _unsaved_record_keys(local, before)
+                        if k in ours and _record_version(ours[k]) == _record_version(theirs.get(k)))
             tmp = f'{path}.tmp'
             with open(tmp, 'w', encoding='utf-8', newline='') as f:
                 f.write(merged)
             os.replace(tmp, path)
+        elif before != stored and before is not None:
+            _records_unreflected.update(k for k in _unsaved_record_keys(stored, before) if k in _records_by_key(stored))
         _records_mark_synced(json.dumps(raw), stored)
 
 
 def _records_by_key(csv_str: str) -> dict:
-    return {(r.get('date'), r.get('name')): r for r in csv.DictReader(io.StringIO(csv_str))}
+    """{(日付, 干場名): その記録の行のリスト}。通常は1行だが、古いデータに複数あっても失わない。"""
+    records = {}
+    for row in csv.DictReader(io.StringIO(csv_str)):
+        records.setdefault((row.get('date'), row.get('name')), []).append(row)
+    return records
 
 
-def _record_version(row):
+# pandasが書き直すと "1" が "1.0" になりうる列。ほかの列は _read_records_file() が文字のまま扱う。
+_RECORD_NUMBER_COLUMNS = ('did_dry', 'correction_count')
+
+
+def _record_version(rows):
     """記録の全項目。記録時刻は秒単位なので、時刻と結果だけでは別の内容を見分けられない。"""
-    return row and tuple(_plain_value(row.get(col)) for col in RECORD_COLUMNS)
+    return rows and [[_plain_number(row.get(col)) if col in _RECORD_NUMBER_COLUMNS else row.get(col) or ''
+                      for col in RECORD_COLUMNS] for row in rows]
 
 
-def _plain_value(value) -> str:
-    """pandasは同じ値を "0" とも "0.0" とも書く。書き方の違いを変更とみなさないためのもの。"""
+def _plain_number(value):
+    """"0" と "0.0"、"true" と "True" のような書き方の違いを、変更とみなさないためのもの。"""
+    text = (value or '').strip()
     try:
-        return f'{float(value):g}'
-    except (TypeError, ValueError):
-        return value or ''
+        return float(text) if math.isfinite(float(text)) else text
+    except ValueError:
+        return text.lower()
 
 
 def _unsaved_records_now() -> set:
@@ -3782,8 +3857,7 @@ def _merge_unsaved_records(stored: str, local: str, base: str) -> str:
     """
     rows, ours, before = _records_by_key(stored), _records_by_key(local), _records_by_key(base)
     unsaved = _unsaved_record_keys(local, base)
-    if not unsaved:
-        return stored
+    applied = False
     for key in [k for k in {**before, **ours} if k in unsaved]:
         mine, theirs = ours.get(key), rows.get(key)
         if _record_version(theirs) == _record_version(mine):
@@ -3792,13 +3866,16 @@ def _merge_unsaved_records(stored: str, local: str, base: str) -> str:
             app.logger.warning('[records_redis] another process changed the same record first, kept: %s, not saved: %s', theirs, mine)
             _records_superseded.add(key)
             continue
+        applied = True
         rows.pop(key, None)
         if mine:
             rows[key] = mine
+    if not applied:
+        return stored
     out = io.StringIO()
     writer = csv.DictWriter(out, fieldnames=RECORD_COLUMNS, restval='', extrasaction='ignore', lineterminator='\n')
     writer.writeheader()
-    writer.writerows(rows.values())
+    writer.writerows(row for same in rows.values() for row in same)
     return out.getvalue()
 
 
@@ -3983,8 +4060,18 @@ def _replace_feedback_rows(match, df) -> int:
         if not old_header:
             writer.writerow(header)
         writer.writerows(new_rows)
+    open(_feedback_unsaved_mark(), 'w').close()
     os.replace(tmp_path, FEEDBACK_FILE)
     return kept
+
+
+def _feedback_unsaved_mark() -> str:
+    """ローカルの feedback_log.csv に、Redisへ保存できていない変更がある間だけ存在するファイル。
+
+    ローカルに行があることを「反映済み」とみなすと、保存に失敗した行を二度と送り直さない。
+    ワーカーだけが再起動してもローカルのCSVは残るため、変数ではなくファイルにする。
+    """
+    return f'{FEEDBACK_FILE}.unsaved'
 
 
 def _feedback_log_redis_save(path) -> bool:
@@ -4002,6 +4089,8 @@ def _feedback_log_redis_save(path) -> bool:
         ok = _obs_redis_set(_FEEDBACK_REDIS_KEY, blob, ttl=_FEEDBACK_REDIS_TTL)
         if not ok:
             app.logger.warning('[feedback_redis] Redis save returned False')
+        elif path == FEEDBACK_FILE and os.path.exists(_feedback_unsaved_mark()):
+            os.remove(_feedback_unsaved_mark())
         return ok
     except Exception as e:
         app.logger.warning('[feedback_redis] save error: %s', e)
@@ -4727,7 +4816,8 @@ def _record_forecast_feedback(name, date_str, result):
 
     失敗しても例外は投げない。反映できなかった記録は /api/validation/feedback/reapply で
     あとから反映できる。
-    Returns: _plan_record_feedback() の状態。反映したら 'reflected'、失敗したら 'error'
+    Returns: _plan_record_feedback() の状態。反映したら 'reflected'、ローカルには反映したが
+      Redisへ保存できていなければ 'not_persisted'、失敗したら 'error'
     """
     try:
         _feedback_log_redis_restore()  # デプロイ後にローカルファイルが消えていれば Redis から復元
@@ -4737,6 +4827,8 @@ def _record_forecast_feedback(name, date_str, result):
             _replace_feedback_rows(lambda d: d == date_str, day_rows)
             # 主: デプロイをまたいで永続化（毎日の照合を待たず、すぐ保護する）
             status = 'reflected' if _feedback_log_redis_save(FEEDBACK_FILE) else 'not_persisted'
+        elif status == 'already' and os.path.exists(_feedback_unsaved_mark()):
+            status = 'already' if _feedback_log_redis_save(FEEDBACK_FILE) else 'not_persisted'
         log = app.logger.info if status in ('reflected', 'already') else app.logger.warning
         log('[feedback] %s %s → %s: %s (%d forecast(s) updated)', name, date_str, result, status, len(touched))
         return status
@@ -4770,7 +4862,9 @@ def _load_records():
 
 def _read_records_file():
     try:
-        df = pd.read_csv(RECORD_FILE)
+        # 数字や "NA" に見える文字を変換すると、書き戻したときに元の入力が変わる
+        df = pd.read_csv(RECORD_FILE, dtype={c: str for c in RECORD_COLUMNS if c not in _RECORD_NUMBER_COLUMNS},
+                         keep_default_na=False, na_values=[''])
     except FileNotFoundError:
         return pd.DataFrame(columns=RECORD_COLUMNS)
     for col in RECORD_COLUMNS:
@@ -5033,7 +5127,6 @@ _REAPPLY_MAX_RECORDS = 10
 
 @app.route('/api/validation/feedback/reapply', methods=['POST'])
 @limiter.limit("20 per hour")
-@_with_records_lock
 def reapply_record_feedback():
     """保存済みの乾燥記録を精度検証データへ反映し直す（管理者専用）。
 
@@ -5044,7 +5137,10 @@ def reapply_record_feedback():
     対象はRedisに保存されている記録だけ。まだ保存できていない変更は unsaved として返す。
     _load_records() は、Redisに記録がないと同梱CSVを書き込むため使わない。
     1回に書き込むのは _REAPPLY_MAX_RECORDS 件まで。残りは reflect のまま返すので、
-    同じ範囲でもう一度呼ぶ。
+    同じ範囲でもう一度呼ぶ。not_persisted は feedback_log にRedisへ保存できていない変更が
+    あるという意味で（どの行かは区別しない）、これも apply で送り直す。
+    ロックは1件ごとに放し、その間にほかの記録を保存できるようにする。書き込む直前に
+    記録を読み直し、変わっていれば changed を返して書き込まない。
     """
     if not os.environ.get('LINE_ADMIN_NOTIFY_SECRET'):
         return jsonify({'status': 'error', 'message': 'LINE_ADMIN_NOTIFY_SECRET not configured'}), 503
@@ -5060,35 +5156,49 @@ def reapply_record_feedback():
     if not 0 <= (end_date - start_date).days <= 30:
         return jsonify({'status': 'error', 'message': 'the range must be 1 to 31 days'}), 400
     apply_changes = data.get('apply') is True
-    try:
+
+    def read_records():
         raw = _upstash_command(['GET', _RECORDS_REDIS_KEY])
+        if raw is None:
+            raise RuntimeError('there are no stored records')
+        return _records_by_key(_decode_stored_records(raw)), _unsaved_records_now()
+
+    try:
+        with _records_lock:
+            stored, unsaved = read_records()
     except Exception as e:
         app.logger.error('[feedback] reapply could not read the stored records: %s', e)
-        raw = None
-    if raw is None:
         return _records_unavailable_response('保存済みの記録を確認できないため、何もしませんでした。')
     try:
-        stored = _records_by_key(_decode_stored_records(raw))
-        unsaved = _unsaved_records_now()
-
         def wanted(key):
             return (start_date.isoformat() <= str(key[0]) <= end_date.isoformat()
                     and data.get('spot') in (None, '', key[1]))
 
-        results, written = [], 0
-        with _feedback_lock:
+        def reapply_one(key, result, may_write):
+            date, name = key
             _feedback_log_redis_restore()
-            for date, name in sorted(k for k in stored.keys() | unsaved if wanted(k)):
-                result = stored.get((date, name), {}).get('result')
-                if (date, name) in unsaved:
-                    status, days = 'unsaved', []
-                else:
-                    status, _rows, days = _plan_record_feedback(name, date, result, '')
-                    if apply_changes and status == 'reflect' and written < _REAPPLY_MAX_RECORDS:
-                        status = _record_forecast_feedback(name, date, result)
-                        written += 1
-                results.append({'date': date, 'name': name, 'result': result,
-                                'status': status, 'days_ahead': days})
+            status, _rows, days = _plan_record_feedback(name, date, result, '')
+            if status == 'already' and os.path.exists(_feedback_unsaved_mark()):
+                status = 'not_persisted'
+            if may_write and status in ('reflect', 'not_persisted'):
+                now, now_unsaved = read_records()
+                if key in now_unsaved or _record_version(now.get(key)) != _record_version(stored[key]):
+                    return 'changed', []
+                status = _record_forecast_feedback(name, date, result)
+                return status, days, True
+            return status, days
+
+        results, written = [], 0
+        for key in sorted(k for k in stored.keys() | unsaved if wanted(k)):
+            result = stored[key][-1].get('result') if key in stored else None
+            if key in unsaved:
+                status, days = 'unsaved', []
+            else:
+                with _records_lock, _feedback_lock:
+                    status, days, *wrote = reapply_one(key, result, apply_changes and written < _REAPPLY_MAX_RECORDS)
+                written += len(wrote)
+                time.sleep(0.01)  # すぐに取り直すと、待っている保存に順番が回らない
+            results.append({'date': key[0], 'name': key[1], 'result': result, 'status': status, 'days_ahead': days})
         counts = {}
         for r in results:
             counts[r['status']] = counts.get(r['status'], 0) + 1
@@ -8803,20 +8913,22 @@ def _auto_compare_precip_forecast(date_str: str, spot_name: str | None = None,
     # ── 3. 干し記録（records）を事前に日付で絞り込む ─────────────────────
     target_date_fmt = f'{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}'  # YYYY-MM-DD
     records_on_date: dict[str, str] = {}  # spot_name → result
-    _load_records()  # Redisにある最新の記録をローカルCSVへ取り込む
-    unsaved = _unsaved_records_now()  # 保存できたときに _reflect_saved_records() が反映する
-    try:
-        if os.path.exists(RECORD_FILE):
-            with open(RECORD_FILE, 'r', encoding='utf-8') as rf:
-                for row in _csv.DictReader(rf):
-                    if (row.get('date') == target_date_fmt and row.get('name')
-                            and (target_date_fmt, row['name']) not in unsaved):
-                        records_on_date[row['name']] = row.get('result', '')
-    except Exception as re:
-        app.logger.warning('[auto_compare] records read error: %s', re)
+    # 記録を読んでから書き終えるまでに訂正が入ると、訂正前の結果で上書きしてしまう
+    with _records_lock:
+        _load_records()  # Redisにある最新の記録をローカルCSVへ取り込む
+        unsaved = _unsaved_records_now()  # 保存できたときに _reflect_saved_records() が反映する
+        try:
+            if os.path.exists(RECORD_FILE):
+                with open(RECORD_FILE, 'r', encoding='utf-8') as rf:
+                    for row in _csv.DictReader(rf):
+                        if (row.get('date') == target_date_fmt and row.get('name')
+                                and (target_date_fmt, row['name']) not in unsaved):
+                            records_on_date[row['name']] = row.get('result', '')
+        except Exception as re:
+            app.logger.warning('[auto_compare] records read error: %s', re)
 
-    updated = _write_feedback_day(date_str, fc_entries, nowcast_by_spot, amedas_by_station,
-                                  records_on_date, use_other_station)
+        updated = _write_feedback_day(date_str, fc_entries, nowcast_by_spot, amedas_by_station,
+                                      records_on_date, use_other_station)
     app.logger.info(
         '[auto_compare] %s: %d spot(s) via nowcast, %d AMEDAS station(s) available | %d rows written',
         date_str, len(nowcast_by_spot), len(amedas_by_station), updated,

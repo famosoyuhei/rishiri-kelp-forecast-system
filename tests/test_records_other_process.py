@@ -65,9 +65,11 @@ def redis(tmp_path, monkeypatch):
         return []
 
     def command(cmd):
-        assert cmd == ["GET", start._RECORDS_REDIS_KEY]
         if not fake.readable:
             raise RuntimeError("read failed")
+        if cmd[0] == "MGET":  # which of our unconfirmed saves arrived: none, see write()
+            return [None] * (len(cmd) - 1)
+        assert cmd == ["GET", start._RECORDS_REDIS_KEY]
         return raw()
 
     path = str(tmp_path / "hoshiba_records.csv")
@@ -266,6 +268,34 @@ def test_unsaved_change_does_not_undo_a_later_change_of_the_same_record(redis):
     redis.other_process(OLD, None)
     assert web(MINE)[0] == 200
     assert set(redis.rows()) == {MINE}
+
+
+@pytest.mark.parametrize("ours,theirs", [("1234567", "1234568"), ("0.1", "0.10"), ("1e3", "1000"), ("09:30", "9:30"),
+                                         ("nan", ""), ("NaN", "nan"), ("inf", "Infinity")])
+def test_texts_that_look_like_numbers_are_compared_as_written(redis, ours, theirs):
+    """2nd review of PR #53, 2."""
+    def other():
+        rows = redis.rows()
+        rows[MINE] = {"date": MINE, "name": SPOT, "result": "完全乾燥", "collection_time": theirs}
+        redis.store(rows)
+
+    redis.just_before_save = [other]
+    # same second or not makes no difference to this helper: only collection_time may differ
+    row = {"date": MINE, "name": SPOT, "result": "完全乾燥"}
+    assert start._record_version([{**row, "collection_time": ours}]) \
+        != start._record_version([{**row, "collection_time": theirs}])
+    resp = start.app.test_client().post(
+        "/record", json={"name": SPOT, "date": MINE, "result": "完全乾燥", "collection_time": ours})
+    assert resp.status_code == 409
+    assert redis.rows()[MINE]["collection_time"] == theirs
+
+
+@pytest.mark.parametrize("value", ["1234567", "09:30", "nan", "NA", "1e3"])
+def test_collection_time_is_stored_as_entered(redis, value):
+    start.app.test_client().post(
+        "/record", json={"name": SPOT, "date": MINE, "result": "完全乾燥", "collection_time": value})
+    web(OTHER)  # reads the file with pandas and writes it again
+    assert redis.rows()[MINE]["collection_time"] == value
 
 
 def test_numbers_rewritten_by_pandas_are_no_change(redis):

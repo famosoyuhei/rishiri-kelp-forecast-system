@@ -40,19 +40,29 @@ class FakeRedis:
         time.sleep(self.delay)
         if command[0] == "GET":
             return self.data.get(command[1])
+        if command[0] == "MGET":
+            return [self.data.get(key) for key in command[1:]]
         if command[0] == "EXISTS":
             return int(command[1] in self.data)
         if command[0] == "SET":
             self.data[command[1]] = command[2]
             return "OK"
         if command[0] == "EVAL":  # start._SAVE_RECORDS_LUA
-            _script, _numkeys, records_key, marks_key, blob, _ttl, expected, *names = command[1:]
+            numkeys = int(command[2])
+            records_key, marks_key, *saved_key = command[3:3 + numkeys]
+            blob, _ttl, expected, *names = command[3 + numkeys:]
+            if saved_key:
+                _receipt_ttl, *names = names
+                if saved_key[0] in self.data:
+                    return ["repeated"]
             if (self.data.get(records_key) or "") != expected:
                 return ["conflict"]
             gone = [n for n in names if n in self.data.get(marks_key, {})]
             if gone:
                 return ["deleted", *gone]
             self.data[records_key] = blob
+            if saved_key:
+                self.data[saved_key[0]] = "1"
             return ["saved"]
         if command[0] == "HDEL":
             return int(self.data.get(command[1], {}).pop(command[2], None) is not None)
@@ -282,3 +292,45 @@ def test_delete_spot_ignores_other_and_disabled_registrations(redis, delete):
     })
     status, _, still_there = delete(SPOT)
     assert (status, still_there) == (200, False)
+
+
+@pytest.mark.parametrize("via", ["line", "web"])
+def test_record_deleted_while_we_retry_is_not_saved_a_second_time(redis, via):
+    """The save arrives, its reply is lost, and a deletion restores the exact value we had
+    read, all before the retry. Comparing the stored value alone cannot notice that."""
+    store(redis, HISTORY)
+    original, run = redis.data[start._RECORDS_REDIS_KEY], redis.run
+
+    def lose_first_reply(command):
+        reply = run(command)
+        if command[0] == "EVAL":
+            redis.run = run
+            redis.data[start._RECORDS_REDIS_KEY] = original
+            raise ConnectionError("reply lost")
+        return reply
+
+    redis.run = lose_first_reply
+    if via == "line":
+        with pytest.raises(li.RecordSupersededError):
+            li.write_line_record_detailed(SPOT, "2026-08-02", "完全乾燥")
+    else:
+        assert web_record().status_code == 409
+    assert len(redis.rows()) == 20
+
+
+def test_two_records_of_the_same_spot_and_day_are_both_kept(redis):
+    """Old data may hold such rows; merging with another process must not drop one."""
+    twice = "2025-07-01,H_1631_1434,半乾燥\n2025-07-01,H_1631_1434,中止\n"
+    store(redis, HISTORY + twice)
+    run = redis.run
+
+    def another_process_saves_first(command):
+        if command[0] == "EVAL":
+            redis.run = run
+            store(redis, HISTORY + twice + f"2026-08-09,{SPOT},完全乾燥\n")
+        return run(command)
+
+    redis.run = another_process_saves_first
+    assert web_record().status_code == 200
+    rows = redis.rows()
+    assert len(rows) == 24 and {r["result"] for r in rows if r["date"] == "2025-07-01"} == {"半乾燥", "中止"}

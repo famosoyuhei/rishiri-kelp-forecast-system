@@ -716,7 +716,7 @@ AND targetDate が offDays に含まれない
 - `POST /api/validation/feedback/reapply` - 保存済みの乾燥記録を精度検証データへ反映し直す（管理者専用）
   - ヘッダー `X-Admin-Secret`、JSON `start`・`end`（対象日、31日以内）、`spot`（任意）、`apply`（`true`のときだけ書き込む。省略時はdry-run）
   - 当時の予報が残っていない記録は `no_forecast` を返し、何も作らない
-  - 対象はRedisに保存済みの記録だけ（未保存の変更は `unsaved`）。書き込みは1回10件までで、残りは `reflect` のまま返す
+  - 対象はRedisに保存済みの記録だけ（未保存の変更は `unsaved`）。書き込みは1回10件までで、残りは `reflect` のまま返す。`not_persisted` は feedback_log をRedisへ保存できていない状態で、`apply` の再実行で送り直す。確認後に記録が変わっていれば `changed` を返して書き込まない
 - `POST /forecast_accuracy/validate` - 特定日の予報精度検証（計画中）
 - `POST /forecast_accuracy/report` - 期間の精度レポート生成（計画中）
 - `POST /forecast_accuracy/save_forecast` - 予報データ保存（計画中）

@@ -4,6 +4,7 @@ against the shim at argv[2] the commands it reads as JSON lines. Real restore/re
 `barrier`: the first save (EVAL) waits until `parties` processes are about to save,
 so all of them have read the same version of the records.
 `lose_reply`: the save reaches Redis but its reply is lost.
+`blackout`: the same, and nothing after it gets through either.
 """
 import csv
 import json
@@ -35,6 +36,7 @@ def restart():
     start.RECORD_FILE = li.RECORDS_CSV = path
     start._records_restore_attempted = start._records_restore_blocked = start._records_stale = False
     start._records_synced_csv = None
+    start._records_unconfirmed = []
     start.FEEDBACK_FILE = os.path.join(work, "feedback_log.csv")
 
 
@@ -42,6 +44,8 @@ def run(job):
     state = {"armed": True}
 
     def command(cmd, *args, **kwargs):
+        if job.get("blackout") and not state["armed"]:
+            raise ConnectionError("no connection")
         if cmd[0] != "EVAL" or not state["armed"]:
             return send(cmd, *args, **kwargs)
         state["armed"] = False
@@ -52,7 +56,7 @@ def run(job):
                 assert time.time() < deadline, "barrier timed out"
                 time.sleep(0.002)
         result = send(cmd, *args, **kwargs)
-        if job.get("lose_reply"):
+        if job.get("lose_reply") or job.get("blackout"):
             raise ConnectionError("reply lost")
         return result
 

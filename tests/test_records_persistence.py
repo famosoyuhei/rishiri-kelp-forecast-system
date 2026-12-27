@@ -103,7 +103,7 @@ def test_records_redis_save_writes_csv_string_with_long_ttl(monkeypatch):
 
     assert ok is True
     assert len(calls) == 1
-    _eval, _script, _numkeys, key, _marks, data, ttl, _expected, *names = calls[0]
+    _eval, _script, _numkeys, key, _marks, _receipt, data, ttl, _expected, _receipt_ttl, *names = calls[0]
     ttl = int(ttl)
     assert key == start._RECORDS_REDIS_KEY
     assert names == ["H_1631_1434"]
