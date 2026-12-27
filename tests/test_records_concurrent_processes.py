@@ -155,26 +155,41 @@ def test_deletion_and_independent_record(world):
 
 
 def test_same_spot_and_day_is_a_conflict_not_two_records(world):
-    """One of the two values stands, the other counts as corrected, never both or none."""
+    """The one saved first stands and the other is told so, never both or none."""
     p, q, reader = start_round(world)
     results = together((p, "web", {"name": B, "date": "2026-07-02", "result": "完全乾燥"}),
                        (q, "web", {"name": B, "date": "2026-07-02", "result": "半乾燥"}))
     rows = stored(reader)
-    assert len(rows) == 2 and any(r["ok"] for r in results)
-    value, corrections = rows[("2026-07-02", B)]
-    winners = {v for r, v in zip(results, ("完全乾燥", "半乾燥")) if r["ok"]}
-    assert value in winners
-    assert int(float(corrections)) == len(winners) - 1
+    assert len(rows) == 2 and sorted(r["http"] for r in results) == [200, 409]
+    winner, = [v for r, v in zip(results, ("完全乾燥", "半乾燥")) if r["ok"]]
+    assert rows[("2026-07-02", B)][0] == winner
 
 
-def test_correction_never_reports_success_for_a_deletion_that_did_not_happen(world):
+@pytest.mark.parametrize("first", ["delete", "correct"])
+def test_correction_and_deletion_of_the_same_record(world, first):
+    """Both read the record; `first` saves while the other is about to. The second changes nothing."""
+    p, q, reader = start_round(world)
+    jobs = {"delete": ("delete", {"name": A, "date": "2026-07-01"}),
+            "correct": ("web", {"name": A, "date": "2026-07-01", "result": "半乾燥"})}
+    op, job = jobs.pop(first)
+    (late_op, late_job), = jobs.values()
+    p.send(late_op, barrier="barrier", parties=2, **late_job)
+    while int(world[0]("GET", "barrier") or 0) < 1:
+        time.sleep(0.002)
+    assert q(op, **job)["ok"]
+    world[0]("INCR", "barrier")
+    assert p.result()["http"] == 409
+    rows = stored(reader)
+    assert rows == ({} if first == "delete" else {("2026-07-01", A): ("半乾燥", rows[("2026-07-01", A)][1])})
+
+
+def test_correction_and_deletion_at_the_same_moment(world):
     p, q, reader = start_round(world)
     deleted, corrected = together((p, "delete", {"name": A, "date": "2026-07-01"}),
                                   (q, "web", {"name": A, "date": "2026-07-01", "result": "半乾燥"}))
     rows = stored(reader)
-    assert corrected["ok"] and rows[("2026-07-01", A)][0] == "半乾燥"
-    if deleted["ok"]:  # then the correction was saved after it, as a record of its own
-        assert len(rows) == 1
+    assert sorted((deleted["http"], corrected["http"])) == [200, 409]
+    assert set(rows) == (set() if deleted["ok"] else {("2026-07-01", A)})
 
 
 @pytest.mark.parametrize("op", ["web", "line"])

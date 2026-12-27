@@ -1005,7 +1005,7 @@ def _reflect_saved_records(spot_id: str, date_str: str) -> None:
 
 
 class RecordSupersededError(Exception):
-    """同じ干場・同じ日の記録が、別の操作でより後に更新されていた。"""
+    """同じ干場・同じ日の記録が、別の操作で先に更新または削除されていた。"""
 
 
 class SpotDeletedError(Exception):
@@ -1051,7 +1051,7 @@ def write_line_record_detailed(spot_id: str, date_str: str, result: str,
 
     保存済みの記録をRedisで確認できないときは、何も書かずに (False, False) を返す。
     干場がすでに削除されていれば、記録を残さず SpotDeletedError を投げる。
-    同じ記録が別の操作でより後に更新されていれば RecordSupersededError を投げる。
+    同じ記録が別の操作で先に更新・削除されていれば RecordSupersededError を投げる。
     """
     with _records_lock():
         return _write_line_record_locked(spot_id, date_str, result, stop_cause)
@@ -1331,7 +1331,7 @@ def handle_record_flow(source_type: str, source_id: str, text: str) -> str:
                 return f'⚠️ 干場「{pa["nickname"]}」は削除されているため、記録できませんでした。'
             except RecordSupersededError:
                 return (
-                    '⚠️ 同じ干場・同じ日の記録が、別の操作で先に更新されました。\n'
+                    '⚠️ 同じ干場・同じ日の記録が、別の操作で先に更新または削除されました。\n'
                     '今回の内容は保存していません。訂正が必要なら、もう一度「記録」と送ってください。'
                 )
             if local_ok and redis_persisted:

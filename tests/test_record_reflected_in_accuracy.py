@@ -172,3 +172,75 @@ def test_reapply_needs_the_secret_and_a_valid_range(app):
     assert client.post("/api/validation/feedback/reapply", json={"start": DAY, "end": DAY}).status_code == 401
     assert reapply(start="x")[0] == 400
     assert reapply(start="2026-01-01")[0] == 400
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_reapply_does_not_fill_an_empty_store(app, apply):
+    """Without the records key there is nothing to reflect, and the git copy must not be stored."""
+    del app.data[start._RECORDS_REDIS_KEY]
+    before = dict(app.data)
+    status, body = reapply(apply=apply)
+    assert status == 503 and body["status"] == "error"
+    assert app.data == before
+
+
+def fail_saves(fake, monkeypatch):
+    """The next saves never reach Redis."""
+    run = fake.run
+
+    def flaky(command):
+        if command[0] == "EVAL":
+            raise ConnectionError("simulated Upstash failure")
+        return run(command)
+
+    monkeypatch.setattr(fake, "run", flaky)
+    assert web()["redis_persisted"] is False
+    monkeypatch.setattr(fake, "run", run)
+
+
+def test_record_that_is_not_stored_is_not_reflected(app, monkeypatch):
+    app.data[FC_KEY] = json.dumps([forecast()])
+    fail_saves(app, monkeypatch)
+    before = dict(app.data)
+    for apply in (False, True):
+        status, body = reapply(apply=apply)
+        assert body["counts"] == {"unsaved": 1}
+    assert app.data == before and judged(app) == {}
+
+    assert web(date="2026-08-02")["status"] == "success"  # sends the unsaved one along
+    assert judged(app) == {(DAY, SPOT, "1"): "False"}
+
+
+def test_daily_comparison_leaves_out_a_record_that_is_not_stored(app, monkeypatch):
+    monkeypatch.setattr(start, "_obs_redis_scan_keys", lambda pattern: [FC_KEY])
+    seen = []
+    monkeypatch.setattr(start, "_write_feedback_day", lambda *a: seen.append(a[4]) or 0)
+    monkeypatch.setattr(start, "_load_nowcast_daily_summary_rows", lambda *a, **k: (
+        [{"spot_name": SPOT, "coverage_pct": 100.0}], {}))
+    app.data[FC_KEY] = json.dumps([forecast()])
+    fail_saves(app, monkeypatch)
+    start._auto_compare_precip_forecast("20260801")
+    assert seen == [{}]
+    web()
+    start._auto_compare_precip_forecast("20260801")
+    assert seen[1] == {SPOT: "完全乾燥"}
+
+
+def test_reapply_is_refused_where_no_secret_is_configured(app, monkeypatch):
+    monkeypatch.delenv("LINE_ADMIN_NOTIFY_SECRET")
+    monkeypatch.delenv("RENDER", raising=False)
+    assert reapply()[0] == 503
+
+
+def test_reapply_writes_a_limited_number_of_records_per_call(app, monkeypatch):
+    """Each one rewrites the whole feedback log while other saves wait."""
+    monkeypatch.setattr(start, "_REAPPLY_MAX_RECORDS", 1, raising=False)
+    for day in ("20260801", "20260802"):
+        app.data[f"forecast:hist:{SPOT}:{day}"] = json.dumps([forecast()])
+    with monkeypatch.context() as m:
+        m.setattr(start, "_record_forecast_feedback", lambda *a: None)
+        web(), web(date="2026-08-02")
+    span = {"end": "2026-08-02", "apply": True}
+    assert reapply(**span)[1]["counts"] == {"reflected": 1, "reflect": 1}
+    assert reapply(**span)[1]["counts"] == {"already": 1, "reflected": 1}
+    assert reapply(**span)[1]["counts"] == {"already": 2}

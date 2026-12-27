@@ -189,25 +189,90 @@ def test_independent_record_saved_in_between_is_kept(redis, save):
     assert start._records_synced_raw == json.dumps(redis.value)
 
 
-def test_same_record_saved_in_between_becomes_a_correction_of_it(redis):
-    redis.just_before_save = [lambda: redis.other_process(MINE, "半乾燥", EARLIER)]
-    assert web(MINE)[0] == 200
-    assert redis.rows()[MINE]["result"] == "完全乾燥" and redis.rows()[MINE]["correction_count"] == "1"
+@pytest.mark.parametrize("theirs_at", [EARLIER, LATER, "", "same"])
+def test_record_changed_in_between_is_kept_and_ours_is_not_reported_as_saved(redis, monkeypatch, theirs_at):
+    """Whatever the clocks say: we answered a question about a record that has changed since."""
+    if theirs_at == "same":
+        class Now(start.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 8, 12, 17, 0, 0, tzinfo=tz)
+        monkeypatch.setattr(start, "datetime", Now)
+        monkeypatch.setattr(li, "datetime", Now)
+        theirs_at = "2026-08-12T17:00:00+09:00"
 
+    def theirs(date):
+        return [lambda: redis.other_process(date, "半乾燥", theirs_at)]
 
-def test_older_change_of_the_same_record_is_not_reported_as_saved(redis):
-    redis.just_before_save = [lambda: redis.other_process(MINE, "半乾燥", LATER)]
+    redis.just_before_save = theirs(MINE)
     status, body = web(MINE)
     assert status == 409 and body["status"] == "error"
     assert redis.rows()[MINE]["result"] == "半乾燥"
 
-    redis.just_before_save = [lambda: redis.other_process(OTHER, "半乾燥", LATER)]
+    redis.just_before_save = theirs(OTHER)
     with pytest.raises(li.RecordSupersededError):
         line(OTHER)
+    assert redis.rows()[OTHER]["result"] == "半乾燥"
 
-    redis.just_before_save = [lambda: redis.other_process(OLD, "半乾燥", LATER)]
+    redis.just_before_save = theirs(OLD)
     assert delete(OLD) == 409
-    assert OLD in redis.rows()
+    assert redis.rows()[OLD]["result"] == "半乾燥"
+
+    assert web(MINE)[0] == 200  # doing it again, now knowing the other value, is a correction
+    assert redis.rows()[MINE]["result"] == "完全乾燥" and float(redis.rows()[MINE]["correction_count"]) == 1
+
+
+@pytest.mark.parametrize("field,value", [("collection_time", "16:00"), ("stop_cause", "雨"), ("did_dry", "False"),
+                                         ("correction_reason", "x"), ("correction_count", "3")])
+def test_difference_in_any_field_is_a_conflict(redis, monkeypatch, field, value):
+    """Same spot, day, result and second, but e.g. another collection time (review of PR #53, 1)."""
+    class Now(start.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 8, 12, 17, 0, 0, tzinfo=tz)
+
+    monkeypatch.setattr(start, "datetime", Now)
+
+    def other():
+        rows = redis.rows()
+        rows[MINE] = {"date": MINE, "name": SPOT, "result": "完全乾燥", "collection_time": "15:00",
+                      "recorded_at": "2026-08-12T17:00:00+09:00", "correction_count": "0", field: value}
+        redis.store(rows)
+
+    redis.just_before_save = [other]
+    resp = start.app.test_client().post(
+        "/record", json={"name": SPOT, "date": MINE, "result": "完全乾燥", "collection_time": "15:00"})
+    assert resp.status_code == 409
+    assert redis.rows()[MINE][field] == value
+
+
+@pytest.mark.parametrize("save", [web, line])
+def test_correcting_a_record_deleted_in_between_does_not_bring_it_back(redis, save):
+    redis.just_before_save = [lambda: redis.other_process(OLD, None)]
+    if save is web:
+        assert web(OLD, "半乾燥")[0] == 409
+    else:
+        with pytest.raises(li.RecordSupersededError):
+            line(OLD)
+    assert redis.rows() == {}
+    assert save(OLD)[0] in (200, True)  # entering it again on purpose works
+    assert set(redis.rows()) == {OLD}
+
+
+def test_unsaved_change_does_not_undo_a_later_change_of_the_same_record(redis):
+    redis.writable = False
+    assert web(OLD, "半乾燥")[0] == 503
+    redis.writable = True
+    redis.other_process(OLD, None)
+    assert web(MINE)[0] == 200
+    assert set(redis.rows()) == {MINE}
+
+
+def test_numbers_rewritten_by_pandas_are_no_change(redis):
+    header = ",".join(start.RECORD_COLUMNS)
+    before = f"{header}\n{OLD},{SPOT},完全乾燥,,1,,t,0,\n"
+    after = f"{header}\n{OLD},{SPOT},完全乾燥,,1.0,,t,0.0,\n"
+    assert start._unsaved_record_keys(after, before) == set()
 
 
 def test_record_deleted_in_between_stays_deleted(redis):

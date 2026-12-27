@@ -142,7 +142,7 @@ def test_failed_redis_read_never_overwrites_history(redis, via):
     if via == "line":
         assert li.write_line_record_detailed(SPOT, "2026-08-02", "完全乾燥") == (False, False)
     else:
-        assert web_record().status_code == 500
+        assert web_record().status_code == 503
     assert len(redis.rows()) == 20
 
     redis.fail = lambda op: False  # recovers without a restart
@@ -164,7 +164,7 @@ def test_unreadable_redis_value_is_left_alone(redis):
     store(redis, "H4sIbroken", compress=False)
     before = dict(redis.data)
     assert li.write_line_record_detailed(SPOT, "2026-08-02", "完全乾燥") == (False, False)
-    assert web_record().status_code == 500
+    assert web_record().status_code == 503
     assert redis.data == before
     assert redis.path.read_text(encoding="utf-8") == STALE_GIT_COPY
 
