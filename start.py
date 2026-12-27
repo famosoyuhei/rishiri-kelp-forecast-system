@@ -4748,7 +4748,9 @@ def get_record(name, date):
                         return None
                 except (TypeError, ValueError):
                     pass
-                return v
+                # 空欄のない列はpandasがbool・整数型で読み、値がnumpyの型になる。
+                # jsonifyはnumpyの型を変換できないため、Python標準の型に直す。
+                return v.item() if isinstance(v, np.generic) else v
             return jsonify({
                 "exists": True,
                 "record": {
