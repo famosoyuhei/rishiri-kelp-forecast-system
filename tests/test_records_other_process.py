@@ -298,6 +298,11 @@ def test_collection_time_is_stored_as_entered(redis, value):
     assert redis.rows()[MINE]["collection_time"] == value
 
 
+def test_large_whole_numbers_are_told_apart():
+    a, b = ([{"correction_count": n}] for n in ("9007199254740992", "9007199254740993"))
+    assert start._record_version(a) != start._record_version(b)
+
+
 def test_numbers_rewritten_by_pandas_are_no_change(redis):
     header = ",".join(start.RECORD_COLUMNS)
     before = f"{header}\n{OLD},{SPOT},完全乾燥,,1,,t,0,\n"

@@ -4,15 +4,19 @@ against the shim at argv[2] the commands it reads as JSON lines. Real restore/re
 `barrier`: the first save (EVAL) waits until `parties` processes are about to save,
 so all of them have read the same version of the records.
 `lose_reply`: the save reaches Redis but its reply is lost.
-`blackout`: the same, and nothing after it gets through either.
+`never_sent`: the save is still on its way when we give up; nothing else gets through either.
+`late`: the save held back by `never_sent` arrives just before this job's own save.
+`blackout`: as `lose_reply`, and nothing after it gets through either.
 """
 import csv
+import gzip
 import json
 import os
 import shutil
 import sys
 import tempfile
 import time
+import types
 
 tree, url = sys.argv[1:]
 assert url.startswith("http://127.0.0.1:")
@@ -27,6 +31,10 @@ os.environ.update(UPSTASH_REDIS_REST_URL=url, UPSTASH_REDIS_REST_TOKEN="test")
 start.limiter.enabled = False
 send = start._upstash_command
 work = tempfile.mkdtemp()
+held = []
+# The same records compress to the same bytes at any time of day, so that nothing passes
+# only because two saves were a second apart.
+gzip.time = types.SimpleNamespace(time=lambda: 0)
 
 
 def restart():
@@ -44,11 +52,16 @@ def run(job):
     state = {"armed": True}
 
     def command(cmd, *args, **kwargs):
-        if job.get("blackout") and not state["armed"]:
+        if (job.get("blackout") or job.get("never_sent")) and not state["armed"]:
             raise ConnectionError("no connection")
         if cmd[0] != "EVAL" or not state["armed"]:
             return send(cmd, *args, **kwargs)
         state["armed"] = False
+        if job.get("never_sent"):
+            held.append(cmd)
+            raise ConnectionError("timed out")
+        if job.get("late"):
+            assert send(held.pop()) == ["saved"]
         if job.get("barrier"):
             send(["INCR", job["barrier"]])
             deadline = time.time() + 20
@@ -64,6 +77,8 @@ def run(job):
     if job["op"] == "restart":
         restart()
         return {}
+    if job["op"] == "arrive":  # the save held back by `never_sent`
+        return {"reply": send(held.pop())}
     if job["op"] == "read":
         start._load_records()
         with open(start.RECORD_FILE, encoding="utf-8", newline="") as f:

@@ -9,6 +9,7 @@ import io
 import csv
 import math
 import random
+import uuid
 import time
 import functools
 import gzip
@@ -23,6 +24,7 @@ import requests
 import pandas as pd
 import json
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from html import escape
 from urllib.parse import urlencode
 from flask import Flask, jsonify, request, send_file, send_from_directory
@@ -3393,8 +3395,15 @@ def _redis_blob_encode(csv_str: str) -> str:
     CSVはテキストの反復性が高くgzipで数分の一に縮むため、圧縮だけで
     当面の再発を防げる。records.csv は現状まだ小さいが将来同じ問題を
     起こさないよう同じ方式を先行適用する。
+
+    同じCSVでも毎回違う値になる（gzipのファイル名欄に乱数を入れる。展開結果は変わらない）。
+    記録の保存は「値が読んだときのまま」かを比べるため、追加と削除で内容が元に戻ったときに
+    同じ値だと、その間の変更に気づけない。遅れて届いた古い保存も通ってしまう。
     """
-    return base64.b64encode(gzip.compress(csv_str.encode('utf-8'))).decode('ascii')
+    packed = io.BytesIO()
+    with gzip.GzipFile(filename=uuid.uuid4().hex, fileobj=packed, mode='wb') as gz:
+        gz.write(csv_str.encode('utf-8'))
+    return base64.b64encode(packed.getvalue()).decode('ascii')
 
 
 def _redis_blob_decode(raw: str) -> str:
@@ -3402,11 +3411,12 @@ def _redis_blob_decode(raw: str) -> str:
 
     2026-09-10以前に保存された旧形式（無圧縮の生CSV文字列）との後方互換のため、
     gzip+base64として解釈できない場合はそのまま返す（＝旧データとして扱う）。
+    先頭のBOMは除く（残すと、最初の列名が "date" にならない）。
     """
     try:
-        return gzip.decompress(base64.b64decode(raw)).decode('utf-8')
+        return gzip.decompress(base64.b64decode(raw)).decode('utf-8-sig')
     except Exception:
-        return raw
+        return raw.removeprefix('\ufeff')
 
 
 # D1で削除された地点の印（値は「ミリ秒:ID」）。Cloudflare側の/deleteが、記録の有無を
@@ -3421,8 +3431,10 @@ _DELETED_SPOTS_KEY = 'spots:d1_deleted'
 # - 保存と同時に受領証（KEYS[3]）を残す。応答を失った保存が届いていたかは、記録の内容だけでは
 #   わからない（届いたあとで別のプロセスがその記録を消すと、届かなかったときと同じ内容に
 #   戻る。未保存とみなして送り直すと、消した記録が復活する）。
+# - KEYS[4]以降は、届いたかわからない以前の保存の受領証。確認したあとで届いていれば、
+#   保存せずに確認からやり直させる。
 _SAVE_RECORDS_LUA = (
-    "if redis.call('EXISTS', KEYS[3]) == 1 then return {'repeated'} end "
+    "for i = 3, #KEYS do if redis.call('EXISTS', KEYS[i]) == 1 then return {'repeated'} end end "
     "if (redis.call('GET', KEYS[1]) or '') ~= ARGV[3] then return {'conflict'} end "
     "local reply = {'deleted'} "
     "for i = 5, #ARGV do "
@@ -3467,11 +3479,12 @@ def _upstash_command(command: list, timeout: int = 5):
 def _records_set_unless_deleted(blob: str, names: list, expected: str | None) -> list | None:
     """Redisの値が expected（None はキーなし）のままで、削除済みの印が names に1つもなければ保存する。
 
-    印のある名前を返す（空なら保存済み）。値が変わっているか、同じ保存がすでに届いていれば、
-    何もせずNoneを返す。
+    印のある名前を返す（空なら保存済み）。値が変わっているか、この保存または結果のわからない
+    以前の保存がすでに届いていれば、何もせずNoneを返す。
     """
+    receipts = [_records_receipt_key(blob, expected), *[key for key, _csv in _records_unconfirmed]]
     status, *gone = _upstash_command([
-        'EVAL', _SAVE_RECORDS_LUA, '3', _RECORDS_REDIS_KEY, _DELETED_SPOTS_KEY, _records_receipt_key(blob, expected),
+        'EVAL', _SAVE_RECORDS_LUA, str(2 + len(receipts)), _RECORDS_REDIS_KEY, _DELETED_SPOTS_KEY, *receipts,
         json.dumps(blob), str(_RECORDS_REDIS_TTL), expected or '', str(_RECORDS_RECEIPT_TTL), *names,
     ])
     if status not in ('saved', 'deleted', 'conflict', 'repeated'):
@@ -3701,7 +3714,7 @@ def _looks_like_records_csv(csv_str: str) -> bool:
 
 def _read_local_records(path) -> str | None:
     try:
-        with open(path, 'r', encoding='utf-8', newline='') as f:
+        with open(path, 'r', encoding='utf-8-sig', newline='') as f:
             return f.read()
     except FileNotFoundError:
         return None
@@ -3827,9 +3840,10 @@ def _plain_number(value):
     """"0" と "0.0"、"true" と "True" のような書き方の違いを、変更とみなさないためのもの。"""
     text = (value or '').strip()
     try:
-        return float(text) if math.isfinite(float(text)) else text
-    except ValueError:
+        number = Decimal(text)
+    except ArithmeticError:
         return text.lower()
+    return number if number.is_finite() else text
 
 
 def _unsaved_records_now() -> set:
@@ -5202,7 +5216,9 @@ def reapply_record_feedback():
         counts = {}
         for r in results:
             counts[r['status']] = counts.get(r['status'], 0) + 1
-        return jsonify({'status': 'ok', 'applied': apply_changes, 'counts': counts, 'records': results})
+        # 途中で保存に失敗しても、あとの保存で全体が送られることがある。最後の状態も返す
+        return jsonify({'status': 'ok', 'applied': apply_changes, 'counts': counts, 'records': results,
+                        'feedback_persisted': not os.path.exists(_feedback_unsaved_mark())})
     except Exception as e:
         return jsonify({'status': 'error', 'message': str(e)}), 500
 
@@ -8919,7 +8935,7 @@ def _auto_compare_precip_forecast(date_str: str, spot_name: str | None = None,
         unsaved = _unsaved_records_now()  # 保存できたときに _reflect_saved_records() が反映する
         try:
             if os.path.exists(RECORD_FILE):
-                with open(RECORD_FILE, 'r', encoding='utf-8') as rf:
+                with open(RECORD_FILE, 'r', encoding='utf-8-sig') as rf:
                     for row in _csv.DictReader(rf):
                         if (row.get('date') == target_date_fmt and row.get('name')
                                 and (target_date_fmt, row['name']) not in unsaved):

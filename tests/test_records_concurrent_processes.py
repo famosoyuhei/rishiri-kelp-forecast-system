@@ -242,7 +242,68 @@ def test_change_that_loses_a_conflict_writes_nothing(world):
         time.sleep(0.002)
     assert q("web", name=A, date="2026-07-01", result="完全乾燥")["ok"]
     before = world[0]("GET", KEY)
-    time.sleep(1.1)  # gzip carries the time in seconds, so writing the same again would show
     world[0]("INCR", "barrier")
     assert p.result()["http"] == 409
     assert world[0]("GET", KEY) == before
+
+
+def start_round_as_saved(world):
+    """As start_round(), with the records written the way a save writes them, so that adding
+    a record and deleting it again leads back to the same text."""
+    p, q, reader = start_round(world)
+    assert q("web", name=B, date="2026-07-09", result="完全乾燥")["ok"]
+    assert q("delete", name=B, date="2026-07-09")["ok"]
+    p("restart")
+    p("read")
+    return p, q, reader
+
+
+@pytest.mark.parametrize("op", ["web", "line"])
+def test_save_that_arrives_late_and_is_then_deleted_stays_deleted(world, op):
+    """3rd review of PR #53, 1: we checked for our unanswered save, found nothing, and only
+    then did it arrive. Another process deletes it before our next save reaches Redis."""
+    p, q, reader = start_round_as_saved(world)
+    assert not p(op, name=B, date="2026-07-02", result="完全乾燥", never_sent=True)["ok"]
+    assert set(stored(reader)) == {("2026-07-01", A)}
+    p.send("web", name=B, date="2026-07-03", result="完全乾燥", late=True, barrier="barrier", parties=2)
+    while int(world[0]("GET", "barrier") or 0) < 1:
+        time.sleep(0.002)
+    assert ("2026-07-02", B) in stored(reader)
+    assert q("delete", name=B, date="2026-07-02")["ok"]
+    world[0]("INCR", "barrier")
+    assert p.result()["ok"]
+    assert set(stored(reader)) == {("2026-07-01", A), ("2026-07-03", B)}
+
+
+def test_save_that_arrives_after_everything_was_undone_changes_nothing(world):
+    """Saved again with the next record, both deleted, and only then the first request arrives."""
+    p, q, reader = start_round_as_saved(world)
+    assert not p("web", name=B, date="2026-07-02", result="完全乾燥", never_sent=True)["ok"]
+    assert p("web", name=B, date="2026-07-03", result="完全乾燥")["ok"]
+    for date in ("2026-07-02", "2026-07-03"):
+        assert q("delete", name=B, date=date)["ok"]
+    assert p("arrive")["reply"] == ["conflict"]
+    assert set(stored(reader)) == {("2026-07-01", A)}
+
+
+@pytest.mark.parametrize("op", ["web", "line"])
+def test_records_stored_with_a_byte_order_mark(world, op):
+    """3rd review of PR #53, 2: the first column was read as "\\ufeffdate" in some places."""
+    redis = world[0]
+    p, q, reader = start_round(world)
+    import base64
+    import gzip
+    text = gzip.decompress(base64.b64decode(json.loads(redis("GET", KEY)))).decode()
+    redis("SET", KEY, json.dumps(base64.b64encode(gzip.compress(("\ufeff" + text).encode())).decode()))
+    for w in (p, q, reader):
+        w("restart")
+    results = together((p, op, {"name": B, "date": "2026-07-02", "result": "完全乾燥"}),
+                       (q, "web", {"name": B, "date": "2026-07-03", "result": "完全乾燥"}))
+    assert all(r["ok"] for r in results)
+    assert set(stored(reader)) == {("2026-07-01", A), ("2026-07-02", B), ("2026-07-03", B)}
+    # the same record in both: still one winner
+    redis("DEL", "barrier")
+    results = together((p, "web", {"name": A, "date": "2026-07-01", "result": "半乾燥"}),
+                       (q, "web", {"name": A, "date": "2026-07-01", "result": "ほぼ乾燥なし"}))
+    assert sorted(r["http"] for r in results) == [200, 409]
+    assert len(stored(reader)) == 3

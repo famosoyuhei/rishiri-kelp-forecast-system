@@ -53,7 +53,7 @@ class FakeRedis:
             blob, _ttl, expected, *names = command[3 + numkeys:]
             if saved_key:
                 _receipt_ttl, *names = names
-                if saved_key[0] in self.data:
+                if any(key in self.data for key in saved_key):
                     return ["repeated"]
             if (self.data.get(records_key) or "") != expected:
                 return ["conflict"]
@@ -334,3 +334,10 @@ def test_two_records_of_the_same_spot_and_day_are_both_kept(redis):
     assert web_record().status_code == 200
     rows = redis.rows()
     assert len(rows) == 24 and {r["result"] for r in rows if r["date"] == "2025-07-01"} == {"半乾燥", "中止"}
+
+
+def test_local_copy_with_a_byte_order_mark(redis):
+    """No stored records yet: the local file is all there is, and LINE reads it by column name."""
+    redis.path.write_text("\ufeff" + STALE_GIT_COPY, encoding="utf-8")
+    assert li.write_line_record_detailed(SPOT, "2026-08-02", "完全乾燥") == (True, True)
+    assert [(r["date"], r["name"]) for r in redis.rows()] == [("2025-08-23", "H_1631_1434"), ("2026-08-02", SPOT)]

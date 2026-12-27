@@ -969,7 +969,7 @@ def _records_redis_save_from_file() -> bool:
     except ImportError:
         return False
     try:
-        with open(RECORDS_CSV, 'r', encoding='utf-8', newline='') as f:
+        with open(RECORDS_CSV, 'r', encoding='utf-8-sig', newline='') as f:
             csv_str = f.read()
     except Exception as e:
         logger.error('records save error (read local file): %s', e)
@@ -1018,7 +1018,7 @@ def read_existing_record(spot_id: str, date_str: str) -> 'dict | None':
     if not os.path.exists(RECORDS_CSV):
         return None
     try:
-        with open(RECORDS_CSV, 'r', encoding='utf-8', newline='') as f:
+        with open(RECORDS_CSV, 'r', encoding='utf-8-sig', newline='') as f:
             for row in csv.DictReader(f):
                 if row.get('date') == date_str and row.get('name') == spot_id:
                     return dict(row)
@@ -1078,7 +1078,7 @@ def _write_line_record_locked(spot_id: str, date_str: str, result: str,
     try:
         existing = []
         if os.path.exists(RECORDS_CSV):
-            with open(RECORDS_CSV, 'r', encoding='utf-8', newline='') as f:
+            with open(RECORDS_CSV, 'r', encoding='utf-8-sig', newline='') as f:
                 reader = csv.DictReader(f)
                 for row in reader:
                     if row.get('date') == date_str and row.get('name') == spot_id:

@@ -279,9 +279,11 @@ def test_reapplying_repairs_a_feedback_log_that_was_not_stored(app, monkeypatch,
     if worker_restarts:  # gunicorn starts a new worker on the same disk
         monkeypatch.setattr(start, "_records_restore_attempted", False)
 
+    assert reapply(end=days[-1])[1]["feedback_persisted"] is False
     assert reapply(end=days[-1])[1]["counts"] == {"not_persisted": 3}  # a dry run says so and writes nothing
     assert stored_judgments(app) == set(days[:2])
-    assert reapply(**span)[1]["counts"] == {"already": 3}
+    body = reapply(**span)[1]
+    assert body["counts"] == {"already": 3} and body["feedback_persisted"] is True
     assert stored_judgments(app) == set(days)
     assert reapply(end=days[-1])[1]["counts"] == {"already": 3}
 
