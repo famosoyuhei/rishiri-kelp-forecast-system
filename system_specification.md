@@ -722,8 +722,10 @@ AND targetDate が offDays に含まれない
   - `observation_mismatch`: 気象庁の公式値とナウキャストが食い違う日に`true`。補填した行の `data_source` は `jma_nowcast_per_spot_backfill`、食い違う日は `jma_nowcast_per_spot_backfill_mismatch` になる
   - 判定は毎晩の照合と同じ関数で行い、足りない行だけを追加する。すでにある行は変えず、外部への取得もしない
   - ナウキャストは全地点の数値が04:10〜16:00の72時刻に1つずつ、予報は全件の発表日・降水量・スコア・判定が正しい形で必要。1件でも欠けや不正があれば409を返し、その日は何も書かない。同じ発表日の予報が複数あるときは、内容が同じなら1つとして扱い、違えば409
-  - 書き込む前に feedback_log をRedisの最新の内容にそろえる。プロセス間の排他はないので、デプロイの切替中は実行しない
-  - `feedback_persisted: false`（503）は、`apply` の再実行で送り直す
+  - Redisにある feedback_log を元に作り、読んでから保存するまでに別のプロセスが保存していれば、書かずに409を返す（再実行する）。ローカルのコピーは使わない
+  - feedback_log がRedisにない、形式が壊れている、このサーバーに未保存の行がある、同じ日が別の印で補填済み、のいずれでも409
+  - 503は保存を確認できなかったという意味。同じ内容で再実行すると、保存済みなら `added: 0`、未保存なら追加される
+  - 補填の印は、あとで通常の照合をやり直しても残る。精度の集計からは除外されない
 - `POST /forecast_accuracy/validate` - 特定日の予報精度検証（計画中）
 - `POST /forecast_accuracy/report` - 期間の精度レポート生成（計画中）
 - `POST /forecast_accuracy/save_forecast` - 予報データ保存（計画中）

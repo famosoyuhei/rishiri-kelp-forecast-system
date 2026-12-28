@@ -8,6 +8,7 @@ The other cases here end the same way by a different route: a failed Redis read
 taken for "no data", a second restore undoing local rows, and interleaved writes.
 """
 import csv
+import hashlib
 import io
 import json
 import threading
@@ -47,6 +48,12 @@ class FakeRedis:
         if command[0] == "SET":
             self.data[command[1]] = command[2]
             return "OK"
+        if command[0] == "EVAL" and command[1] == getattr(start, "_APPEND_FEEDBACK_LUA", None):
+            _script, _numkeys, key, sha1, blob, _ttl = command[1:]
+            if hashlib.sha1(self.data.get(key, "").encode()).hexdigest() != sha1:
+                return "conflict"
+            self.data[key] = blob
+            return "saved"
         if command[0] == "EVAL":  # start._SAVE_RECORDS_LUA
             numkeys = int(command[2])
             records_key, marks_key, *saved_key = command[3:3 + numkeys]

@@ -41,6 +41,7 @@ def app(redis, tmp_path, monkeypatch):  # noqa: F811
         redis.data[f"forecast:hist:{spot}:{COMPACT}"] = json.dumps(
             [forecast("20261214", 1.5, 20, "poor"), forecast("20261215")])
     redis.feedback = tmp_path / "feedback_log.csv"
+    write_log(redis)
     return redis
 
 
@@ -87,12 +88,12 @@ def test_rows_equal_those_of_the_nightly_comparison(app, amedas):
     write_log(app, NEIGHBOUR)
     base = dict(app.data)
     status, out = backfill(apply=True)
-    assert status == 200 and out["added"] == 4 and out["feedback_persisted"] is True and out["drying_records"] == 1
+    assert status == 200 and out["added"] == 4 and out["drying_records"] == 1
     filled = stored_log(app)
 
     app.data.clear()
     app.data.update(base)
-    app.feedback.unlink()
+    app.feedback.unlink(missing_ok=True)
     assert start._auto_compare_precip_forecast(COMPACT, use_other_station=False) == 4
     nightly = stored_log(app)
     for rows in (filled, nightly):
@@ -133,7 +134,7 @@ def test_nothing_is_written_from_incomplete_sources(app):
                 app.data[name] = json.dumps(value)
         before = dict(app.data)
         status, out = backfill(apply=True)
-        assert app.data == before and not app.feedback.exists()
+        assert app.data == before and stored_log(app) == []
         return status, out["message"]
 
     assert broken(nowcast=None)[0] == 409
@@ -159,15 +160,28 @@ def test_failed_read_writes_nothing(app, key):
     assert app.data == before
 
 
-def test_unsaved_rows_are_reported_and_sent_again(app):
+@pytest.mark.parametrize("arrived", [False, True])
+def test_an_unconfirmed_save_can_be_run_again(app, arrived):
     write_log(app, NEIGHBOUR)
-    app.fail = lambda name: name == "SET"
+    start._feedback_log_redis_restore()
+    run = app.run
+
+    def lost(command):
+        if command[0] == "EVAL":
+            if arrived:
+                run(command)
+            raise ConnectionError("simulated Upstash failure")
+        return run(command)
+
+    app.run = lost
     status, out = backfill(apply=True)
-    assert status == 503 and out["feedback_persisted"] is False and len(stored_log(app)) == 1
-    app.fail = lambda name: False
+    assert status == 503 and out["status"] == "error" and "added" not in out
+    assert len(stored_log(app)) == (5 if arrived else 1)
+    app.run = run
+    # The next writer in this process must not start from a copy without the added rows.
+    assert not app.feedback.exists()
     status, out = backfill(apply=True)
-    assert status == 200 and out["feedback_persisted"] is True and out["added"] == 0
-    assert len(stored_log(app)) == 5
+    assert status == 200 and out["added"] == (0 if arrived else 4) and len(stored_log(app)) == 5
 
 
 def test_only_the_administrator_and_only_past_days(app, monkeypatch):
@@ -177,7 +191,7 @@ def test_only_the_administrator_and_only_past_days(app, monkeypatch):
         assert backfill(date=bad)[0] == 400
     monkeypatch.delenv("LINE_ADMIN_NOTIFY_SECRET")
     assert backfill()[0] == 503
-    assert not app.feedback.exists()
+    assert stored_log(app) == []
 
 
 # ── Independent review of f48249b ────────────────────────────────────────────
@@ -250,7 +264,7 @@ def test_repeated_forecasts_count_once_and_contradicting_ones_stop_the_day(app):
     assert backfill()[1]["rows_to_add"] == 3
     replace_history(app, forecast("20261214"), forecast("20261214", 2.0))
     status, out = backfill(apply=True)
-    assert status == 409 and OTHER in out["message"] and not app.feedback.exists()
+    assert status == 409 and OTHER in out["message"] and stored_log(app) == []
 
 
 @pytest.mark.parametrize("value", [None, "bad", float("nan"), -0.5, True, ...])
@@ -279,7 +293,7 @@ def test_every_observation_time_is_needed_exactly_once(app, change):
         snaps[6] = "x"
     app.data[f"nowcast:daily:{COMPACT}"] = json.dumps(snaps)
     status, out = backfill(apply=True)
-    assert status == 409 and "nowcast" in out["message"] and not app.feedback.exists()
+    assert status == 409 and "nowcast" in out["message"] and stored_log(app) == []
 
 
 def test_existing_rows_of_the_same_day_keep_their_text(app):
@@ -310,7 +324,7 @@ def test_filled_rows_are_marked(app, body, source):
 
 
 def test_an_unclear_mismatch_mark_is_refused(app):
-    assert backfill(apply=True, observation_mismatch="true")[0] == 400 and not app.feedback.exists()
+    assert backfill(apply=True, observation_mismatch="true")[0] == 400 and stored_log(app) == []
 
 
 @pytest.mark.parametrize("days_ahead", ["", "x", "0.5"])
@@ -355,6 +369,124 @@ def test_columns_of_the_stored_log_may_be_in_another_order(app):
     assert rows[0]["extra"] == "kept" and rows[0]["recorded_at"] == "old"
     assert {(r["date"], r["spot_name"], r["days_ahead"]) for r in rows[1:]} == {
         (DAY, s, d) for s in (SPOT, OTHER) for d in "01"}
+
+
+# ── Independent review of 1eae9b0 ────────────────────────────────────────────
+
+@pytest.mark.parametrize("text", [
+    "date,spot_name,days_ahead\n2026-12-13,X,0,FAKE\n",
+    "date,spot_name,days_ahead\n2026-12-13,X\n",
+    'date,spot_name,days_ahead\n2026-12-13,"X,0\n2026-12-14,Y,0\n',
+    'date,spot_name,days_ahead\n2026-12-13,"X"Y,0\n',
+    "date,spot_name,days_ahead,date\n2026-12-13,X,0,2026-12-13\n",
+    ""])
+def test_a_malformed_log_is_not_rewritten(app, text):
+    raw_log(app, text)
+    before = dict(app.data)
+    for body in ({}, {"apply": True}):
+        assert backfill(**body)[0] == 409 and app.data == before
+
+
+@pytest.mark.parametrize("line", ["2026-12-13,X,0,FAKE", '2026-12-13,"X,0'])
+@pytest.mark.parametrize("write", [
+    lambda: start._auto_compare_precip_forecast(COMPACT),
+    lambda: start._record_forecast_feedback(SPOT, DAY, "完全乾燥")])
+def test_other_writers_do_not_move_values_to_another_column(app, line, write):
+    raw_log(app, "date,spot_name,days_ahead\n" + line + "\n")
+    before = dict(app.data)
+    try:
+        write()
+    except Exception:
+        pass
+    assert app.data == before
+
+
+def test_quotes_and_line_breaks_inside_values_are_kept(app):
+    raw_log(app, 'date,spot_name,days_ahead,note\n2026-12-13,X,0,"a, ""b""\nc"\n')
+    assert backfill(apply=True)[0] == 200
+    text = start._redis_blob_decode(json.loads(app.data[start._FEEDBACK_REDIS_KEY]))
+    rows = list(csv.DictReader(text.splitlines(keepends=True)))
+    assert rows[0]["note"] == 'a, "b"\nc' and len(rows) == 5
+
+
+def test_a_save_by_another_process_in_between_is_not_overwritten(app):
+    write_log(app, NEIGHBOUR)
+    run = app.run
+
+    def other_process_saves_first(command):
+        if command[0] in ("SET", "EVAL"):
+            app.run = run
+            write_log(app, NEIGHBOUR, {**NEIGHBOUR, "date": "2026-12-13"})
+        return run(command)
+
+    app.run = other_process_saves_first
+    status, out = backfill(apply=True)
+    assert status == 409 and "another process" in out["message"]
+    assert [r["date"] for r in stored_log(app)] == ["2026-12-14", "2026-12-13"]
+    assert backfill(apply=True)[1]["added"] == 4 and len(stored_log(app)) == 6
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_unsaved_local_rows_must_be_saved_first(app, apply):
+    write_log(app, NEIGHBOUR)
+    start._feedback_log_redis_restore()
+    open(start._feedback_unsaved_mark(), "w").close()
+    write_log(app, NEIGHBOUR, {**NEIGHBOUR, "date": "2026-12-13"})
+    before, local = dict(app.data), app.feedback.read_bytes()
+    assert backfill(apply=apply)[0] == 409
+    assert app.data == before and app.feedback.read_bytes() == local
+
+
+def test_a_missing_stored_log_is_not_recreated(app):
+    write_log(app, NEIGHBOUR)
+    start._feedback_log_redis_restore()
+    del app.data[start._FEEDBACK_REDIS_KEY]
+    before = dict(app.data)
+    assert backfill(apply=True)[0] == 409 and app.data == before and app.feedback.exists()
+
+
+def test_a_dry_run_never_touches_the_local_copy(app):
+    write_log(app, NEIGHBOUR)
+    start._feedback_log_redis_restore()
+    local = app.feedback.read_bytes()
+    for text in ("not a table\n1\n", log_text(NEIGHBOUR, NEIGHBOUR)):
+        raw_log(app, text)
+        backfill()
+        assert app.feedback.read_bytes() == local
+    assert [f.name for f in app.feedback.parent.iterdir() if "backfill" in f.name] == []
+
+
+@pytest.mark.parametrize("mismatch, suffix", [(False, "_backfill"), (True, "_backfill_mismatch")])
+def test_the_mark_survives_a_later_comparison(app, mismatch, suffix):
+    backfill(apply=True, observation_mismatch=mismatch)
+    for _ in range(2):
+        assert start._auto_compare_precip_forecast(COMPACT) == 4
+        assert [r["data_source"] for r in stored_log(app)] == ["jma_nowcast_per_spot" + suffix] * 4
+
+
+def test_a_different_mark_for_a_filled_day_is_refused(app):
+    backfill(apply=True)
+    before = dict(app.data)
+    for body in ({}, {"apply": True}):
+        status, out = backfill(observation_mismatch=True, **body)
+        assert status == 409 and "jma_nowcast_per_spot_backfill'" in out["message"] and app.data == before
+    assert backfill()[1]["existing_sources"] == {"jma_nowcast_per_spot_backfill": 4}
+
+
+def test_a_failed_replacement_does_not_claim_unsaved_rows(app, monkeypatch):
+    write_log(app, NEIGHBOUR)
+    start._feedback_log_redis_restore()
+    before, local = dict(app.data), app.feedback.read_bytes()
+
+    def fails(src, dst):
+        raise OSError("simulated")
+
+    monkeypatch.setattr(start.os, "replace", fails)
+    with pytest.raises(OSError):
+        start._auto_compare_precip_forecast(COMPACT)
+    monkeypatch.undo()
+    assert app.data == before and app.feedback.read_bytes() == local
+    assert not (app.feedback.parent / "feedback_log.csv.unsaved").exists()
 
 
 def test_the_date_must_be_written_in_full(app):
