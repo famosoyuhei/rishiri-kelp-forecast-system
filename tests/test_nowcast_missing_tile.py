@@ -149,6 +149,38 @@ def test_blank_and_transparent_tiles_are_still_dry(jma):
     assert data["max_precip_mmh"] == 0.0
 
 
+@pytest.mark.parametrize("index, mmh", [(2, 0.5), (3, 3.0)])
+def test_rain_in_a_small_tile_is_reported(jma, index, mmh):
+    """よく圧縮されたタイルは、雨があっても500バイト以下になる（2026-12-28の実タイルで確認）。"""
+    tile = _tile(index, level=9)
+    assert len(tile) <= 500
+    jma.tiles[EAST_TILE] = tile
+    data = start._fetch_nowcast_precip_rishiri()
+    assert data["spots"] == {WEST: 0.0, EAST: mmh}
+    assert data["any_rain"] is True
+
+
+def _rgba_tile(alpha):
+    """JMAが雨のない場所などに返す、256pxの8-bit RGBA PNG。"""
+    row = b"\x00" + bytes([0, 0, 0, alpha]) * 256
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", 256, 256, 8, 6, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(row * 256, 9))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def test_transparent_rgba_tile_is_dry(jma):
+    jma.tiles[EAST_TILE] = _rgba_tile(0)
+    assert start._fetch_nowcast_precip_rishiri()["spots"] == {WEST: 0.0, EAST: 0.0}
+
+
+def test_small_truncated_tile_is_missing(jma):
+    jma.tiles[EAST_TILE] = BLANK[:120]
+    assert start._fetch_nowcast_precip_rishiri()["missing_spots"] == [EAST]
+
+
 def test_rain_on_the_other_tile_is_still_reported(jma):
     jma.tiles.update({WEST_TILE: RAIN, EAST_TILE: FAIL})
     data = start._fetch_nowcast_precip_rishiri()
