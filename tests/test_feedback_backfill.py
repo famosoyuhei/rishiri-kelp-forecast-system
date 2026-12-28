@@ -99,6 +99,7 @@ def test_rows_equal_those_of_the_nightly_comparison(app, amedas):
         assert rows[0]["recorded_at"] == "old" and rows[0]["actual_precip_0416_mm"] == "0.10"
         for r in rows[1:]:
             assert r.pop("recorded_at")
+            r["data_source"] = r["data_source"].removesuffix("_backfill")
     by_key = lambda r: (r["date"], r["spot_name"], r["days_ahead"])  # noqa: E731
     assert sorted(filled, key=by_key) == sorted(nightly, key=by_key)
 
@@ -136,7 +137,7 @@ def test_nothing_is_written_from_incomplete_sources(app):
         return status, out["message"]
 
     assert broken(nowcast=None)[0] == 409
-    assert broken(nowcast=snapshots(times=TIMES[1:])) == (409, "nowcast is incomplete: 71/72 snapshots, 2/2 spots")
+    assert broken(nowcast=snapshots(times=TIMES[1:])) == (409, "nowcast is incomplete: 71/72 expected times, 71 snapshot(s)")
     assert broken(nowcast=snapshots(spots=(SPOT,)))[0] == 409
     assert "1 spot(s)" in broken(history=None)[1]
     assert broken(history=[])[0] == 409
@@ -177,3 +178,185 @@ def test_only_the_administrator_and_only_past_days(app, monkeypatch):
     monkeypatch.delenv("LINE_ADMIN_NOTIFY_SECRET")
     assert backfill()[0] == 503
     assert not app.feedback.exists()
+
+
+# ── Independent review of f48249b ────────────────────────────────────────────
+
+def raw_log(app, text):
+    app.data[start._FEEDBACK_REDIS_KEY] = json.dumps(start._redis_blob_encode(text))
+
+
+def log_text(*rows, columns=None):
+    columns = columns or start.FEEDBACK_COLUMNS
+    return "\n".join([",".join(columns)] + [",".join(str(r.get(c, "")) for c in columns) for r in rows]) + "\n"
+
+
+def test_a_byte_order_mark_does_not_hide_the_other_days(app):
+    raw_log(app, "\ufeff" + log_text(NEIGHBOUR))
+    assert backfill()[1]["rows_to_add"] == 4
+    status, out = backfill(apply=True)
+    assert status == 200 and out["added"] == 4
+    assert [r["date"] for r in stored_log(app)] == ["2026-12-14"] + [DAY] * 4
+
+
+@pytest.mark.parametrize("text", ["not a table\n1\n", "day,spot_name,days_ahead\n2026-12-14,x,0\n",
+                                  "date,spot_name\n2026-12-14,x\n"])
+@pytest.mark.parametrize("write", [
+    lambda: backfill(apply=True),
+    lambda: start._auto_compare_precip_forecast(COMPACT),
+    lambda: start._record_forecast_feedback(SPOT, DAY, "完全乾燥"),
+    lambda: start._archive_and_prune_old_feedback_rows()])
+def test_an_unreadable_log_is_never_overwritten(app, text, write):
+    raw_log(app, text)
+    before = dict(app.data)
+    try:
+        write()
+    except RuntimeError:
+        pass
+    assert app.data == before
+
+
+def replace_history(app, *forecasts):
+    app.data[f"forecast:hist:{OTHER}:{COMPACT}"] = json.dumps(list(forecasts))
+
+
+@pytest.mark.parametrize("bad", [
+    {"precipitation_0416": "bad"}, {"precipitation_0416": None}, {"precipitation_0416": float("nan")},
+    {"precipitation_0416": -1}, {"precipitation_0416": True}, {"precipitation_0416": ...},
+    {"forecast_date": 20261214}, {"forecast_date": "2026-12-14"}, {"forecast_date": None}, {"forecast_date": ...},
+    {"forecast_date": "20261216"}, {"suitability": ["good"]}])
+def test_one_bad_forecast_stops_the_whole_day(app, bad):
+    write_log(app, NEIGHBOUR)
+    fc = {k: v for k, v in {**forecast("20261214"), **bad}.items() if v is not ...}
+    replace_history(app, fc, forecast("20261215"))
+    before = dict(app.data)
+    for body in ({}, {"apply": True}):
+        status, out = backfill(**body)
+        assert status == 409 and OTHER in out["message"], out
+        assert app.data == before
+
+
+def test_older_forecasts_with_only_the_daily_total_are_used(app):
+    fc = forecast("20261214")
+    fc["precipitation"] = fc.pop("precipitation_0416") + 2
+    replace_history(app, fc)
+    status, out = backfill(apply=True)
+    assert status == 200 and out["added"] == 3
+    assert [r["forecast_precip_mm"] for r in stored_log(app) if r["spot_name"] == OTHER] == ["2.0"]
+
+
+def test_repeated_forecasts_count_once_and_contradicting_ones_stop_the_day(app):
+    replace_history(app, forecast("20261214"), forecast("20261214"))
+    assert backfill()[1]["rows_to_add"] == 3
+    replace_history(app, forecast("20261214"), forecast("20261214", 2.0))
+    status, out = backfill(apply=True)
+    assert status == 409 and OTHER in out["message"] and not app.feedback.exists()
+
+
+@pytest.mark.parametrize("value", [None, "bad", float("nan"), -0.5, True, ...])
+def test_a_missing_observation_is_not_a_dry_one(app, value):
+    snaps = snapshots()
+    if value is ...:
+        del snaps[10]["spots"][OTHER]
+    else:
+        snaps[10]["spots"][OTHER] = value
+    app.data[f"nowcast:daily:{COMPACT}"] = json.dumps(snaps)
+    before = dict(app.data)
+    status, out = backfill(apply=True)
+    assert status == 409 and "nowcast" in out["message"] and app.data == before
+
+
+@pytest.mark.parametrize("change", ["moved", "repeated", "repeated instead of missing", "unreadable"])
+def test_every_observation_time_is_needed_exactly_once(app, change):
+    snaps = snapshots()
+    if change == "moved":
+        snaps[0]["time"] = "04:01"
+    elif change == "repeated":
+        snaps.append(dict(snaps[5]))
+    elif change == "repeated instead of missing":
+        snaps[6] = dict(snaps[5])
+    else:
+        snaps[6] = "x"
+    app.data[f"nowcast:daily:{COMPACT}"] = json.dumps(snaps)
+    status, out = backfill(apply=True)
+    assert status == 409 and "nowcast" in out["message"] and not app.feedback.exists()
+
+
+def test_existing_rows_of_the_same_day_keep_their_text(app):
+    kept = {"date": DAY, "spot_name": SPOT, "days_ahead": "1.0", "town": "NA", "district": "007",
+            "actual_precip_0416_mm": "0.10", "recorded_at": "old"}
+    write_log(app, kept, NEIGHBOUR)
+    before = stored_log(app)
+    status, out = backfill(apply=True)
+    assert status == 200 and out["added"] == 3
+    assert stored_log(app)[:2] == before
+
+
+def test_a_copy_left_by_an_earlier_dry_run_does_not_erase_later_rows(app):
+    """Another process filled in 2026-12-13 between this one's dry run and its apply."""
+    write_log(app, NEIGHBOUR)
+    backfill()
+    write_log(app, NEIGHBOUR, {**NEIGHBOUR, "date": "2026-12-13"})
+    assert backfill(apply=True)[0] == 200
+    assert [r["date"] for r in stored_log(app)] == ["2026-12-14", "2026-12-13"] + [DAY] * 4
+
+
+@pytest.mark.parametrize("body, source", [({}, "jma_nowcast_per_spot_backfill"),
+                                          ({"observation_mismatch": True}, "jma_nowcast_per_spot_backfill_mismatch")])
+def test_filled_rows_are_marked(app, body, source):
+    assert backfill(**body)[1]["data_source"] == source
+    assert backfill(apply=True, **body)[0] == 200
+    assert {r["data_source"] for r in stored_log(app)} == {source}
+
+
+def test_an_unclear_mismatch_mark_is_refused(app):
+    assert backfill(apply=True, observation_mismatch="true")[0] == 400 and not app.feedback.exists()
+
+
+@pytest.mark.parametrize("days_ahead", ["", "x", "0.5"])
+def test_an_existing_row_without_a_lead_time_stops_the_day(app, days_ahead):
+    write_log(app, {"date": DAY, "spot_name": SPOT, "days_ahead": days_ahead})
+    before = dict(app.data)
+    assert backfill(apply=True)[0] == 409 and app.data == before
+
+
+def test_an_error_while_comparing_one_forecast_saves_nothing(app, monkeypatch):
+    write_log(app, NEIGHBOUR)
+    before, real = dict(app.data), start._suitability_to_label
+    calls = []
+
+    def fails_on_the_last(suitability):
+        calls.append(suitability)
+        if len(calls) == 4:
+            raise ValueError("simulated")
+        return real(suitability)
+
+    monkeypatch.setattr(start, "_suitability_to_label", fails_on_the_last)
+    assert backfill(apply=True)[0] == 500 and len(calls) == 4 and app.data == before
+
+
+@pytest.mark.parametrize("write", [
+    lambda: start._auto_compare_precip_forecast(COMPACT),
+    lambda: start._record_forecast_feedback(SPOT, DAY, "完全乾燥"),
+    lambda: start._archive_and_prune_old_feedback_rows()])
+def test_other_writers_also_keep_the_rows_of_a_marked_log(app, write):
+    old = {**NEIGHBOUR, "date": "2020-01-01"}
+    raw_log(app, "\ufeff" + log_text(old, NEIGHBOUR))
+    start._feedback_log_redis_restore()
+    write()
+    assert "2026-12-14" in [r["date"] for r in stored_log(app)]
+
+
+def test_columns_of_the_stored_log_may_be_in_another_order(app):
+    columns = ["days_ahead", "extra", "spot_name", "date"] + start.FEEDBACK_COLUMNS[3:]
+    raw_log(app, log_text({**NEIGHBOUR, "extra": "kept"}, columns=columns))
+    assert backfill(apply=True)[0] == 200
+    rows = stored_log(app)
+    assert rows[0]["extra"] == "kept" and rows[0]["recorded_at"] == "old"
+    assert {(r["date"], r["spot_name"], r["days_ahead"]) for r in rows[1:]} == {
+        (DAY, s, d) for s in (SPOT, OTHER) for d in "01"}
+
+
+def test_the_date_must_be_written_in_full(app):
+    for bad in ("2026-1-1", "2026-12-5", " 2026-12-15"):
+        assert backfill(date=bad)[0] == 400

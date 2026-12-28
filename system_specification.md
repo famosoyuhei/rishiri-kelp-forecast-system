@@ -719,8 +719,11 @@ AND targetDate が offDays に含まれない
   - 対象はRedisに保存済みの記録だけ（未保存の変更は `unsaved`）。書き込みは1回10件までで、残りは `reflect` のまま返す。`not_persisted` は feedback_log をRedisへ保存できていない状態で、`apply` の再実行で送り直す。確認後に記録が変わっていれば `changed` を返して書き込まない。`feedback_persisted` は、処理を終えた時点で feedback_log がRedisへ保存済みか
 - `POST /api/validation/feedback/backfill` - 毎晩の照合が抜けた1日分を補う（管理者専用）
   - ヘッダー `X-Admin-Secret`、JSON `date`（対象日 YYYY-MM-DD、昨日まで）、`apply`（`true`のときだけ書き込む。省略時はdry-run）
+  - `observation_mismatch`: 気象庁の公式値とナウキャストが食い違う日に`true`。補填した行の `data_source` は `jma_nowcast_per_spot_backfill`、食い違う日は `jma_nowcast_per_spot_backfill_mismatch` になる
   - 判定は毎晩の照合と同じ関数で行い、足りない行だけを追加する。すでにある行は変えず、外部への取得もしない
-  - ナウキャスト72回分と全地点の予報がそろわなければ409を返して何も書かない。`feedback_persisted: false`（503）は、`apply` の再実行で送り直す
+  - ナウキャストは全地点の数値が04:10〜16:00の72時刻に1つずつ、予報は全件の発表日・降水量・スコア・判定が正しい形で必要。1件でも欠けや不正があれば409を返し、その日は何も書かない。同じ発表日の予報が複数あるときは、内容が同じなら1つとして扱い、違えば409
+  - 書き込む前に feedback_log をRedisの最新の内容にそろえる。プロセス間の排他はないので、デプロイの切替中は実行しない
+  - `feedback_persisted: false`（503）は、`apply` の再実行で送り直す
 - `POST /forecast_accuracy/validate` - 特定日の予報精度検証（計画中）
 - `POST /forecast_accuracy/report` - 期間の精度レポート生成（計画中）
 - `POST /forecast_accuracy/save_forecast` - 予報データ保存（計画中）
