@@ -457,6 +457,8 @@
 
 #### API仕様
 - **記録追加/更新**: `POST /record` - JSON形式で name, date, result, stop_cause, did_dry, collection_time, correction_reason を送信
+  - Redisへの保存を確認できなければ HTTP 503・`redis_persisted: false`（成功は返さない。入力した記録はサーバーに残り、次の保存で一緒に送る）
+  - 読み込んだあとに、同じ干場・同じ日の記録が別の操作で更新・削除されていれば HTTP 409（`restriction_type: record_conflict`）
 - **記録確認**: `GET /record/{name}/{date}` - 既存記録の有無・内容・recorded_at・correction_count を取得
 - **データ形式**: CSV形式で `hoshiba_records.csv` に保存（9カラム）
 
@@ -711,6 +713,10 @@ AND targetDate が offDays に含まれない
 
 ##### API エンドポイント
 - `GET /api/validation/accuracy` - 予報精度検証（実装済み: start.py lines 880-1025）
+- `POST /api/validation/feedback/reapply` - 保存済みの乾燥記録を精度検証データへ反映し直す（管理者専用）
+  - ヘッダー `X-Admin-Secret`、JSON `start`・`end`（対象日、31日以内）、`spot`（任意）、`apply`（`true`のときだけ書き込む。省略時はdry-run）
+  - 当時の予報が残っていない記録は `no_forecast` を返し、何も作らない
+  - 対象はRedisに保存済みの記録だけ（未保存の変更は `unsaved`）。書き込みは1回10件までで、残りは `reflect` のまま返す。`not_persisted` は feedback_log をRedisへ保存できていない状態で、`apply` の再実行で送り直す。確認後に記録が変わっていれば `changed` を返して書き込まない。`feedback_persisted` は、処理を終えた時点で feedback_log がRedisへ保存済みか
 - `POST /forecast_accuracy/validate` - 特定日の予報精度検証（計画中）
 - `POST /forecast_accuracy/report` - 期間の精度レポート生成（計画中）
 - `POST /forecast_accuracy/save_forecast` - 予報データ保存（計画中）
