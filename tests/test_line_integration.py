@@ -2275,6 +2275,8 @@ def test_parse_date_for_record_invalid():
 
 def test_record_flow_happy_path_good_result(tmp_sub_file, tmp_path, monkeypatch):
     """Full flow: 記録 → spot → date → good result → confirm → done."""
+    import start
+    monkeypatch.setattr(start, "_records_set_unless_deleted", lambda blob, names, expected: [])
     monkeypatch.setattr(li, "RECORDS_CSV", str(tmp_path / "records.csv"))
     monkeypatch.setattr(li, "find_spot_by_id",
                         lambda sid: {"name": sid, "lat": 45.1631, "lon": 141.1434} if sid == "H_1631_1434" else None)
@@ -2407,7 +2409,7 @@ def test_record_confirm_no_warning_without_existing(tmp_sub_file, tmp_path, monk
 # cross-import pattern this file already uses for get_enhanced_forecasts_for_line.
 # ---------------------------------------------------------------------------
 
-def _redis_down(blob, names):
+def _redis_down(blob, names, expected):
     raise ConnectionError("simulated Upstash failure")
 
 
@@ -2418,7 +2420,7 @@ def test_write_line_record_saves_to_redis(tmp_path, monkeypatch):
     redis_writes = []
     monkeypatch.setattr(
         start, "_records_set_unless_deleted",
-        lambda blob, names: redis_writes.append((blob, names)) or [],
+        lambda blob, names, expected: redis_writes.append((blob, names)) or [],
     )
     monkeypatch.setattr(start, "_obs_redis_get", lambda key: None)  # local file exists -> restore is a no-op anyway
 
@@ -2477,7 +2479,7 @@ def test_write_line_record_detailed_retries_once_before_giving_up(tmp_path, monk
 
     calls = []
 
-    def flaky_set(blob, names):
+    def flaky_set(blob, names, expected):
         calls.append(1)
         if len(calls) < 2:  # fails first attempt, succeeds on retry
             raise ConnectionError("simulated Upstash failure")
@@ -2512,8 +2514,10 @@ def test_record_confirm_warns_user_when_redis_persistence_fails(tmp_sub_file, tm
 
     r = li.handle_record_flow("user", "U1", "確定")
 
-    assert "記録しました" in r
-    assert "もう一度" in r  # the added warning tells them to resend
+    assert "記録しました" not in r and "まだ保存できていません" in r
+    # The input is kept, so sending 確定 again is enough.
+    monkeypatch.setattr(start, "_records_set_unless_deleted", lambda blob, names, expected: [])
+    assert "記録しました" in li.handle_record_flow("user", "U1", "確定")
 
 
 def test_records_redis_restore_overwrites_stale_git_committed_file(tmp_path, monkeypatch):

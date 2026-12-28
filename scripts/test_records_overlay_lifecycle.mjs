@@ -83,6 +83,7 @@ function world({ d1 = [], csv = [] } = {}) {
     if (u.pathname === '/record') {
       const b = JSON.parse(typeof init.body === 'string' ? init.body : new TextDecoder().decode(init.body));
       if (w.onRenderRecord) await w.onRenderRecord();
+      if (w.conflict) return reply({ status: 'error', restriction_type: 'record_conflict' }, 409);
       if (!w.csv.has(b.name) || w.marks.has(b.name)) return reply({ status: 'error', message: `干場 '${b.name}' は存在しません。先に干場を登録してください。` }, 400);
       const key = `${b.name}|${b.date}`;
       const old = w.render.get(key);
@@ -91,7 +92,8 @@ function world({ d1 = [], csv = [] } = {}) {
         collection_time: b.collection_time ?? null, recorded_at: nowJst(),
         correction_count: old ? old.correction_count + 1 : 0, correction_reason: old ? b.correction_reason ?? null : null,
       });
-      return reply({ status: 'success', message: `記録が${old ? '更新' : '追加'}されました`, redis_persisted: w.persisted });
+      if (!w.persisted) return reply({ status: 'error', message: '記録を確実に保存できませんでした。', redis_persisted: false }, 503);
+      return reply({ status: 'success', message: `記録が${old ? '更新' : '追加'}されました`, redis_persisted: true });
     }
     const [, , name, date] = u.pathname.split('/');
     const row = w.render.get(`${name}|${date}`);
@@ -261,6 +263,19 @@ await check('merge_keeps_overlay_copy_when_render_did_not_persist', async (use) 
   w.persisted = false;
   assert.equal((await mergeAllOverlayRecords(w.env, { apply: true })).remaining, 1);
   assert.ok(w.hashes[OVERLAY].has(field('H_C')));
+});
+
+await check('merge_keeps_overlay_copy_when_render_reports_a_conflict', async (use) => {
+  const w = use(world({ d1: ['H_C'] }));
+  await record(w, 'H_C', '完全乾燥');
+  w.csv.add('H_C');
+  w.conflict = true;
+  const { results, remaining } = await mergeAllOverlayRecords(w.env, { apply: true });
+  assert.deepEqual([results[0].outcome, remaining], ['render_conflict', 1]);
+  w.conflict = false; // the other change is there now, and newer than our copy
+  w.render.set(field('H_C'), { date: DAY, name: 'H_C', result: '半乾燥', recorded_at: '2099-01-01T00:00:00+09:00', correction_count: 0 });
+  assert.equal((await mergeAllOverlayRecords(w.env, { apply: true })).results[0].outcome, 'superseded');
+  assert.equal(w.render.get(field('H_C')).result, '半乾燥');
 });
 
 await check('merge_never_overwrites_a_newer_render_record', async (use) => {
