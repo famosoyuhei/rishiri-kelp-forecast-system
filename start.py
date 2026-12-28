@@ -9,6 +9,7 @@ import io
 import csv
 import math
 import random
+import re
 import uuid
 import time
 import functools
@@ -2830,10 +2831,12 @@ def _load_nowcast_observation_rows(date_yyyymmdd: str, spot_name: str | None = N
     return rows, summary
 
 
-def _load_nowcast_daily_summary_rows(date_yyyymmdd: str, spot_name: str | None = None) -> tuple[list[dict], dict]:
+def _load_nowcast_daily_summary_rows(date_yyyymmdd: str, spot_name: str | None = None,
+                                     snapshots: list | None = None) -> tuple[list[dict], dict]:
     """Return per-spot daily precipitation summaries from saved JMA nowcast snapshots."""
     synced_at = datetime.now(tz=JST).strftime('%Y-%m-%dT%H:%M:%S+09:00')
-    snapshots = _obs_redis_get(f'nowcast:daily:{date_yyyymmdd}') or []
+    if snapshots is None:
+        snapshots = _obs_redis_get(f'nowcast:daily:{date_yyyymmdd}') or []
     spot_meta = _load_spot_metadata_map()
     all_spots = sorted(spot_meta.keys())
     if spot_name:
@@ -3976,7 +3979,7 @@ FEEDBACK_COLUMNS = [
     "judgment_correct",         # 乾燥可否の判定正誤 (True/False)
     "has_drying_record",        # 干し記録があるか (True/False)
     # ── メタデータ ────────────────────────────────────────────────────────
-    "data_source",              # jma_nowcast_per_spot / jma_amedas_station
+    "data_source",              # jma_nowcast_per_spot（補填は末尾に _backfill / _backfill_mismatch）/ jma_amedas_station
     "recorded_at",              # ログ追記日時
 ]
 
@@ -4001,6 +4004,29 @@ def _with_feedback_lock(func):
     return locked
 
 
+def _open_feedback_rows(f, exact=False):
+    """開いた feedback_log.csv の (見出し, date列の位置, 行の反復子)。形式が壊れていれば例外。
+
+    読めないまま書き換えると、ほかの日の行を落としたり、値を別の列へずらしたりして保存
+    してしまう。短い行はpandasと同じく空の値で補う（exact ならこれも例外にする）。
+    """
+    reader = csv.reader(f, strict=True)
+    header = next(reader, None) or []
+    if not {'date', 'spot_name', 'days_ahead'} <= set(header) or len(set(header)) != len(header):
+        raise RuntimeError(f'feedback_log.csv has an unexpected header: {header[:3]}')
+
+    def rows():
+        for row in reader:
+            missing = len(header) - len(row)
+            if not row:
+                continue
+            if missing < 0 or (missing and exact):
+                raise RuntimeError(f'feedback_log.csv line {reader.line_num}: '
+                                   f'{len(row)} values for {len(header)} columns')
+            yield row + [''] * missing
+    return header, header.index('date'), rows()
+
+
 def _read_feedback_rows(match) -> pd.DataFrame:
     """feedback_log.csv のうち match(date文字列) が真の行だけを、元の順番で返す。
 
@@ -4010,14 +4036,10 @@ def _read_feedback_rows(match) -> pd.DataFrame:
     out = io.StringIO()
     writer = csv.writer(out, lineterminator='\n')
     if os.path.exists(FEEDBACK_FILE):
-        with open(FEEDBACK_FILE, 'r', encoding='utf-8', newline='') as f:
-            reader = csv.reader(f)
-            header = next(reader, None)
-            if header:
-                writer.writerow(header)
-                date_col = header.index('date') if 'date' in header else None
-                if date_col is not None:
-                    writer.writerows(r for r in reader if r and match(r[date_col]))
+        with open(FEEDBACK_FILE, 'r', encoding='utf-8-sig', newline='') as f:
+            header, date_col, rows = _open_feedback_rows(f)
+            writer.writerow(header)
+            writer.writerows(r for r in rows if match(r[date_col]))
     if not out.tell():
         return pd.DataFrame(columns=FEEDBACK_COLUMNS)
     out.seek(0)
@@ -4049,33 +4071,32 @@ def _replace_feedback_rows(match, df) -> int:
     header = next(new_rows)
     with open(tmp_path, 'w', encoding='utf-8', newline='') as dst:
         writer = csv.writer(dst, lineterminator='\n')
-        old_header = None
         if os.path.exists(FEEDBACK_FILE):
-            with open(FEEDBACK_FILE, 'r', encoding='utf-8', newline='') as src:
-                reader = csv.reader(src)
-                old_header = next(reader, None)
-                if old_header and 'date' in old_header:
-                    header = old_header + [c for c in header if c not in old_header]
-                    writer.writerow(header)
-                    date_col = old_header.index('date')
-                    padding = [''] * (len(header) - len(old_header))
-                    for row in reader:
-                        if not row:
-                            continue
-                        if match(row[date_col]):
-                            row = next(new_rows, None)
-                            if row is not None:
-                                writer.writerow(row)
-                        else:
-                            writer.writerow(row + padding)
-                            kept += 1
-                else:
-                    old_header = None
-        if not old_header:
+            with open(FEEDBACK_FILE, 'r', encoding='utf-8-sig', newline='') as src:
+                old_header, date_col, rows = _open_feedback_rows(src)
+                header = old_header + [c for c in header if c not in old_header]
+                writer.writerow(header)
+                padding = [''] * (len(header) - len(old_header))
+                for row in rows:
+                    if match(row[date_col]):
+                        row = next(new_rows, None)
+                        if row is not None:
+                            writer.writerow(row)
+                    else:
+                        writer.writerow(row + padding)
+                        kept += 1
+        else:
             writer.writerow(header)
         writer.writerows(new_rows)
-    open(_feedback_unsaved_mark(), 'w').close()
-    os.replace(tmp_path, FEEDBACK_FILE)
+    mark = _feedback_unsaved_mark()
+    had_unsaved = os.path.exists(mark)
+    open(mark, 'w').close()
+    try:
+        os.replace(tmp_path, FEEDBACK_FILE)
+    except OSError:
+        if not had_unsaved:
+            os.remove(mark)  # 何も変わっていないので、未保存の変更があることにしない
+        raise
     return kept
 
 
@@ -4088,19 +4109,22 @@ def _feedback_unsaved_mark() -> str:
     return f'{FEEDBACK_FILE}.unsaved'
 
 
+def _redis_blob_from_file(path) -> str:
+    """_redis_blob_encode() と同じ形式。全体を文字列にせず、ファイルから少しずつ圧縮する。"""
+    packed = io.BytesIO()
+    with open(path, 'rb') as src, gzip.GzipFile(fileobj=packed, mode='wb') as gz:
+        shutil.copyfileobj(src, gz)
+    return base64.b64encode(packed.getbuffer()).decode('ascii')
+
+
 def _feedback_log_redis_save(path) -> bool:
     """feedback_log.csv（path）を圧縮して Redis に永続保存する。
 
     デプロイごとにエフェメラルファイルが消えても Redis から復元できるようにするため、
-    feedback_log.csv への書き込みと必ずセットで呼ぶこと。形式は _redis_blob_encode()
-    と同じだが、CSV全体を文字列にせずファイルから少しずつ圧縮する。
+    feedback_log.csv への書き込みと必ずセットで呼ぶこと。
     """
     try:
-        packed = io.BytesIO()
-        with open(path, 'rb') as src, gzip.GzipFile(fileobj=packed, mode='wb') as gz:
-            shutil.copyfileobj(src, gz)
-        blob = base64.b64encode(packed.getbuffer()).decode('ascii')
-        ok = _obs_redis_set(_FEEDBACK_REDIS_KEY, blob, ttl=_FEEDBACK_REDIS_TTL)
+        ok = _obs_redis_set(_FEEDBACK_REDIS_KEY, _redis_blob_from_file(path), ttl=_FEEDBACK_REDIS_TTL)
         if not ok:
             app.logger.warning('[feedback_redis] Redis save returned False')
         elif path == FEEDBACK_FILE and os.path.exists(_feedback_unsaved_mark()):
@@ -4119,9 +4143,9 @@ def _open_redis_blob_text(raw: str):
             while gz.read(1 << 20):  # 壊れたデータを途中まで書き出さないよう、先に最後まで読む
                 pass
         packed.seek(0)
-        return io.TextIOWrapper(gzip.GzipFile(fileobj=packed), encoding='utf-8', newline='')
+        return io.TextIOWrapper(gzip.GzipFile(fileobj=packed), encoding='utf-8-sig', newline='')
     except Exception:
-        return io.StringIO(raw, newline='')  # 2026-09-10以前の無圧縮の値
+        return io.StringIO(raw.removeprefix('\ufeff'), newline='')  # 2026-09-10以前の無圧縮の値
 
 
 @_with_feedback_lock
@@ -5134,6 +5158,17 @@ def delete_record(name, date):
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
+def _read_stored_records():
+    """Redisに保存されている記録と、まだ保存できていない変更。読めなければ例外（何も書き込まない）。
+
+    _load_records() は、Redisに記録がないと同梱CSVを書き込むため、管理用の処理では使わない。
+    """
+    raw = _upstash_command(['GET', _RECORDS_REDIS_KEY])
+    if raw is None:
+        raise RuntimeError('there are no stored records')
+    return _records_by_key(_decode_stored_records(raw)), _unsaved_records_now()
+
+
 # 1回の再反映で書き込む記録の上限。1件ごとに feedback_log 全体を書き直し、その間は
 # ほかの記録の保存を待たせるため。
 _REAPPLY_MAX_RECORDS = 10
@@ -5149,7 +5184,6 @@ def reapply_record_feedback():
     当時の予報がない記録は no_forecast として返し、何も作らない。
 
     対象はRedisに保存されている記録だけ。まだ保存できていない変更は unsaved として返す。
-    _load_records() は、Redisに記録がないと同梱CSVを書き込むため使わない。
     1回に書き込むのは _REAPPLY_MAX_RECORDS 件まで。残りは reflect のまま返すので、
     同じ範囲でもう一度呼ぶ。not_persisted は feedback_log にRedisへ保存できていない変更が
     あるという意味で（どの行かは区別しない）、これも apply で送り直す。
@@ -5171,15 +5205,9 @@ def reapply_record_feedback():
         return jsonify({'status': 'error', 'message': 'the range must be 1 to 31 days'}), 400
     apply_changes = data.get('apply') is True
 
-    def read_records():
-        raw = _upstash_command(['GET', _RECORDS_REDIS_KEY])
-        if raw is None:
-            raise RuntimeError('there are no stored records')
-        return _records_by_key(_decode_stored_records(raw)), _unsaved_records_now()
-
     try:
         with _records_lock:
-            stored, unsaved = read_records()
+            stored, unsaved = _read_stored_records()
     except Exception as e:
         app.logger.error('[feedback] reapply could not read the stored records: %s', e)
         return _records_unavailable_response('保存済みの記録を確認できないため、何もしませんでした。')
@@ -5195,7 +5223,7 @@ def reapply_record_feedback():
             if status == 'already' and os.path.exists(_feedback_unsaved_mark()):
                 status = 'not_persisted'
             if may_write and status in ('reflect', 'not_persisted'):
-                now, now_unsaved = read_records()
+                now, now_unsaved = _read_stored_records()
                 if key in now_unsaved or _record_version(now.get(key)) != _record_version(stored[key]):
                     return 'changed', []
                 status = _record_forecast_feedback(name, date, result)
@@ -5221,6 +5249,244 @@ def reapply_record_feedback():
                         'feedback_persisted': not os.path.exists(_feedback_unsaved_mark())})
     except Exception as e:
         return jsonify({'status': 'error', 'message': str(e)}), 500
+
+
+# 補填した行の data_source の末尾。通常の照合をやり直しても残す。
+_BACKFILL_MARK = re.compile(r'_backfill(_mismatch)?$')
+
+# 1日分のナウキャストがそろっているときの、04:00-16:00の観測時刻（10分ごとに72回）。
+_NOWCAST_WINDOW_TIMES = [f'{m // 60:02d}:{m % 60:02d}' for m in range(4 * 60 + 10, 16 * 60 + 1, 10)]
+
+
+class BackfillNotPossibleError(Exception):
+    """補填に必要な元データがそろっていない、正しくない、または読めなかった。"""
+
+
+def _is_finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _backfill_nowcast(date_str: str) -> dict:
+    """補填する日のナウキャスト実測 {干場名: 日別集計}。
+
+    日別集計は読めない値を0mmとして扱うので、集計する前に、全地点の値が全時刻に1つずつ
+    あることを確かめる。取得に失敗したまま0mmと記録された値は、ここでは見分けられない。
+    """
+    snapshots = _obs_redis_get(f'nowcast:daily:{date_str}') or []
+    if not all(isinstance(s, dict) and isinstance(s.get('time'), str) for s in snapshots):
+        raise BackfillNotPossibleError('nowcast has an unreadable snapshot')
+    window = [s for s in snapshots if '04:00' <= s['time'] <= '16:00']
+    times = sorted(s['time'] for s in window)
+    if times != _NOWCAST_WINDOW_TIMES:
+        raise BackfillNotPossibleError(
+            f'nowcast is incomplete: {len(set(times) & set(_NOWCAST_WINDOW_TIMES))}/{len(_NOWCAST_WINDOW_TIMES)} '
+            f'expected times, {len(times)} snapshot(s)')
+    names = _load_spot_metadata_map()
+    bad = sorted({name for s in window for name in names
+                  if not _is_finite_number((s.get('spots') or {}).get(name)) or s['spots'][name] < 0})
+    if bad or not names:
+        raise BackfillNotPossibleError(f'nowcast has missing or invalid values for {len(bad)} spot(s): {bad[:5]}')
+    return {row['spot_name']: row for row in _load_nowcast_daily_summary_rows(date_str, snapshots=window)[0]}
+
+
+def _backfill_forecasts(date_str: str, names) -> dict:
+    """補填する日の予報 {(干場名, days_ahead): 予報}。1件でも正しくなければ例外。
+
+    同じ発表日の予報が2つあるとき、内容が同じなら1つとして扱い、違えばどちらが正しいか
+    決められないので例外にする（毎晩の照合は両方の行を作る）。
+    """
+    target = datetime.strptime(date_str, '%Y%m%d')
+    histories = _obs_redis_mget([f'forecast:hist:{name}:{date_str}' for name in names])
+
+    def used_values(fc):
+        """照合に使う値。正しくなければNone。"""
+        if not isinstance(fc, dict) or not re.fullmatch(r'\d{8}', str(fc.get('forecast_date'))):
+            return None
+        issued, score, suitability = fc['forecast_date'], fc.get('drying_score'), fc.get('suitability')
+        precip = fc.get('precipitation_0416', fc.get('precipitation'))  # 旧データは24時間積算だけ
+        if (not isinstance(issued, str) or not _is_finite_number(precip) or precip < 0
+                or not (score is None or _is_finite_number(score))
+                or not (suitability is None or isinstance(suitability, str))):
+            return None
+        try:
+            days_ahead = (target - datetime.strptime(issued, '%Y%m%d')).days
+        except ValueError:
+            return None
+        return (days_ahead, precip, score, suitability) if days_ahead >= 0 else None
+
+    forecasts, bad = {}, []
+    for name in names:
+        history = histories.get(f'forecast:hist:{name}:{date_str}')
+        values = [used_values(fc) for fc in history] if isinstance(history, list) else []
+        if not values or None in values or len({v[0] for v in values}) != len(set(values)):
+            bad.append(name)
+            continue
+        for fc, (days_ahead, *_rest) in zip(history, values):
+            forecasts[(name, days_ahead)] = fc
+    if bad:
+        raise BackfillNotPossibleError(
+            f'forecasts are missing, invalid or contradictory for {len(bad)} spot(s): {bad[:5]}')
+    return forecasts
+
+
+# feedback_log が、読んだとき（SHA-1が ARGV[1]）のままなら保存する。
+_APPEND_FEEDBACK_LUA = """
+local current = redis.call('GET', KEYS[1])
+if not current or redis.sha1hex(current) ~= ARGV[1] then return 'conflict' end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+return 'saved'
+"""
+
+
+def _copy_stored_feedback_log(path: str, iso: str) -> tuple[str, list, list]:
+    """Redisの feedback_log を path へ写し、(元の値のSHA-1, 見出し, 対象日の行) を返す。
+
+    ローカルの feedback_log.csv は古いことがあるので使わず、書き換えもしない。
+    1行でも形式が違えば例外にする。
+    """
+    if os.path.exists(_feedback_unsaved_mark()):
+        raise BackfillNotPossibleError(
+            'this server has feedback rows not yet saved to Redis; save them first (feedback/reapply or the nightly run)')
+    try:
+        raw = _upstash_command(['GET', _FEEDBACK_REDIS_KEY], timeout=15)
+        if raw is None:
+            raise RuntimeError('it does not exist')
+        day_rows = []
+        with _open_redis_blob_text(json.loads(raw)) as src, open(path, 'w', encoding='utf-8', newline='') as dst:
+            old_header, date_col, rows = _open_feedback_rows(src, exact=True)
+            header = old_header + [c for c in FEEDBACK_COLUMNS if c not in old_header]
+            padding = [''] * (len(header) - len(old_header))
+            writer = csv.writer(dst, lineterminator='\n')
+            writer.writerow(header)
+            for row in rows:
+                writer.writerow(row + padding)
+                if row[date_col] == iso:
+                    day_rows.append(dict(zip(header, row + padding)))
+    except Exception as e:
+        raise BackfillNotPossibleError(f'the stored feedback log could not be read: {e}') from e
+    return hashlib.sha1(raw.encode('utf-8')).hexdigest(), header, day_rows
+
+
+def _append_to_stored_feedback_log(path: str, sha1: str, header: list, new_rows: list) -> None:
+    """path（_copy_stored_feedback_log() の写し）に行を足し、Redisが元のままなら保存する。
+
+    ローカルの feedback_log.csv は先に消しておく。保存の応答を失っても、次に読むときに
+    Redisから復元され、古い内容で上書きすることがない（未保存の変更がないことは確認済み）。
+    """
+    table = csv.DictReader(io.StringIO(pd.DataFrame(new_rows, columns=FEEDBACK_COLUMNS).to_csv(index=False)))
+    with open(path, 'a', encoding='utf-8', newline='') as dst:
+        csv.writer(dst, lineterminator='\n').writerows([row.get(c, '') for c in header] for row in table)
+    blob = json.dumps(_redis_blob_from_file(path))
+    if os.path.exists(FEEDBACK_FILE):
+        os.remove(FEEDBACK_FILE)
+    reply = _upstash_command(['EVAL', _APPEND_FEEDBACK_LUA, '1', _FEEDBACK_REDIS_KEY, sha1, blob,
+                              str(_FEEDBACK_REDIS_TTL)], timeout=20)
+    if reply == 'conflict':
+        raise BackfillNotPossibleError('the stored feedback log was changed by another process; run this again')
+    if reply != 'saved':
+        raise RuntimeError(f'unexpected reply to the feedback save: {reply}')
+    try:
+        os.replace(path, FEEDBACK_FILE)
+    except OSError as e:
+        app.logger.warning('[feedback] the local copy will be restored from Redis: %s', e)
+
+
+@app.route('/api/validation/feedback/backfill', methods=['POST'])
+@limiter.limit("20 per hour")
+def backfill_feedback_day():
+    """毎晩の照合が抜けた1日分を、保存済みの予報とナウキャストから補う（管理者専用）。
+
+    JSON: date（対象日 YYYY-MM-DD、昨日まで）、apply（trueのときだけ書き込む。省略時は
+    何も書かず、追加される行の内訳だけを返す）、observation_mismatch（気象庁の公式値と
+    ナウキャストが食い違う日にtrue）。
+    判定は毎晩の照合と同じ _feedback_row() で行い、足りない行だけを末尾に追加する。
+    すでにある行は変えないので、同じ日をもう一度呼んでも増えない。外部への取得はしない。
+    元データか保存済みの feedback_log に1件でも欠けや不正な値があれば、何も書かない。
+    Redisの内容を元に作り、その間に別のプロセスが保存していれば書かずに409を返す。
+    補填した行は data_source で見分けられる（末尾が _backfill か _backfill_mismatch）。
+    保存を確認できなければ503。もう一度呼べば、保存されていたかがわかる。
+    """
+    if not os.environ.get('LINE_ADMIN_NOTIFY_SECRET'):
+        return jsonify({'status': 'error', 'message': 'LINE_ADMIN_NOTIFY_SECRET not configured'}), 503
+    auth_error = _check_admin_secret()
+    if auth_error:
+        return auth_error
+    data = request.get_json(silent=True) or {}
+    try:
+        day = datetime.strptime(str(data.get('date')), '%Y-%m-%d').date()
+    except ValueError:
+        day = None
+    if day is None or day.isoformat() != data['date']:
+        return jsonify({'status': 'error', 'message': 'date must be YYYY-MM-DD'}), 400
+    if day >= datetime.now(tz=JST).date():
+        return jsonify({'status': 'error', 'message': 'date must be before today (JST)'}), 400
+    mismatch = data.get('observation_mismatch', False)
+    if not isinstance(mismatch, bool):
+        return jsonify({'status': 'error', 'message': 'observation_mismatch must be true or false'}), 400
+    source = 'jma_nowcast_per_spot_backfill' + ('_mismatch' if mismatch else '')
+    apply_changes = data.get('apply') is True
+    iso, date_str = day.isoformat(), day.strftime('%Y%m%d')
+    tmp_path = f'{FEEDBACK_FILE}.backfill'
+
+    def answer(status, code, **extra):
+        return jsonify({'status': status, 'date': iso, 'applied': apply_changes, **extra}), code
+
+    saving = False
+    try:
+        nowcast = _backfill_nowcast(date_str)
+        forecasts = _backfill_forecasts(date_str, nowcast)
+        amedas = _load_amedas_0416_by_station(date_str)
+        spot_metadata = _load_spot_metadata_map()
+        with _records_lock, _feedback_lock:
+            stored, unsaved = _read_stored_records()
+            records = {name: rows[-1].get('result') or '' for (date, name), rows in stored.items()
+                       if date == iso and (date, name) not in unsaved}
+            sha1, header, day_rows = _copy_stored_feedback_log(tmp_path, iso)
+            existing_sources = {}
+            for row in day_rows:
+                existing_sources[row['data_source']] = existing_sources.get(row['data_source'], 0) + 1
+            marked = {s for s in existing_sources if _BACKFILL_MARK.search(s)}
+            if marked - {source}:
+                raise BackfillNotPossibleError(f'this day was already filled in as {sorted(marked)}, not {source}')
+            existing = set()
+            for row in day_rows:
+                if not re.fullmatch(r'\d+(\.0+)?', row['days_ahead']):
+                    raise BackfillNotPossibleError('an existing row of this day has no valid days_ahead')
+                existing.add((row['spot_name'], int(float(row['days_ahead']))))
+
+            now_jst = datetime.now(tz=JST).strftime('%Y-%m-%dT%H:%M:%S+09:00')
+            new_rows, by_days_ahead = [], {}
+            for (name, days_ahead), fc in sorted(forecasts.items(), key=lambda item: item[0][1]):
+                if (name, days_ahead) in existing:
+                    continue
+                row = _feedback_row(date_str, name, fc, nowcast[name], amedas, records.get(name),
+                                    spot_metadata.get(name, {}), False, now_jst)
+                row['data_source'] = source
+                new_rows.append(row)
+                count = by_days_ahead.setdefault(days_ahead, {
+                    'days_ahead': days_ahead, 'rows': 0, 'forecast_rain': 0, 'actual_rain': 0, 'correct': 0})
+                count['rows'] += 1
+                count['forecast_rain'] += bool(row['forecast_rain'])
+                count['actual_rain'] += bool(row['actual_rain_0416'])
+                count['correct'] += bool(row['precip_forecast_correct'])
+            if apply_changes and new_rows:
+                saving = True
+                _append_to_stored_feedback_log(tmp_path, sha1, header, new_rows)
+                app.logger.warning('[feedback] backfill %s: added %d row(s) as %s', iso, len(new_rows), source)
+    except BackfillNotPossibleError as e:
+        return answer('error', 409, message=str(e), added=0)
+    except Exception as e:
+        app.logger.error('[feedback] backfill of %s failed: %s', iso, e)
+        if saving:  # 応答を失っただけで、保存されていることもある
+            return answer('error', 503, message=f'the save was not confirmed; run this again to check: {e}')
+        return answer('error', 500, message=str(e), added=0)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+    return answer('ok', 200, data_source=source, existing_rows=len(day_rows), existing_sources=existing_sources,
+                  rows_to_add=len(new_rows), added=len(new_rows) if apply_changes else 0,
+                  by_days_ahead=list(by_days_ahead.values()), nowcast_snapshots=len(_NOWCAST_WINDOW_TIMES),
+                  amedas_stations=[st['name'] for st in amedas.values()], drying_records=len(records))
 
 
 @app.route('/api/records/recent', methods=['GET'])
@@ -8786,6 +9052,45 @@ def _collect_and_compare_day(yesterday: str) -> None:
     _auto_compare_precip_forecast(yesterday, use_other_station=ok)
 
 
+def _load_amedas_0416_by_station(date_str: str) -> dict[str, dict]:
+    """保存済みのアメダス実測（両局）から、04:00〜16:00の降水を局ごとにまとめる。取得はしない。
+
+    2026-08-09修正: 従来は沓形局(11151)のみをフォールバックに使っていたが、本泊局(11311)の
+    データも_collect_amedas_from_openmeteo()で既に取得済みなので、干場ごとに最寄りの局を選ぶ
+    （_nearest_amedas_archive_station()）。
+    """
+    amedas_by_station: dict[str, dict] = {}
+    for st in _AMEDAS_ARCHIVE_STATIONS:
+        sid = st['id']
+        redis_key = f'amedas:obs:{sid}:{date_str}'
+        amedas = _obs_redis_get(redis_key)
+        if amedas is None:
+            amedas_path = os.path.join(AMEDAS_DATA_DIR, f'amedas_{sid}_{date_str}.json')
+            if os.path.exists(amedas_path):
+                try:
+                    with open(amedas_path, 'r', encoding='utf-8') as f:
+                        amedas = json.load(f)
+                except Exception as e:
+                    app.logger.error('[auto_compare] amedas read error %s: %s', amedas_path, e)
+                    amedas = None
+        if amedas is None:
+            continue
+        hourly = amedas.get('hourly', [])
+        # "YYYY-MM-DDTHH:MM" 形式。04:00〜16:00 JST（時刻文字列のHH部分で判定）
+        precip_0416 = [
+            h.get('precipitation') or 0.0
+            for h in hourly
+            if h.get('time', '')[-5:] >= '04:00' and h.get('time', '')[-5:] <= '16:00'
+        ]
+        amedas_by_station[sid] = {
+            'precip_0416':  round(sum(precip_0416), 2),
+            'precip_total': amedas.get('daily_summary', {}).get('total_precipitation') or 0.0,
+            'name':         st['name'],
+        }
+        amedas_by_station[sid]['rain_0416'] = amedas_by_station[sid]['precip_0416'] > 0.0
+    return amedas_by_station
+
+
 def _auto_compare_precip_forecast(date_str: str, spot_name: str | None = None,
                                   use_other_station: bool = True) -> int:
     """実測降水量（04:00-16:00）と予報降水量を自動照合し feedback_log.csv に記録する。
@@ -8851,38 +9156,7 @@ def _auto_compare_precip_forecast(date_str: str, spot_name: str | None = None,
     }
 
     # ── 0b. AMEDAS実測データ取得（両局、ナウキャスト未取得の干場向けフォールバック）
-    # 2026-08-09修正: 従来は沓形局(station_id引数、デフォルト11151)のみをフォール
-    # バックに使っていたが、本泊局(11311)のデータも_collect_amedas_from_openmeteo()で
-    # 既に取得済みなので、干場ごとに最寄りの局を選ぶ（_nearest_amedas_archive_station()）。
-    amedas_by_station: dict[str, dict] = {}
-    for st in _AMEDAS_ARCHIVE_STATIONS:
-        sid = st['id']
-        redis_key = f'amedas:obs:{sid}:{date_str}'
-        amedas = _obs_redis_get(redis_key)
-        if amedas is None:
-            amedas_path = os.path.join(AMEDAS_DATA_DIR, f'amedas_{sid}_{date_str}.json')
-            if os.path.exists(amedas_path):
-                try:
-                    with open(amedas_path, 'r', encoding='utf-8') as f:
-                        amedas = json.load(f)
-                except Exception as e:
-                    app.logger.error('[auto_compare] amedas read error %s: %s', amedas_path, e)
-                    amedas = None
-        if amedas is None:
-            continue
-        hourly = amedas.get('hourly', [])
-        # "YYYY-MM-DDTHH:MM" 形式。04:00〜16:00 JST（時刻文字列のHH部分で判定）
-        precip_0416 = [
-            h.get('precipitation') or 0.0
-            for h in hourly
-            if h.get('time', '')[-5:] >= '04:00' and h.get('time', '')[-5:] <= '16:00'
-        ]
-        amedas_by_station[sid] = {
-            'precip_0416':  round(sum(precip_0416), 2),
-            'precip_total': amedas.get('daily_summary', {}).get('total_precipitation') or 0.0,
-            'name':         st['name'],
-        }
-        amedas_by_station[sid]['rain_0416'] = amedas_by_station[sid]['precip_0416'] > 0.0
+    amedas_by_station = _load_amedas_0416_by_station(date_str)
 
     if not nowcast_by_spot and not amedas_by_station:
         app.logger.warning('[auto_compare] %s: no nowcast and no AMEDAS data, skip', date_str)
@@ -8952,6 +9226,86 @@ def _auto_compare_precip_forecast(date_str: str, spot_name: str | None = None,
     return updated
 
 
+def _feedback_row(date_str: str, spot_name: str, fc: dict, nc: dict | None, amedas_by_station: dict,
+                  rec_result: str | None, spot_meta: dict, use_other_station: bool, now_jst: str) -> dict | None:
+    """予報1件を実測（nc はナウキャストの日別集計）と照合した行。実測がなければNone。"""
+    forecast_date_str = fc.get('forecast_date', '')
+    try:
+        fc_dt = datetime.strptime(forecast_date_str, '%Y%m%d')
+        tg_dt = datetime.strptime(date_str, '%Y%m%d')
+        days_ahead = (tg_dt - fc_dt).days
+    except ValueError:
+        days_ahead = None
+
+    # precipitation_0416（04:00-16:00積算）を優先。旧データは24時間積算で代替
+    fc_precip = fc.get('precipitation_0416', fc.get('precipitation')) or 0.0
+    fc_rain   = fc_precip > 0.0
+    fc_score  = fc.get('drying_score')
+    fc_suit   = fc.get('suitability', '')
+    fc_label  = _suitability_to_label(fc_suit)
+
+    # 実測値: 干場ごとのナウキャストを優先、揃っていなければ最寄りのAMEDAS局にフォールバック
+    if nc is not None:
+        actual_precip_0416      = nc.get('observed_precip_sum_0416_mm')
+        actual_rain_0416        = nc.get('observed_rain_0416')
+        actual_rain_first_time  = nc.get('first_rain_time')
+        actual_rain_last_time   = nc.get('last_rain_time')
+        actual_source           = 'jma_nowcast_per_spot'
+        # 24h合計はナウキャストでは取れない（04-16時窓のみ）。参考値として
+        # 最寄り局のAMEDAS全日合計があれば流用する（無ければNone）。
+        spot_lat, spot_lon = spot_meta.get('lat'), spot_meta.get('lon')
+        nearest_id = _nearest_amedas_archive_station(spot_lat, spot_lon)['id'] if spot_lat and spot_lon else None
+        actual_precip_total = amedas_by_station.get(nearest_id, {}).get('precip_total')
+    else:
+        spot_lat, spot_lon = spot_meta.get('lat'), spot_meta.get('lon')
+        nearest = _nearest_amedas_archive_station(spot_lat, spot_lon) if spot_lat and spot_lon else None
+        fb = amedas_by_station.get(nearest['id']) if nearest else None
+        if fb is None and use_other_station:
+            # 最寄り局のデータが無ければ、取得できているもう一方の局を使う
+            fb = next(iter(amedas_by_station.values()), None)
+        if fb is None:
+            return None  # この干場は実測なし（ナウキャスト欠測・AMEDASも無し）→ 照合不可
+        actual_precip_0416      = fb['precip_0416']
+        actual_precip_total     = fb['precip_total']
+        actual_rain_0416        = fb['rain_0416']
+        actual_rain_first_time  = None
+        actual_rain_last_time   = None
+        actual_source           = f"jma_amedas_station_{fb['name']}"
+
+    precip_ok = (fc_rain == actual_rain_0416)
+
+    # 干し記録があれば付加
+    actual_label = _result_to_label(rec_result) if rec_result else None
+    judg_correct = (actual_label == fc_label) if actual_label else None
+    has_record   = rec_result is not None
+
+    return {
+        'date':                   f'{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}',
+        'spot_name':              spot_name,
+        'days_ahead':             days_ahead,
+        'town':                   spot_meta.get('town'),
+        'district':               spot_meta.get('district'),
+        'buraku':                 spot_meta.get('buraku'),
+        'actual_precip_0416_mm':  actual_precip_0416,
+        'actual_precip_total_mm': actual_precip_total,
+        'actual_rain_0416':       actual_rain_0416,
+        'actual_rain_first_time_0416': actual_rain_first_time,
+        'actual_rain_last_time_0416':  actual_rain_last_time,
+        'forecast_precip_mm':     fc_precip,
+        'forecast_rain':          fc_rain,
+        'precip_forecast_correct': precip_ok,
+        'forecast_score':         fc_score,
+        'forecast_suitability':   fc_suit,
+        'forecast_label':         fc_label,
+        'actual_result':          rec_result,
+        'actual_label':           actual_label,
+        'judgment_correct':       judg_correct,
+        'has_drying_record':      has_record,
+        'data_source':            actual_source,
+        'recorded_at':            now_jst,
+    }
+
+
 @_with_feedback_lock
 def _write_feedback_day(date_str: str, fc_entries: list, nowcast_by_spot: dict, amedas_by_station: dict,
                         records_on_date: dict, use_other_station: bool) -> int:
@@ -8982,108 +9336,33 @@ def _write_feedback_day(date_str: str, fc_entries: list, nowcast_by_spot: dict, 
     for spot_name, fc in fc_entries:
         try:
             spot_meta = spot_metadata.get(spot_name, {})
-            forecast_date_str = fc.get('forecast_date', '')
-            try:
-                fc_dt = datetime.strptime(forecast_date_str, '%Y%m%d')
-                tg_dt = datetime.strptime(date_str, '%Y%m%d')
-                days_ahead = (tg_dt - fc_dt).days
-            except ValueError:
-                days_ahead = None
-
-            # precipitation_0416（04:00-16:00積算）を優先。旧データは24時間積算で代替
-            fc_precip = fc.get('precipitation_0416', fc.get('precipitation')) or 0.0
-            fc_rain   = fc_precip > 0.0
-            fc_score  = fc.get('drying_score')
-            fc_suit   = fc.get('suitability', '')
-            fc_label  = _suitability_to_label(fc_suit)
-
-            # 実測値: 干場ごとのナウキャストを優先、揃っていなければ最寄りのAMEDAS局にフォールバック
-            nc = nowcast_by_spot.get(spot_name)
-            if nc is not None:
-                actual_precip_0416      = nc.get('observed_precip_sum_0416_mm')
-                actual_rain_0416        = nc.get('observed_rain_0416')
-                actual_rain_first_time  = nc.get('first_rain_time')
-                actual_rain_last_time   = nc.get('last_rain_time')
-                actual_source           = 'jma_nowcast_per_spot'
-                # 24h合計はナウキャストでは取れない（04-16時窓のみ）。参考値として
-                # 最寄り局のAMEDAS全日合計があれば流用する（無ければNone）。
-                spot_lat, spot_lon = spot_meta.get('lat'), spot_meta.get('lon')
-                nearest_id = _nearest_amedas_archive_station(spot_lat, spot_lon)['id'] if spot_lat and spot_lon else None
-                actual_precip_total = amedas_by_station.get(nearest_id, {}).get('precip_total')
-            else:
-                spot_lat, spot_lon = spot_meta.get('lat'), spot_meta.get('lon')
-                nearest = _nearest_amedas_archive_station(spot_lat, spot_lon) if spot_lat and spot_lon else None
-                fb = amedas_by_station.get(nearest['id']) if nearest else None
-                if fb is None and use_other_station:
-                    # 最寄り局のデータが無ければ、取得できているもう一方の局を使う
-                    fb = next(iter(amedas_by_station.values()), None)
-                if fb is None:
-                    continue  # この干場は実測なし（ナウキャスト欠測・AMEDASも無し）→ 照合不可
-                actual_precip_0416      = fb['precip_0416']
-                actual_precip_total     = fb['precip_total']
-                actual_rain_0416        = fb['rain_0416']
-                actual_rain_first_time  = None
-                actual_rain_last_time   = None
-                actual_source           = f"jma_amedas_station_{fb['name']}"
-
-            precip_ok = (fc_rain == actual_rain_0416)
-
-            # 干し記録があれば付加
-            rec_result   = records_on_date.get(spot_name)
-            actual_label = _result_to_label(rec_result) if rec_result else None
-            judg_correct = (actual_label == fc_label) if actual_label else None
-            has_record   = rec_result is not None
+            rec_result = records_on_date.get(spot_name)
+            row = _feedback_row(date_str, spot_name, fc, nowcast_by_spot.get(spot_name), amedas_by_station,
+                                rec_result, spot_meta, use_other_station, now_jst)
+            if row is None:
+                continue
 
             # upsert: (date, spot_name, days_ahead) が一致する行を更新
             # （2026-09-26: 事前構築した辞書でO(1)検索。旧実装はここで毎回
             # fb_df全体を3列ブール比較していた — 上のコメント参照）
-            match_idx = _fb_index.get((target_date_fmt, spot_name, days_ahead))
+            match_idx = _fb_index.get((target_date_fmt, spot_name, row['days_ahead']))
             if match_idx:
-                fb_df.loc[match_idx, 'actual_precip_0416_mm']   = actual_precip_0416
-                fb_df.loc[match_idx, 'actual_precip_total_mm']  = actual_precip_total
-                fb_df.loc[match_idx, 'actual_rain_0416']        = actual_rain_0416
-                fb_df.loc[match_idx, 'actual_rain_first_time_0416'] = actual_rain_first_time
-                fb_df.loc[match_idx, 'actual_rain_last_time_0416']  = actual_rain_last_time
-                fb_df.loc[match_idx, 'forecast_precip_mm']      = fc_precip
-                fb_df.loc[match_idx, 'forecast_rain']           = fc_rain
-                fb_df.loc[match_idx, 'precip_forecast_correct'] = precip_ok
-                fb_df.loc[match_idx, 'data_source']             = actual_source
-                fb_df.loc[match_idx, 'recorded_at']             = now_jst
-                for meta_col in ('town', 'district', 'buraku'):
-                    if spot_meta.get(meta_col) is not None:
-                        fb_df.loc[match_idx, meta_col] = spot_meta[meta_col]
-                if has_record:
-                    fb_df.loc[match_idx, 'actual_result']      = rec_result
-                    fb_df.loc[match_idx, 'actual_label']       = actual_label
-                    fb_df.loc[match_idx, 'judgment_correct']   = judg_correct
-                    fb_df.loc[match_idx, 'has_drying_record']  = True
+                mark = _BACKFILL_MARK.search(str(fb_df.loc[match_idx[0], 'data_source']))
+                if mark:
+                    row['data_source'] += mark.group()
+                for col in ('actual_precip_0416_mm', 'actual_precip_total_mm', 'actual_rain_0416',
+                            'actual_rain_first_time_0416', 'actual_rain_last_time_0416', 'forecast_precip_mm',
+                            'forecast_rain', 'precip_forecast_correct', 'data_source', 'recorded_at'):
+                    fb_df.loc[match_idx, col] = row[col]
+                for col in ('town', 'district', 'buraku'):
+                    if row[col] is not None:
+                        fb_df.loc[match_idx, col] = row[col]
+                if rec_result is not None:
+                    for col in ('actual_result', 'actual_label', 'judgment_correct', 'has_drying_record'):
+                        fb_df.loc[match_idx, col] = row[col]
                 updated += 1
             else:
-                new_rows.append({
-                    'date':                   target_date_fmt,
-                    'spot_name':              spot_name,
-                    'days_ahead':             days_ahead,
-                    'town':                   spot_meta.get('town'),
-                    'district':               spot_meta.get('district'),
-                    'buraku':                 spot_meta.get('buraku'),
-                    'actual_precip_0416_mm':  actual_precip_0416,
-                    'actual_precip_total_mm': actual_precip_total,
-                    'actual_rain_0416':       actual_rain_0416,
-                    'actual_rain_first_time_0416': actual_rain_first_time,
-                    'actual_rain_last_time_0416':  actual_rain_last_time,
-                    'forecast_precip_mm':     fc_precip,
-                    'forecast_rain':          fc_rain,
-                    'precip_forecast_correct': precip_ok,
-                    'forecast_score':         fc_score,
-                    'forecast_suitability':   fc_suit,
-                    'forecast_label':         fc_label,
-                    'actual_result':          rec_result,
-                    'actual_label':           actual_label,
-                    'judgment_correct':       judg_correct,
-                    'has_drying_record':      has_record,
-                    'data_source':            actual_source,
-                    'recorded_at':            now_jst,
-                })
+                new_rows.append(row)
 
         except Exception as fe:
             app.logger.error('[auto_compare] parse error for %s: %s', spot_name, fe)

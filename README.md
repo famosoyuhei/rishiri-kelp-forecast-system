@@ -87,6 +87,7 @@ python start.py
 | 検証 | `GET /api/validation/accuracy/sheets` | n8n / Google Sheets向け精度ログ行データ |
 | 検証 | `GET /api/validation/accuracy/sheets/summary` | Google Sheetsダッシュボード向け集計データ |
 | 検証 | `POST /api/validation/feedback/reapply` | 保存済みの乾燥記録を精度検証データへ反映し直す（管理者専用。既定はdry-run） |
+| 検証 | `POST /api/validation/feedback/backfill` | 毎晩の照合が抜けた1日分を、保存済みの予報とナウキャストから補う（管理者専用。既定はdry-run） |
 
 ## システム構成
 
