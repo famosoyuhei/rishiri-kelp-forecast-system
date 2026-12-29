@@ -99,6 +99,7 @@ GET /api/observations/nowcast/daily-summary/sheets
 - `observed_rain_0416`: 04:00-16:00に一度でも降水強度が0より大きかったか。
 - `observed_precip_sum_0416_mm`: 10分間隔の `precip_mmh` をmm換算した合計。
 - `coverage_pct`: 期待スナップショット数に対する取得率。原則100%の行だけを精度比較に使う。
+- タイルを取得・解読できなかった回は0mmではなく欠測になり、`coverage_pct` が下がる。一度も観測がない地点は `observed_rain_0416`・合計・最大が空になる。
 
 ### 降水予報の何日前別精度
 
