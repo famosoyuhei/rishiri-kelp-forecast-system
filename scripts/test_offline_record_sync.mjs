@@ -30,8 +30,24 @@ const changedSince = reply(409, { status: 'error', message: '別の操作で先�
 const noConnection = () => { throw new TypeError('Failed to fetch'); };
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(setImmediate); };
 
-// One opened page. Pass the storage of an earlier page to "reload" it.
-async function open({ storage = new Map(), online = true, server = saved } = {}) {
+// navigator.locks, shared by the tabs that share a storage.
+const lockQueues = new WeakMap();
+function locksFor(storage) {
+  if (!lockQueues.has(storage)) lockQueues.set(storage, new Map());
+  const held = lockQueues.get(storage);
+  return {
+    async request(name, { ifAvailable }, run) {
+      if (held.has(name) && ifAvailable) return run(null);
+      while (held.has(name)) await held.get(name);
+      let release;
+      held.set(name, new Promise(done => { release = done; }));
+      try { return await run({ name }); } finally { held.delete(name); release(); }
+    },
+  };
+}
+
+// One opened tab. Pass the storage of another one to "reload" it or to open a second tab.
+async function open({ storage = new Map(), online = true, server = saved, locks = true } = {}) {
   const page = { storage, server, online, posts: [], alerts: [], confirms: [], answer: true, closed: 0, now: Date.UTC(2026, 7, 1), full: false };
   const timers = new Map();
   const listeners = {};
@@ -43,10 +59,10 @@ async function open({ storage = new Map(), online = true, server = saved } = {})
     AbortController,
     console: { log() {}, error() {} },
     Date: class extends Date { constructor(...a) { super(...(a.length ? a : [page.now])); } static now() { return page.now; } },
-    navigator: { get onLine() { return page.online; } },
+    navigator: { get onLine() { return page.online; }, locks: locks ? locksFor(storage) : undefined },
     localStorage: {
       getItem: key => storage.get(key) ?? null,
-      setItem: (key, value) => { if (page.full) throw new Error('QuotaExceededError'); storage.set(key, String(value)); },
+      setItem: (key, value) => { if (page.locked || (page.full && String(value).length > (storage.get(key) ?? '').length)) throw new Error('QuotaExceededError'); storage.set(key, String(value)); },
       removeItem: key => storage.delete(key),
     },
     setTimeout: (run, delay = 0) => { timers.set(++timerId, { run, at: page.now + delay }); return timerId; },
@@ -73,12 +89,14 @@ async function open({ storage = new Map(), online = true, server = saved } = {})
   page.queue = () => JSON.parse(storage.get(KEY) ?? '[]');
   page.enter = async (result, { spot = 0, date = '2026-08-01', ...rest } = {}) => {
     context.currentRecordSpotIndex = spot;
-    context.recordState = { result, stopCause: null, didDry: null, isCorrection: false, ...rest };
+    context.recordState = { result, stopCause: null, didDry: null, isCorrection: false, seen: page.seen ?? null, ...rest };
     element('recordDate').value = date;
     const done = context.submitRecord();
+    page.now += 1; // the next entry is a later one
     await settle();
     return done;
   };
+  page.see = record => { page.seen = record; };
   page.go = async online => { page.online = online; listeners[online ? 'online' : 'offline'](); await settle(); };
   page.wait = async ms => {
     const end = page.now + ms;
@@ -120,13 +138,12 @@ const cases = {
     page.server = saved;
     await page.go(true);
     assert.equal(page.posts.length, 1);
-    const { url, method, body: { entered_seconds_ago: age, ...body } } = page.posts[0];
+    const { url, method, body } = page.posts[0];
     assert.deepEqual([url, method], ['/record', 'POST']);
     assert.deepEqual(body, {
       name: 'H_1', date: '2026-08-01', result: 'ほぼ乾燥なし', stop_cause: '雨が降った', did_dry: '干した',
-      collection_time: null, correction_reason: null,
+      collection_time: null, correction_reason: null, seen_record: null,
     });
-    assert.equal(age, 600);
     assert.deepEqual(page.queue(), []);
     assert.equal(page.status(), 'オンライン');
     await page.wait(24 * 60 * MINUTE);
@@ -188,7 +205,7 @@ const cases = {
     const page = await open();
     await page.enter('完全乾燥');
     assert.deepEqual([page.queue(), page.alerts, page.closed], [[], ['✅ 記録が追加されました'], 1]);
-    assert.ok(!('entered_seconds_ago' in page.posts[0].body), 'only a record from the queue says when it was entered');
+    assert.ok(!('seen_record' in page.posts[0].body), 'only a record from the queue is checked against what was seen');
   },
   'repeated failure is retried with growing pauses, without alerts': async () => {
     const page = await offlinePage();
@@ -232,10 +249,10 @@ const cases = {
     assert.match(page.alerts[0], /H_1[^]*別の操作で先に更新/);
     assert.match(page.status(), /要確認1件/);
     page.answer = false;
-    page.tapStatus();
+    await page.tapStatus();
     assert.equal(page.queue().length, 1);
     page.answer = true;
-    page.tapStatus();
+    await page.tapStatus();
     assert.deepEqual(page.queue(), []);
     assert.equal(page.status(), 'オンライン');
   },
@@ -243,6 +260,7 @@ const cases = {
     ['spot_busy', reply(409, { status: 'error', message: 'x', restriction_type: 'spot_busy' })],
     ['HTTP 429', reply(429, { status: 'error', message: 'x' })],
     ['a 403 page that is not from the app', reply(403, '<html>')],
+    ['a 403 JSON answer that is not from the app', reply(403, { error: 'gateway' })],
   ].map(([name, server]) => [`${name}: a waiting record is tried again later`, async () => {
     const page = await offlinePage();
     await page.enter('完全乾燥');
@@ -302,8 +320,144 @@ const cases = {
     page.server = noConnection;
     await page.enter('完全乾燥');
     assert.equal(page.queue().at(-1).data.result, '完全乾燥');
-    if (value === '{broken') assert.equal(page.storage.get(`${KEY}_broken`), value);
+    const kept = [...page.storage].filter(([key]) => key.startsWith(`${KEY}_broken`)).map(([, text]) => text);
+    assert.deepEqual(kept, value.startsWith('[') ? [] : [value]);
   }])),
+  // Two tabs, the same spot and day: A sends first and is answered last.
+  ...Object.fromEntries([
+    ['success', saved, '完全乾燥'], ['503', notPersisted, null],
+  ].map(([name, answerToA, savedByA]) => [`two tabs: a late ${name} for the older entry keeps the newer waiting one`, async () => {
+    let answer;
+    const a = await open({ server: () => new Promise(done => { answer = () => done(answerToA()); }) });
+    const b = await open({ storage: a.storage, server: noConnection });
+    await Promise.race([a.enter('完全乾燥'), settle()]);
+    b.now = a.now + 1000;
+    await b.enter('半乾燥', { stopCause: '雨が降った' });
+    answer();
+    await settle();
+    assert.deepEqual(a.queue().map(item => item.data.result), ['半乾燥']);
+    if (!savedByA) assert.match(a.alerts.join(), /あとから入力した記録が送信待ち/);
+  }])),
+  'a waiting record that was there before a direct send is replaced by it, also in another tab': async () => {
+    const a = await offlinePage();
+    await a.enter('半乾燥');
+    const b = await open({ storage: a.storage, server: notPersisted });
+    b.server = saved;
+    b.now = a.now + 1000;
+    await b.enter('完全乾燥');
+    assert.deepEqual(b.queue(), []);
+  },
+  'a record says which stored record the user had seen': async () => {
+    const page = await offlinePage();
+    const seen = { name: 'H_1', result: '半乾燥', recorded_at: 'x', correction_count: 2 };
+    page.see(seen);
+    await page.enter('完全乾燥');
+    page.server = saved;
+    await page.go(true);
+    assert.deepEqual(page.posts.at(-1).body.seen_record, seen);
+  },
+  'a newer entry is sent as a correction of the older one this device has just saved': async () => {
+    const page = await offlinePage();
+    await page.enter('半乾燥');
+    const stored = { name: 'H_1', date: '2026-08-01', result: '半乾燥', recorded_at: 'now' };
+    let answer;
+    page.server = () => new Promise(done => { answer = () => done(reply(200, { status: 'success', message: 'x', redis_persisted: true, record: stored })()); });
+    await page.go(true);
+    page.server = noConnection;
+    const first = answer;
+    await page.enter('完全乾燥');
+    page.server = saved;
+    first();
+    await settle();
+    assert.deepEqual(page.posts.at(-1).body.seen_record, stored);
+    assert.deepEqual(page.queue(), []);
+  },
+  'two tabs send the waiting records only once': async () => {
+    const before = await offlinePage();
+    await before.enter('完全乾燥');
+    let answer;
+    const slow = () => new Promise(done => { answer = () => done(saved()); });
+    const a = await open({ storage: before.storage, server: slow });
+    const b = await open({ storage: before.storage, server: slow });
+    await b.go(true);
+    answer();
+    await settle();
+    await b.wait(60 * MINUTE);
+    assert.equal(a.posts.length + b.posts.length, 1);
+    assert.deepEqual(a.queue(), []);
+  },
+  'two tabs add records at the same moment without losing one': async () => {
+    const a = await offlinePage();
+    const b = await offlinePage({ storage: a.storage });
+    await Promise.all([a.enter('完全乾燥'), b.enter('半乾燥', { spot: 1 })]);
+    assert.equal(a.queue().length, 2);
+  },
+  'without navigator.locks it still works in one tab': async () => {
+    const page = await offlinePage({ locks: false });
+    await page.enter('完全乾燥');
+    page.server = saved;
+    await page.go(true);
+    assert.deepEqual(page.queue(), []);
+  },
+  'a refusal that cannot be stored stops the sending, with one warning': async () => {
+    const page = await offlinePage();
+    await page.enter('完全乾燥');
+    page.posts.length = page.alerts.length = 0;
+    page.full = true;
+    page.server = changedSince;
+    await page.go(true);
+    await page.wait(21 * MINUTE);
+    await page.go(true);
+    assert.equal(page.posts.length, 1);
+    assert.equal(page.alerts.length, 1);
+    assert.match(page.alerts[0], /自動送信を止めています/);
+    assert.match(page.status(), /要確認1件.*送信を停止中/);
+    page.full = false;
+    await page.wait(MINUTE);
+    assert.equal(page.queue()[0].refused, '別の操作で先に更新');
+    assert.doesNotMatch(page.status(), /停止中/);
+    assert.equal(page.posts.length, 1);
+  },
+  'a sent record that cannot be removed is not sent again': async () => {
+    const page = await offlinePage();
+    await page.enter('完全乾燥');
+    await page.enter('半乾燥', { spot: 1 });
+    page.posts.length = page.alerts.length = 0;
+    page.locked = true;
+    page.server = saved;
+    await page.go(true);
+    await page.wait(21 * MINUTE);
+    assert.deepEqual(page.posts.map(post => post.body.name), ['H_1'], 'the rest waits too');
+    assert.equal(page.alerts.length, 1);
+    assert.match(page.status(), /送信待ち1件.*送信を停止中/);
+    page.locked = false;
+    await page.wait(5 * MINUTE);
+    assert.deepEqual(page.posts.map(post => post.body.name), ['H_1', 'H_2']);
+    assert.deepEqual(page.queue(), []);
+  },
+  'losing and regaining the connection does not shorten the pause': async () => {
+    const page = await open({ server: notPersisted });
+    await page.enter('完全乾燥');
+    for (let i = 0; i < 10; i++) {
+      await page.go(false);
+      await page.wait(1000);
+      await page.go(true);
+      await page.wait(1000);
+    }
+    assert.equal(page.posts.length, 1);
+    page.server = saved;
+    await page.wait(MINUTE);
+    assert.equal(page.posts.length, 2);
+    assert.deepEqual(page.queue(), []);
+  },
+  'broken data is set aside every time': async () => {
+    const page = await offlinePage({ storage: new Map([[KEY, '{one']]) });
+    await page.enter('完全乾燥');
+    page.storage.set(KEY, '{two');
+    await page.enter('完全乾燥');
+    const kept = [...page.storage].filter(([key]) => key.startsWith(`${KEY}_broken`)).map(([, text]) => text);
+    assert.deepEqual(kept, ['{one', '{two']);
+  },
   'items in another form are neither sent nor deleted': async () => {
     const others = [
       { endpoint: '/delete', method: 'POST', data: { name: 'H_1' }, timestamp: 'x' },

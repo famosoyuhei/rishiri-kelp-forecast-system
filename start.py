@@ -4913,31 +4913,25 @@ def _reflect_saved_records(df, own_key=None) -> None:
             _record_forecast_feedback(name, date, rows.iloc[-1]["result"])
 
 
-def _record_entered_at(data, now):
-    """送信待ちから送られた記録が、端末で入力された日時。それ以外の記録では None。
-
-    端末の時計はずれていることがあるため、時刻ではなく送信時点での経過秒数を受け取る。
-    """
-    seconds = data.get("entered_seconds_ago")
-    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not seconds >= 0:
-        return None
-    return now - timedelta(seconds=min(seconds, 10 * 365 * 86400))
+def _record_text(value) -> str:
+    """保存先（CSV・JSON・メモリ上）によって型が変わる値を、比べられる文字列にそろえる。"""
+    text = "" if value is None or value != value else str(value)
+    return text[:-2] if text.endswith(".0") else text
 
 
-def _is_same_record(row, data) -> bool:
-    def text(value):
-        return "" if value is None or pd.isna(value) else str(value)
-    return all(text(row.get(c)) == text(data.get(c))
-               for c in ("result", "stop_cause", "did_dry", "collection_time", "correction_reason"))
+def _record_snapshot(row) -> dict:
+    """1件の記録の全項目。同じ記録かどうかの比較と、応答に使う。"""
+    snapshot = {c: _record_text(row.get(c)) for c in RECORD_COLUMNS}
+    snapshot["correction_count"] = snapshot["correction_count"] or "0"
+    return snapshot
 
 
-def _changed_after(row, entered_at) -> bool:
-    recorded_at = pd.to_datetime(row.get("recorded_at"), errors="coerce")
-    if pd.isna(recorded_at):
-        return False
-    if recorded_at.tzinfo is None:
-        recorded_at = recorded_at.tz_localize(entered_at.tzinfo)
-    return recorded_at > entered_at
+def _is_same_entry(row, data) -> bool:
+    """保存済みの記録 row が、入力 data を保存したものと同じ内容か。"""
+    fields = ["result", "stop_cause", "did_dry", "collection_time"]
+    if _correction_count(row):  # 新規の記録では、訂正理由は保存されない
+        fields.append("correction_reason")
+    return all(_record_text(row.get(c)) == _record_text(data.get(c)) for c in fields)
 
 
 def _correction_count(row) -> int:
@@ -4997,20 +4991,29 @@ def add_record():
 
         from datetime import timezone as _tz, timedelta as _td
         jst = _tz(_td(hours=9))
-        now = datetime.now(jst)
-        now_jst = now.strftime("%Y-%m-%dT%H:%M:%S+09:00")
-        entered_at = _record_entered_at(data, now)  # 送信待ちからの再送のときだけ値がある
+        now_jst = datetime.now(jst).strftime("%Y-%m-%dT%H:%M:%S+09:00")
 
         df = _load_records_for_update()
         mask = (df["name"] == name) & (df["date"] == date)
         existing = df[mask]
 
-        if len(existing) > 0 and entered_at and _is_same_record(existing.iloc[0], data):
+        # 端末の送信待ちから送られた記録には seen_record（入力したときに確認できていた記録。なければ
+        # null）が付く。いつ入力され、いつ届いたかは時刻では確かめられないため、今の記録が
+        # seen_record のままのときだけ上書きする。
+        seen = data.get("seen_record")
+        if len(existing) > 0 and "seen_record" in data and _is_same_entry(existing.iloc[0], data):
             # 前の送信は届いていて、応答だけが失われていた。訂正として数えない。
             # Redisへの保存はまだのことがあるので、下の保存は必ず通す。
             message = f"記録は保存済みです: {name} ({date}) - {result}"
-        elif len(existing) > 0 and entered_at and _changed_after(existing.iloc[0], entered_at):
-            return _record_superseded_response()
+        elif len(existing) == 0 and seen:
+            return _record_superseded_response()  # 見ていた記録が削除された。再送で復活させない
+        elif len(existing) > 0 and "seen_record" in data and not (
+                isinstance(seen, dict) and _record_snapshot(seen) == _record_snapshot(existing.iloc[0])):
+            return jsonify({
+                "status": "error",
+                "message": "同じ干場・同じ日に、内容の違う記録がすでに保存されています。今の記録を確認してから、必要なら訂正してください。",
+                "restriction_type": "record_conflict",
+            }), 409
         elif len(existing) > 0:
             current_count = _correction_count(existing.iloc[0])
             df.loc[mask, "result"] = result
@@ -5069,6 +5072,7 @@ def add_record():
             "status": "success",
             "message": message,
             "redis_persisted": True,
+            "record": _record_snapshot(df[(df["name"] == name) & (df["date"] == date)].iloc[0]),
         })
 
     except RecordsUnavailableError as e:

@@ -236,4 +236,5 @@ Pagesプレビュー環境（`https://<project-name>.pages.dev`）に対して:
 - ユーザーが実際にアクセスするURL（`rishiri-kelp-forecast-system.onrender.com`）・挙動は本PRの前後で完全に同一。
 
 Pagesへの実際の切替（本番ドメインをPagesへ向ける操作）は、本PRのマージ後、Yuheiが§4の手作業を行い、§5の
-チェックリストで動作確認を終えた上で、別途Yuhei自身の判断で行うこと。
+チェックリストで動作確認を終えた上で、別途Yuhei自身の判断で行うこと。切替の前に、旧ドメインの端末に残った乾燥記録の
+送信待ちを解消する手順（`system_specification.md`「オフラインでの乾燥記録」）も必ず行うこと。

@@ -30,6 +30,7 @@ async function lookup(fetch, { changeDateTo } = {}) {
     console: { error() {} },
     hoshibaSpots: [{ name: 'H_1' }],
     currentRecordSpotIndex: 0,
+    recordState: {},
   });
   vm.runInContext(html.slice(start, end), context);
   await context.checkExistingRecord('H_1', '2026-08-01');
