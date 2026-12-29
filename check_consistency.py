@@ -198,6 +198,40 @@ def check_required_static_files():
 
 
 # ============================================================
+# ルール2: オフライン用に保存するファイルの一覧
+# ============================================================
+def check_offline_files():
+    """service-worker.js の保存リストが実在し、地図画面が読み込むファイルを漏れなく含むか確認する"""
+    sw = (ROOT / "service-worker.js").read_text(encoding="utf-8")
+    html = (ROOT / "kelp_drying_map.html").read_text(encoding="utf-8")
+
+    saved = set()
+    for name in ("REQUIRED_RESOURCES", "OPTIONAL_RESOURCES"):
+        m = re.search(rf"const {name} = \[(.*?)\];", sw, re.S)
+        if not m:
+            error(f"service-worker.js: {name} が見つかりません")
+            return
+        saved |= set(re.findall(r"'([^']+)'", m.group(1)))
+
+    problems = 0
+    for url in sorted(saved):
+        if url.startswith("/") and url != "/" and not (ROOT / url.split("?")[0].lstrip("/")).is_file():
+            error(f"オフライン用の保存リストに、存在しないファイルがある: {url}")
+            problems += 1
+
+    # URLは ?v= まで一致しないと、オフラインで使われない
+    used = re.findall(r'<script[^>]*\ssrc="([^"]+)"', html)
+    used += re.findall(r'<link rel="stylesheet" href="([^"]+)"', html)
+    for url in used:
+        full = url if url.startswith(("/", "https://")) else "/" + url
+        if full not in saved:
+            error(f"kelp_drying_map.html が読み込むのに、オフライン用の保存リストにない: {url}")
+            problems += 1
+    if not problems:
+        ok(f"オフライン用の保存リスト: {len(saved)}件（地図画面が読み込む{len(used)}件を含む）")
+
+
+# ============================================================
 # ルール3: チャットボット contour パターンに島内分布関連キーワードがあるか
 # ============================================================
 def check_chatbot_patterns():
@@ -248,6 +282,7 @@ if __name__ == "__main__":
     check_icon_paths()
     check_valid_types()
     check_sw_cache_version()
+    check_offline_files()
     check_required_static_files()
     check_chatbot_patterns()
 

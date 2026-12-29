@@ -5,59 +5,89 @@
 // ★ v2.6.15: JMA降水ナウキャスト(hrpns) /api/nowcast/precip エンドポイント追加
 // ★ v2.6.15: scoreColor JS→Python _score_color() に同期 (#1f9d55/#c9a500/#d64545)
 // ★ v2.6.15: 伝統風名(アイ/シモ/クダリ等)廃止 → windDisplay() 矢印+英略語に統一
-const CACHE_NAME = 'rishiri-kelp-v2-6-78';
-const STATIC_CACHE_NAME = 'rishiri-kelp-static-v2-6-78';
-const WEATHER_CACHE_NAME = 'rishiri-kelp-weather-v2-6-78';
+const CACHE_NAME = 'rishiri-kelp-v2-6-82';
+const STATIC_CACHE_NAME = 'rishiri-kelp-static-v2-6-82';
 
 // Determine base URL based on environment
 const BASE_URL = self.location.origin;
 const API_BASE = BASE_URL;
 
-// Resources to cache for offline use
-const STATIC_RESOURCES = [
+// Files saved at install so the map opens without a connection.
+// REQUIRED: the map cannot be shown without these. If one cannot be saved, the
+// install fails: the previous worker stays in charge and the browser tries
+// again on the next visit.
+// The URLs must match what kelp_drying_map.html requests, query string
+// included (check_consistency.py compares them).
+const REQUIRED_RESOURCES = [
     '/',
-    '/static/css/main.css',
-    '/static/js/main.js',
-    'hoshiba_map_complete.html',
-    'dashboard.html',
-    // Essential offline pages
     '/offline.html',
-    // Leaflet map dependencies
+    '/all_spots_array.js?v=20251010',
     'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css',
     'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'
 ];
 
-// Weather API endpoints to cache
-const WEATHER_ENDPOINTS = [
-    '/weather/forecast',
-    '/sea_fog/predict',
-    '/visualization/dashboard'
+// OPTIONAL: the map works without these, so a failure is only logged.
+const OPTIONAL_RESOURCES = [
+    'https://cdn.jsdelivr.net/npm/chart.js',
+    '/manifest.json',
+    '/app_icon.png',
+    '/favicon.svg',
+    '/static/icons/icon.svg',
+    '/static/icons/icon-192x192.png'
 ];
 
-// Install event - Cache static resources
+// Paths that all serve the map (see drying_map() in start.py). Cloudflare Pages
+// redirects them to /kelp_drying_map.
+const MAP_PATHS = ['/', '/map', '/drying-map', '/mobile', '/kelp_drying_map'];
+
+// Save one file. Throws unless the server returned it successfully.
+async function precache(cache, url) {
+    // CORS mode, because the status of a no-cors response from another site
+    // cannot be read. 'reload' skips the HTTP cache for our own files.
+    const ownFile = url.startsWith('/');
+    const response = await fetch(url, { cache: ownFile ? 'reload' : 'default' });
+    if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+    }
+    // A response that went through a redirect cannot answer a page load, so
+    // store a plain copy of it.
+    const saved = response.redirected
+        ? new Response(await response.blob(), { status: response.status, headers: response.headers })
+        : response;
+    await cache.put(url, saved);
+}
+
+// Save every file on its own, so that one failure does not lose the others.
+async function precacheAll() {
+    const cache = await caches.open(STATIC_CACHE_NAME);
+    const urls = [...REQUIRED_RESOURCES, ...OPTIONAL_RESOURCES];
+    const results = await Promise.allSettled(urls.map(url => precache(cache, url)));
+
+    const failed = urls.filter((url, i) => results[i].status === 'rejected');
+    results.forEach((result, i) => {
+        if (result.status === 'rejected') {
+            console.warn('Service Worker: Could not save', urls[i], result.reason);
+        }
+    });
+    console.log(`Service Worker: Saved ${urls.length - failed.length} of ${urls.length} files for offline use`);
+
+    const missing = failed.filter(url => REQUIRED_RESOURCES.includes(url));
+    if (missing.length > 0) {
+        throw new Error(`Required offline files could not be saved: ${missing.join(', ')}`);
+    }
+}
+
+// Install event - Save the files needed offline
 self.addEventListener('install', event => {
     console.log('Service Worker: Installing...');
-    
+
     event.waitUntil(
-        Promise.all([
-            // Cache static resources
-            caches.open(STATIC_CACHE_NAME).then(cache => {
-                console.log('Service Worker: Caching static resources');
-                return cache.addAll(STATIC_RESOURCES.map(url => {
-                    return new Request(url, { mode: 'no-cors' });
-                })).catch(error => {
-                    console.log('Service Worker: Failed to cache some static resources', error);
-                });
-            }),
-            
-            // Initialize weather cache
-            caches.open(WEATHER_CACHE_NAME).then(cache => {
-                console.log('Service Worker: Weather cache initialized');
-                return cache;
-            })
-        ]).then(() => {
+        precacheAll().then(() => {
             console.log('Service Worker: Installation complete');
             return self.skipWaiting();
+        }).catch(error => {
+            console.error('Service Worker: Installation failed', error);
+            throw error;
         })
     );
 });
@@ -70,8 +100,7 @@ self.addEventListener('activate', event => {
         caches.keys().then(cacheNames => {
             return Promise.all(
                 cacheNames.map(cacheName => {
-                    if (cacheName !== STATIC_CACHE_NAME && 
-                        cacheName !== WEATHER_CACHE_NAME &&
+                    if (cacheName !== STATIC_CACHE_NAME &&
                         cacheName !== CACHE_NAME) {
                         console.log('Service Worker: Deleting old cache', cacheName);
                         return caches.delete(cacheName);
@@ -89,12 +118,6 @@ self.addEventListener('activate', event => {
 self.addEventListener('fetch', event => {
     const { request } = event;
     const url = new URL(request.url);
-    
-    // Handle weather API requests
-    if (WEATHER_ENDPOINTS.some(endpoint => url.pathname.includes(endpoint))) {
-        event.respondWith(handleWeatherRequest(request));
-        return;
-    }
     
     // Handle static resources
     if (request.destination === 'document' || 
@@ -120,78 +143,6 @@ self.addEventListener('fetch', event => {
     );
 });
 
-// Handle weather API requests with cache strategy
-async function handleWeatherRequest(request) {
-    const cache = await caches.open(WEATHER_CACHE_NAME);
-    
-    try {
-        // Try network first
-        const response = await fetch(request);
-        
-        if (response.ok) {
-            // Cache successful responses with timestamp
-            const responseClone = response.clone();
-            const data = await responseClone.json();
-            
-            // Add cache timestamp
-            data.cached_at = new Date().toISOString();
-            data.cache_expires_at = new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(); // 6 hours
-            
-            const modifiedResponse = new Response(JSON.stringify(data), {
-                status: response.status,
-                statusText: response.statusText,
-                headers: response.headers
-            });
-            
-            cache.put(request, modifiedResponse.clone());
-            console.log('Service Worker: Weather data cached', request.url);
-            
-            return modifiedResponse;
-        }
-        
-        throw new Error('Network response not ok');
-        
-    } catch (error) {
-        console.log('Service Worker: Network failed, trying cache', error);
-        
-        // Try cache
-        const cachedResponse = await cache.match(request);
-        if (cachedResponse) {
-            const cachedData = await cachedResponse.json();
-            
-            // Check if cache is still valid (6 hours)
-            const cacheExpiry = new Date(cachedData.cache_expires_at);
-            const now = new Date();
-            
-            if (now < cacheExpiry) {
-                console.log('Service Worker: Serving valid cached weather data');
-                // Add offline indicator
-                cachedData.offline_mode = true;
-                cachedData.data_age_hours = Math.round((now - new Date(cachedData.cached_at)) / (1000 * 60 * 60));
-                
-                return new Response(JSON.stringify(cachedData), {
-                    status: 200,
-                    statusText: 'OK (Cached)',
-                    headers: { 'Content-Type': 'application/json' }
-                });
-            } else {
-                console.log('Service Worker: Cached weather data expired');
-            }
-        }
-        
-        // Return offline fallback
-        return new Response(JSON.stringify({
-            error: 'Offline mode - weather data unavailable',
-            offline_mode: true,
-            message: 'インターネット接続がありません。キャッシュされた天気データも利用できません。'
-        }), {
-            status: 503,
-            statusText: 'Service Unavailable',
-            headers: { 'Content-Type': 'application/json' }
-        });
-    }
-}
-
 // Handle static resource requests
 async function handleStaticRequest(request) {
     if (request.destination === 'document') {
@@ -207,6 +158,13 @@ async function handleStaticRequest(request) {
             const cachedResponse = await caches.match(request);
             if (cachedResponse) {
                 return cachedResponse;
+            }
+            // e.g. /?spot=... or /map, which are all the same page
+            if (MAP_PATHS.includes(new URL(request.url).pathname)) {
+                const mapResponse = await caches.match('/');
+                if (mapResponse) {
+                    return mapResponse;
+                }
             }
             const offlineResponse = await caches.match('/offline.html');
             if (offlineResponse) {
@@ -280,46 +238,6 @@ async function handleMapTileRequest(request) {
             status: 404,
             statusText: 'Map tile unavailable offline'
         });
-    }
-}
-
-// Background sync for data updates when connection restored
-self.addEventListener('sync', event => {
-    console.log('Service Worker: Background sync triggered');
-    
-    if (event.tag === 'weather-data-sync') {
-        event.waitUntil(syncWeatherData());
-    }
-});
-
-// Sync weather data when connection is restored
-async function syncWeatherData() {
-    console.log('Service Worker: Syncing weather data...');
-    
-    try {
-        // Update weather forecasts for key locations
-        const keyLocations = [
-            { lat: 45.242, lon: 141.242, name: 'oshidomari' },
-            { lat: 45.183, lon: 141.250, name: 'kutsugata' },
-            { lat: 45.217, lon: 141.183, name: 'funadomari' }
-        ];
-        
-        const updatePromises = keyLocations.map(location => {
-            const url = `/weather/forecast?lat=${location.lat}&lon=${location.lon}`;
-            return fetch(url).then(response => {
-                if (response.ok) {
-                    console.log(`Service Worker: Updated weather data for ${location.name}`);
-                }
-            }).catch(error => {
-                console.log(`Service Worker: Failed to update weather data for ${location.name}`, error);
-            });
-        });
-        
-        await Promise.all(updatePromises);
-        console.log('Service Worker: Weather data sync complete');
-        
-    } catch (error) {
-        console.log('Service Worker: Weather data sync failed', error);
     }
 }
 

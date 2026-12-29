@@ -915,6 +915,15 @@ Redis SET失敗（10MB上限超過によるもの）が一度も回復してお�
 - 再現テスト: `tests/test_records_concurrent_processes.py`（実redis-serverと別プロセス。redis-serverがなければskip）。
 - **未対応**: 記録を削除しても feedback_log の反映済みの行は残る。`feedback_log:csv` はプロセス間で比較なしの上書き（記録と予報から再反映できる）。
 
+### 2026-12-29 オフライン用の事前保存が0件だった不具合の修正
+
+- **原因**: `cache.addAll()` は1件でも失敗すると何も保存しない。リストに存在しないファイルが4件あり、外部サイトのLeafletも `no-cors` で取得していたため必ず失敗し、`.catch()` がエラーを隠していた。普通に一度開いたあとでも、Leafletが保存されず地図は壊れていた。
+- **修正**: 1件ずつ保存する。必須（地図・`offline.html`・干場一覧・Leaflet）が欠けたらインストールを失敗させ、次に開いたときにやり直す。任意（Chart.js・アイコンなど）は警告だけ。**必須の失敗を `.catch()` で握りつぶさないこと。**
+- 保存リストのURLは `kelp_drying_map.html` と `?v=` まで一致させる。`check_consistency.py` が確認する。
+- 航空写真（Googleのタイル）は、規約で保存が制限されているため保存しない。オフラインでは背景が出ないことがある。
+- 確認方法: `node scripts/test_offline_precache.mjs`（実ブラウザ。Playwrightがなければskip）。
+- **未対応**: オフラインで入力した記録は自動送信されない（`addPendingSyncData()` を呼ぶ箇所がない）。`docs/USER_GUIDE.md`・`system_specification.md` の「自動で保存・同期」は実装と合っていない。予報もオフラインでは見られない。
+
 ---
 
 AI社員がこのファイルを更新するときは：

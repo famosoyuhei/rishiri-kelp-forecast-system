@@ -196,16 +196,13 @@
         <div class="offline-features">
             <h3>🔹 オフラインで利用可能な機能</h3>
             <ul class="feature-list">
-                <li>キャッシュされた天気予報データ（最大6時間前まで）</li>
-                <li>地図の基本表示（保存済みエリア）</li>
-                <li>お気に入り地点の管理</li>
-                <li>過去の予報履歴データ</li>
-                <li>基本的なアラート機能</li>
+                <li>干場の地図（場所と名前。航空写真の背景は表示されないことがあります）</li>
             </ul>
+            <p>予報の確認と乾燥記録の保存には、インターネット接続が必要です。</p>
         </div>
 
         <div class="cached-data-info" id="cached-info">
-            💾 キャッシュデータの状態を確認中...
+            💾 保存済みデータの状態を確認中...
         </div>
 
         <div class="action-buttons">
@@ -233,10 +230,11 @@
             
             // Check online status
             if (navigator.onLine) {
-                // Try to fetch a small resource to verify real connectivity
-                fetch('/weather/forecast?lat=45.242&lon=141.242', {
+                // Ask the server for a small file. It must be one that Render and
+                // Cloudflare Pages both serve and that is never saved for offline use.
+                fetch('/service-worker.js', {
                     method: 'HEAD',
-                    cache: 'no-cache'
+                    cache: 'no-store'
                 }).then(response => {
                     if (response.ok) {
                         statusElement.className = 'connection-status status-online';
@@ -268,23 +266,15 @@
         function checkCachedData() {
             const cachedInfoElement = document.getElementById('cached-info');
             
-            // Check if service worker is available
-            if ('serviceWorker' in navigator) {
-                navigator.serviceWorker.ready.then(registration => {
-                    // Check cached weather data
-                    caches.open('rishiri-kelp-weather-v1').then(cache => {
-                        cache.keys().then(keys => {
-                            if (keys.length > 0) {
-                                cachedInfoElement.innerHTML = `💾 キャッシュデータ: ${keys.length}件の天気予報データが利用可能`;
-                            } else {
-                                cachedInfoElement.innerHTML = '⚠️ キャッシュデータがありません。オンライン時にデータを取得してください。';
-                            }
-                        });
-                    });
-                });
-            } else {
-                cachedInfoElement.innerHTML = '⚠️ オフライン機能がサポートされていません。';
+            if (!('caches' in window)) {
+                cachedInfoElement.textContent = '⚠️ オフライン機能がサポートされていません。';
+                return;
             }
+            caches.match('/').then(page => {
+                cachedInfoElement.textContent = page
+                    ? '💾 干場の地図は保存済みです。「接続を再試行」を押すと、オフラインでも開けます。'
+                    : '⚠️ 干場の地図は保存されていません。接続できるときに一度開いてください。';
+            });
         }
         
         // Online/offline event listeners
