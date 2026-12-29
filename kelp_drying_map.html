@@ -4035,95 +4035,352 @@
         }
 
         // ========================================
-        // オフライン同期機能 (仕様書 lines 41-44)
+        // オフラインで入力した乾燥記録の仮保存と自動送信
         // ========================================
 
-        let pendingSyncData = JSON.parse(localStorage.getItem('pendingSyncData')) || [];
+        // サーバーに保存できなかった乾燥記録を localStorage に置き、つながったときに POST /record で送る。
+        // 1件の形: { id, order, seen, data, refused }
+        //   order … 入力の順番（番号を保存できなかったときは null）
+        //   seen  … 入力したときに確認できていた、サーバーの記録（なし・未確認なら null）
+        //   data  … /record の本文、refused … サーバーに断られた理由
+        // この形でない項目は送らず、数えず、消しもしない。
+        const PENDING_KEY = 'pendingSyncData';
+        const ORDER_KEY = 'pendingSyncOrder';
+        const LAST_FAILURE_KEY = 'pendingSyncLastFailure';
+        const RECORD_TIMEOUT_MS = 30000;
+        const SYNC_RETRY_MS = [1, 5, 15, 30].map(minutes => minutes * 60 * 1000);
+        const SYNC_MIN_INTERVAL_MS = SYNC_RETRY_MS[0];
 
+        let isSyncing = false;
+        let syncRetryTimer = null;
+        let syncRetryCount = 0;
+        let lastSyncFailure = 0;
+        // 送信の結果（id → 断られた理由。送信済み・削除なら null）のうち、容量不足などで
+        // localStorage に書けていないもの。残っている間は、このタブの自動送信を止める。
+        const unstoredResults = new Map();
+        let storageWarned = false;
+
+        // 同じ端末のほかのタブと順番に実行する。skipIfBusy なら、ほかで実行中のときは何もしない。
+        // Web Locks のない古いブラウザでは、このタブの中だけの順番になる。
+        async function _withLock(name, run, { skipIfBusy = false } = {}) {
+            if (!navigator.locks) return run();
+            return navigator.locks.request(name, { ifAvailable: skipIfBusy }, lock => (lock ? run() : undefined));
+        }
+
+        // 送るたびに読み直す（同期中の入力や、別のタブでの変更を消さないため）
+        function _readPendingItems() {
+            try {
+                const items = JSON.parse(localStorage.getItem(PENDING_KEY));
+                return Array.isArray(items) ? items : [];
+            } catch (error) {
+                console.error('送信待ちの記録を読み取れません:', error);
+                return [];
+            }
+        }
+
+        function _newPendingId() {
+            return `${Date.now()}-${Math.random()}`;
+        }
+
+        function _writePendingItems(items) {
+            try {
+                const old = localStorage.getItem(PENDING_KEY);
+                let readable = old === null;
+                try { readable = readable || Array.isArray(JSON.parse(old)); } catch (error) { /* 壊れている */ }
+                if (!readable) localStorage.setItem(`${PENDING_KEY}_broken_${_newPendingId()}`, old);
+                localStorage.setItem(PENDING_KEY, JSON.stringify(items));
+                return true;
+            } catch (error) {
+                console.error('送信待ちの記録を保存できません:', error);
+                return false;
+            }
+        }
+
+        function _isPendingRecord(item) {
+            const isText = value => typeof value === 'string' && value !== '';
+            return Boolean(item && isText(item.id) && item.data
+                && isText(item.data.name) && isText(item.data.date) && isText(item.data.result));
+        }
+
+        // 読み取りから書き戻しまでを、ほかのタブと順番に行う。書けなければ false
+        function _updatePendingItems(change) {
+            return _withLock('rishiri-pending-records', () => _writePendingItems(change(_readPendingItems())));
+        }
+
+        function _applyResults(items) {
+            return items.flatMap(item => {
+                if (!_isPendingRecord(item) || !unstoredResults.has(item.id)) return [item];
+                const refused = unstoredResults.get(item.id);
+                return refused ? [{ ...item, refused }] : [];
+            });
+        }
+
+        // まだ書けていない送信の結果を書く。書けなければ覚えたまま false
+        async function _storeResults() {
+            if (unstoredResults.size === 0) return true;
+            let written = [];
+            const stored = await _updatePendingItems(items => {
+                written = [...unstoredResults];
+                return _applyResults(items);
+            });
+            if (!stored) return false;
+            // 書いている間に結果が変わったもの（利用者が消したなど）は残す
+            written.filter(([id, refused]) => unstoredResults.get(id) === refused).forEach(([id]) => unstoredResults.delete(id));
+            storageWarned = false;
+            return true;
+        }
+
+        // 送信の結果を記録する。refused が null なら送信待ちから外す。書けなければ、あとで書き直す
+        async function _settlePendingRecords(ids, refused = null) {
+            ids.forEach(id => unstoredResults.set(id, refused));
+            const stored = await _storeResults();
+            if (!stored && !syncRetryTimer) _setSyncTimer(SYNC_RETRY_MS[0]);
+            return stored;
+        }
+
+        // 書けないことを、直るまでに1回だけ知らせる
+        function _storageWarning() {
+            if (unstoredResults.size === 0 || storageWarned) return [];
+            storageWarned = true;
+            return ['⚠️ この端末の空き容量が足りないなどの理由で、送信待ちの記録を更新できませんでした。自動送信を止めています。端末の空き容量を増やしてください。'];
+        }
+
+        function _pendingRecords() {
+            return _applyResults(_readPendingItems()).filter(_isPendingRecord);
+        }
+
+        function _waitingRecords() {
+            return _pendingRecords().filter(item => !item.refused);
+        }
+
+        function _isSameDay(item, record) {
+            return _isPendingRecord(item) && item.data.name === record.name && item.data.date === record.date;
+        }
+
+        // 入力の順番を取る。端末の時計は戻ることがあるため、時刻でなく、タブの間で共有する番号で比べる。
+        // waitingIds は、このときすでに待っていた同じ日の記録。番号を保存できなければ order は null
+        function _startEntry(record) {
+            return _withLock('rishiri-pending-records', () => {
+                const items = _readPendingItems();
+                const waitingIds = items.filter(item => _isSameDay(item, record)).map(item => item.id);
+                try {
+                    const used = [Number(localStorage.getItem(ORDER_KEY)), ...items.map(item => item && item.order)];
+                    const order = Math.max(0, ...used.filter(Number.isFinite)) + 1;
+                    localStorage.setItem(ORDER_KEY, String(order));
+                    return { order, waitingIds };
+                } catch (error) {
+                    return { order: null, waitingIds };
+                }
+            });
+        }
+
+        // 同じ干場・同じ日の送信待ちは、あとからの入力で置き換える。kept は次のどれか。
+        //   stored … 仮保存した　　failed … この端末にも保存できない
+        //   newer … もっとあとの入力がすでに待っている　　unclear … other とどちらがあとか分からない
+        async function addPendingSyncData(record, { order, waitingIds }, seen) {
+            let newer, unclear;
+            const stored = await _updatePendingItems(items => {
+                const others = items.filter(item => _isSameDay(item, record) && !waitingIds.includes(item.id));
+                newer = others.find(item => _isAfter(item, order));
+                unclear = others.find(item => !_isAfter(item, order) && !_isBefore(item, order));
+                return newer || unclear ? items : [
+                    ...items.filter(item => !_isSameDay(item, record)),
+                    { id: _newPendingId(), order, seen: seen || null, data: record },
+                ];
+            });
+            if (!syncRetryTimer) _setSyncTimer(SYNC_RETRY_MS[0]);
+            updateConnectionStatus();
+            if (newer) return { kept: 'newer' };
+            if (unclear) return { kept: 'unclear', other: unclear };
+            return { kept: stored ? 'stored' : 'failed' };
+        }
+
+        // どちらかの順番が分からなければ、前とも後ともみなさない（null < 1 は真になるため、両方を確かめる）
+        function _isBefore(item, order) {
+            return Number.isFinite(order) && Number.isFinite(item.order) && item.order < order;
+        }
+
+        function _isAfter(item, order) {
+            return Number.isFinite(order) && Number.isFinite(item.order) && item.order > order;
+        }
+
+        // この端末から record を保存できた。同じ日のあとからの入力は、その記録を見て入力したものとして扱う。
+        // saved は、サーバーがこの送信で書いたと答えた記録だけ。同じ内容がすでにあっただけのときは、
+        // 別の人の記録かもしれないため渡さない（あとからの入力は、サーバーの記録と違えば「要確認」になる）
+        async function _rememberSaved(record, order, saved) {
+            const isLater = item => _isSameDay(item, record) && _isAfter(item, order);
+            if (!saved || !_readPendingItems().some(isLater)) return;
+            await _updatePendingItems(items => items.map(item => (isLater(item) ? { ...item, seen: saved } : item)));
+        }
+
+        // 記録を1件送る。outcome は次のどれか。
+        //   saved   … サーバーが保存を確認した
+        //   refused … サーバーが 4xx で断った（willPass: 時間をおけば通る見込みがある）
+        //   unsaved … 保存を確認できない（接続なし・時間切れ・5xx・redis_persisted: false・想定外の応答）
+        // seen は送信待ちから送るときだけ渡す（なければ null）。サーバーの記録が seen と違えば、
+        // 内容が同じとき（保存済みの再送）を除いて、上書きせずに 409 で断られる。
+        async function postRecord(record, seen) {
+            const body = seen === undefined ? record : { ...record, seen_record: seen };
+            const abort = new AbortController();
+            const timeout = setTimeout(() => abort.abort(), RECORD_TIMEOUT_MS);
+            try {
+                const response = await fetch('/record', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                    signal: abort.signal
+                });
+                const data = await response.json().catch(error => {
+                    if (abort.signal.aborted) throw error;
+                    return null;  // アプリの応答ではない（エラー画面、公衆Wi-Fiのログイン画面など）
+                });
+                const message = (data && data.message) || `HTTP ${response.status}`;
+                if (response.ok && data && data.status === 'success' && data.redis_persisted !== false) {
+                    return { outcome: 'saved', message, saved: ['added', 'updated'].includes(data.action) ? data.record : null };
+                }
+                if (response.status >= 400 && response.status < 500 && !(data && data.redis_persisted === false)) {
+                    // アプリの応答でなければ、途中の機器や公衆Wi-Fiが断っただけかもしれない
+                    const fromApp = data && data.status === 'error' && typeof data.message === 'string';
+                    const willPass = !fromApp || [408, 429].includes(response.status) || data.restriction_type === 'spot_busy';
+                    return { outcome: 'refused', message, willPass };
+                }
+                return { outcome: 'unsaved', message };
+            } catch (error) {
+                return { outcome: 'unsaved', message: String(error), noConnection: true };
+            } finally {
+                clearTimeout(timeout);
+            }
+        }
+
+        // 表示だけを更新する。ここから同期を始めないこと（失敗が続くと無限に送り直す）
         function updateConnectionStatus() {
             const statusDiv = document.getElementById('connectionStatus');
-            const iconSpan = document.getElementById('statusIcon');
-            const textSpan = document.getElementById('statusText');
+            const online = navigator.onLine;
+            const refused = _pendingRecords().filter(item => item.refused).length;
+            const waiting = _waitingRecords().length;
+            const notes = [];
+            if (waiting > 0) notes.push(`送信待ち${waiting}件`);
+            if (refused > 0) notes.push(`要確認${refused}件・ここをタップ`);
+            if (unstoredResults.size > 0) notes.push('端末に保存できないため送信を停止中');
 
-            if (navigator.onLine) {
-                statusDiv.style.background = '#d4edda';
-                statusDiv.style.color = '#155724';
-                iconSpan.textContent = '🌐';
-                textSpan.textContent = 'オンライン';
-
-                // オンライン復帰時に保留中データを同期
-                if (pendingSyncData.length > 0) {
-                    syncPendingData();
-                }
-            } else {
-                statusDiv.style.background = '#f8d7da';
-                statusDiv.style.color = '#721c24';
-                iconSpan.textContent = '📴';
-                textSpan.textContent = `オフライン (${pendingSyncData.length}件保存中)`;
-            }
+            const [background, color] = !online ? ['#f8d7da', '#721c24']
+                : notes.length > 0 ? ['#fff3cd', '#856404'] : ['#d4edda', '#155724'];
+            statusDiv.style.background = background;
+            statusDiv.style.color = color;
+            statusDiv.style.cursor = refused > 0 ? 'pointer' : '';
+            statusDiv.onclick = refused > 0 ? reviewRefusedRecords : null;
+            document.getElementById('statusIcon').textContent = online ? '🌐' : '📴';
+            document.getElementById('statusText').textContent =
+                (!online ? 'オフライン' : isSyncing ? '記録を送信中...' : 'オンライン')
+                + (notes.length > 0 ? `（${notes.join('、')}）` : '');
         }
 
+        function _describePendingRecord({ data, refused }) {
+            const spot = typeof hoshibaSpots === 'undefined' ? null : hoshibaSpots.find(s => s.name === data.name);
+            return `${spot ? `${spot.district} ${spot.buraku} ` : ''}${data.name}\n${data.date}　${data.result}\n理由: ${refused}`;
+        }
+
+        // サーバーに断られた記録は自動では送り直さない。消すかどうかは本人が決める
+        async function reviewRefusedRecords() {
+            for (const item of _pendingRecords().filter(entry => entry.refused)) {
+                if (confirm(`次の記録は、サーバーに保存されていません。\n\n${_describePendingRecord(item)}\n\n`
+                    + 'この端末から消しますか？\n（入力し直すときは「キャンセル」を押し、地図から同じ干場・同じ日付で記録してください）')) {
+                    await _settlePendingRecords([item.id]);
+                }
+            }
+            updateConnectionStatus();
+            _storageWarning().forEach(text => alert(text));
+        }
+
+        function _setSyncTimer(delay) {
+            clearTimeout(syncRetryTimer);
+            syncRetryTimer = setTimeout(() => {
+                syncRetryTimer = null;
+                syncPendingData();
+            }, delay);
+        }
+
+        // 失敗した時刻はタブの間で共有する。電波が切れたりつながったりを繰り返しても、間隔を守るため
+        function _rememberFailure() {
+            lastSyncFailure = Date.now();
+            try { localStorage.setItem(LAST_FAILURE_KEY, String(lastSyncFailure)); } catch (error) { /* このタブだけで守る */ }
+        }
+
+        function _waitBeforeSync() {
+            const last = Math.max(lastSyncFailure, Number(localStorage.getItem(LAST_FAILURE_KEY)) || 0);
+            const passed = Date.now() - last;
+            return passed >= 0 && passed < SYNC_MIN_INTERVAL_MS ? SYNC_MIN_INTERVAL_MS - passed : 0;
+        }
+
+        // 送信待ちを1件につき1回だけ送る。同じ端末では、同時に1つしか動かない
         async function syncPendingData() {
-            if (pendingSyncData.length === 0) return;
-
-            const textSpan = document.getElementById('statusText');
-            textSpan.textContent = `同期中... (${pendingSyncData.length}件)`;
-
-            let successCount = 0;
-            let failedData = [];
-
-            for (const dataItem of pendingSyncData) {
-                try {
-                    const response = await fetch(dataItem.endpoint, {
-                        method: dataItem.method || 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(dataItem.data)
-                    });
-
-                    if (response.ok) {
-                        successCount++;
-                        console.log(`同期成功: ${dataItem.endpoint}`);
-                    } else {
-                        failedData.push(dataItem);
-                        console.error(`同期失敗: ${dataItem.endpoint}`, response.status);
+            const hasWork = () => _waitingRecords().length > 0 || unstoredResults.size > 0;
+            // 書けていない結果があれば、接続がなくても書き直す
+            if (isSyncing || !hasWork() || (!navigator.onLine && unstoredResults.size === 0)) return;
+            isSyncing = true;
+            const tried = new Set();
+            const refused = [];
+            let sentCount = 0;
+            try {
+                await _withLock('rishiri-record-sync', async () => {
+                    if (!await _storeResults() || !navigator.onLine || _waitBeforeSync() > 0) return;
+                    let item;
+                    while ((item = _waitingRecords().find(entry => !tried.has(entry.id)))) {
+                        tried.add(item.id);
+                        updateConnectionStatus();
+                        const { outcome, message, willPass, noConnection, saved } = await postRecord(item.data, item.seen || null);
+                        let stored = true;
+                        if (outcome === 'saved') {
+                            sentCount++;
+                            stored = await _settlePendingRecords([item.id]);
+                            await _rememberSaved(item.data, item.order, saved);
+                        } else if (outcome === 'refused' && !willPass) {
+                            // 送っている間に新しい入力で置き換えられていれば、もう無い
+                            if (_pendingRecords().some(entry => entry.id === item.id)) {
+                                refused.push({ ...item, refused: message });
+                                stored = await _settlePendingRecords([item.id], message);
+                            }
+                        } else {
+                            console.error('記録を送信できませんでした。あとで送り直します:', message);
+                            _rememberFailure();
+                            if (noConnection) break;
+                        }
+                        if (!stored) break;
                     }
-                } catch (error) {
-                    failedData.push(dataItem);
-                    console.error(`同期エラー: ${dataItem.endpoint}`, error);
+                }, { skipIfBusy: true });
+            } finally {
+                isSyncing = false;
+                // 残っている間だけ、間隔を1・5・15・30分と延ばしながら送り直す
+                if (!hasWork()) {
+                    clearTimeout(syncRetryTimer);
+                    syncRetryTimer = null;
+                    syncRetryCount = 0;
+                } else if (tried.size > 0) {
+                    _setSyncTimer(SYNC_RETRY_MS[Math.min(syncRetryCount++, SYNC_RETRY_MS.length - 1)]);
+                } else {
+                    _setSyncTimer(_waitBeforeSync() || SYNC_MIN_INTERVAL_MS);
                 }
+                updateConnectionStatus();
             }
 
-            // 同期結果を保存
-            pendingSyncData = failedData;
-            localStorage.setItem('pendingSyncData', JSON.stringify(pendingSyncData));
-
-            // ユーザーに通知
-            if (successCount > 0) {
-                alert(`${successCount}件のデータを同期しました`);
+            const notices = _storageWarning();
+            if (sentCount > 0) notices.push(`✅ 仮保存していた記録${sentCount}件を送信しました。`);
+            if (refused.length > 0) {
+                notices.push(`⚠️ 次の記録は保存できませんでした。この端末に残してあります（画面上部の「要確認」をタップすると確認できます）。\n\n${refused.map(_describePendingRecord).join('\n\n')}`);
             }
-
-            if (failedData.length > 0) {
-                alert(`${failedData.length}件のデータ同期に失敗しました。後で再試行します。`);
-            }
-
-            updateConnectionStatus();
-        }
-
-        function addPendingSyncData(endpoint, data, method = 'POST') {
-            pendingSyncData.push({
-                endpoint: endpoint,
-                data: data,
-                method: method,
-                timestamp: new Date().toISOString()
-            });
-            localStorage.setItem('pendingSyncData', JSON.stringify(pendingSyncData));
-            updateConnectionStatus();
+            if (notices.length > 0) alert(notices.join('\n\n'));
         }
 
         // オンライン/オフラインイベント監視
         window.addEventListener('online', () => {
             console.log('オンラインに復帰しました');
             updateConnectionStatus();
+            syncPendingData();
+        });
+
+        // ほかのタブが送信待ちを変えたら、件数の表示を合わせる
+        window.addEventListener('storage', event => {
+            if (event.key === PENDING_KEY) updateConnectionStatus();
         });
 
         window.addEventListener('offline', () => {
@@ -4152,8 +4409,9 @@
 
             scheduleJMAWarningPolling(); // JMA警報バナー表示のため常時起動
 
-            // オフライン状態初期化
+            // 接続状態の表示と、前回までに送れなかった記録の送信
             updateConnectionStatus();
+            syncPendingData();
         });
 
         // フィードバック送信機能
@@ -4359,7 +4617,7 @@
 
         // 記録機能
         let currentRecordSpotIndex = null;
-        let recordState = { result: null, stopCause: null, didDry: null, isCorrection: false };
+        let recordState = { result: null, stopCause: null, didDry: null, isCorrection: false, seen: null };
 
         function showRecordForm(index) {
             currentRecordSpotIndex = index;
@@ -4386,7 +4644,7 @@
         }
 
         function _resetRecordForm() {
-            recordState = { result: null, stopCause: null, didDry: null, isCorrection: false };
+            recordState = { result: null, stopCause: null, didDry: null, isCorrection: false, seen: null };
             document.getElementById('existingRecordNotice').style.display = 'none';
             document.getElementById('existingRecordNotice').innerHTML = '';
             document.getElementById('recordStep1').style.display = 'block';
@@ -4479,8 +4737,10 @@
         async function checkExistingRecord(name, date) {
             if (!date) return;
             const notice = document.getElementById('existingRecordNotice');
-            // 応答を待つ間に干場や日付が変わったら、古い応答は表示しない
-            const isStale = () => currentRecordSpotIndex === null
+            // 応答を待つ間に干場や日付が変わるか、フォームを開き直したら、古い応答は使わない
+            const askedState = recordState;
+            const isStale = () => recordState !== askedState
+                || currentRecordSpotIndex === null
                 || hoshibaSpots[currentRecordSpotIndex].name !== name
                 || document.getElementById('recordDate').value !== date;
             try {
@@ -4491,6 +4751,8 @@
                 if (!response.ok || typeof data.exists !== 'boolean') {
                     throw new Error(`HTTP ${response.status}`);
                 }
+                // この記録を見たうえでの入力だと、あとからサーバーに伝えるため
+                recordState.seen = data.exists ? data.record : null;
 
                 if (data.exists) {
                     const r = data.record;
@@ -4522,7 +4784,7 @@
                 notice.innerHTML = `
                     <div class="existing-record" role="alert" style="background:#fff3cd;border:1px solid #ffc107;padding:10px;border-radius:5px;margin-top:8px;">
                         <strong>⚠️ この日の記録がすでにあるか、確認できませんでした</strong><br>
-                        <small>記録がある場合、このまま保存すると上書きされます。</small>
+                        <small>記録がある場合、このまま保存すると上書きされます（仮保存になったときは上書きせず、「要確認」と表示します）。</small>
                         <button onclick="_recheckExistingRecord()" style="display:block;width:100%;margin-top:8px;padding:6px;background:#6c757d;color:white;border:none;border-radius:4px;cursor:pointer;">もう一度確認する</button>
                     </div>`;
             }
@@ -4553,39 +4815,62 @@
                 ? (document.getElementById('recordCorrectionReasonSelect').value || null)
                 : null;
 
-            try {
-                const response = await fetch('/record', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        name: spot.name,
-                        date,
-                        result,
-                        stop_cause: stopCause,
-                        did_dry: didDry,
-                        collection_time: collectionTime,
-                        correction_reason: correctionReason
-                    })
-                });
-                const data = await response.json();
-                if (data.redis_persisted === false) {
-                    // サーバーの次の再起動で消えるため、成功とは表示しない。入力は残す
-                    alert('⚠️ 記録を確実に保存できませんでした。このままだと消える可能性があります。\n\n少し時間をおいて、もう一度保存してください。');
-                } else if (data.status === 'success') {
-                    alert('✅ ' + data.message);
-                    closeRecordForm();
-                } else {
-                    alert(`エラー: ${data.message}`);
+            const record = {
+                name: spot.name,
+                date,
+                result,
+                stop_cause: stopCause,
+                did_dry: didDry,
+                collection_time: collectionTime,
+                correction_reason: correctionReason
+            };
+            const submittedState = recordState;
+            const submitButton = document.getElementById('recordSubmitBtn');
+            submitButton.disabled = true;  // 応答を待つ間の二重送信を防ぐ
+            const entry = await _startEntry(record);
+            const { outcome, message, noConnection, saved } = await postRecord(record);
+            submitButton.disabled = false;
+            // 応答を待つ間に別の記録を開いていたら、その入力を閉じない
+            const closeSubmittedForm = () => { if (recordState === submittedState) closeRecordForm(); };
+
+            if (outcome === 'saved') {
+                // 応答を待つ間に増えた送信待ち（別のタブなど）は消さない
+                await _settlePendingRecords(entry.waitingIds);
+                await _rememberSaved(record, entry.order, saved);
+                updateConnectionStatus();
+                alert(['✅ ' + message, ..._storageWarning()].join('\n\n'));
+                closeSubmittedForm();
+            } else if (outcome === 'refused') {
+                alert(`エラー: ${message}`);
+            } else {
+                if (!noConnection) _rememberFailure();
+                let { kept, other } = await addPendingSyncData(record, entry, submittedState.seen);
+                while (kept === 'unclear') {
+                    const describe = data => [data.result, data.stop_cause, data.did_dry, data.collection_time].filter(Boolean).join('・');
+                    if (!confirm('この記録は送信できませんでした。同じ干場・同じ日付の別の記録が送信待ちにあり、どちらがあとの入力か分かりません。\n\n'
+                        + `今回の入力: ${describe(record)}\n送信待ち: ${describe(other.data)}\n\n`
+                        + '今回の入力を残しますか？\n（OK: 送信待ちを今回の入力に置き換える／キャンセル: 送信待ちを残し、入力画面に戻る）')) return;
+                    entry.waitingIds.push(other.id);
+                    ({ kept, other } = await addPendingSyncData(record, entry, submittedState.seen));
                 }
-            } catch (error) {
-                alert(`エラーが発生しました: ${error.message}`);
+                if (kept === 'failed') {
+                    alert('⚠️ 記録を保存できませんでした。この端末への仮保存もできませんでした。\n\n'
+                        + '入力は残してあります。電波のよい場所で、もう一度保存してください。');
+                    return;
+                }
+                alert(kept === 'newer'
+                    ? '⚠️ この記録は送信できませんでした。同じ干場・同じ日付で、あとから入力した記録が送信待ちにあるため、そちらを送信します。'
+                    : '📥 仮保存しました（サーバーへの保存は、まだ確認できていません）。\n\n'
+                        + `オンラインに戻ったら自動で送信します（送信待ち${_waitingRecords().length}件）。\n`
+                        + 'このアプリを開いているときに送信されます。');
+                closeSubmittedForm();
             }
         }
 
         function closeRecordForm() {
             document.getElementById('recordFormContainer').style.display = 'none';
             currentRecordSpotIndex = null;
-            recordState = { result: null, stopCause: null, didDry: null, isCorrection: false };
+            recordState = { result: null, stopCause: null, didDry: null, isCorrection: false, seen: null };
         }
 
         // ============================================================
