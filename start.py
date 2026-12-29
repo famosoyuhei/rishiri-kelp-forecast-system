@@ -9257,7 +9257,8 @@ def _parse_hrpns_pixel(png_bytes: bytes | None, px: int, py: int) -> float | Non
     として精度検証に使われるため、失敗を0.0にしないこと。
 
     JMAタイル仕様:
-    - ファイルサイズ <= 500 bytes: 全透明(降水なし) → 0.0
+    - ファイルサイズでは降水の有無を判断できない。弱い雨のあるタイルも500バイト以下になる
+      （2026-12-28の実タイル: 487バイトに36地点分の0.1-1mm/h）
     - 4-bit indexed PNG (color_type=3, bit_depth=4): PLTEパレットでデコード
     - 8-bit RGBA PNG (color_type=6): alpha=0 → 0.0、alpha>0 → 軽雨
 
@@ -9269,8 +9270,6 @@ def _parse_hrpns_pixel(png_bytes: bytes | None, px: int, py: int) -> float | Non
 
     if not png_bytes or not png_bytes.startswith(b'\x89PNG\r\n\x1a\n'):
         return None  # 取得失敗、またはPNGではない応答
-    if len(png_bytes) <= 500:
-        return 0.0   # blank tile = no rain
 
     pos  = 8         # PNG シグネチャをスキップ
     idat = b''
@@ -9316,7 +9315,7 @@ def _parse_hrpns_pixel(png_bytes: bytes | None, px: int, py: int) -> float | Non
             return _HRPNS_PRECIP_MID[idx] if idx < len(_HRPNS_PRECIP_MID) else None
 
         elif ct == 6:
-            # 8-bit RGBA — 空タイル(全透明)はすでに上のサイズチェックで捕捉済み
+            # 8-bit RGBA — 全透明の空タイルもこの形式で届く
             base = py * (1 + w * 4) + 1 + px * 4
             if raw[py * (1 + w * 4)] != 0:
                 return None
