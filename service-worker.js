@@ -40,44 +40,88 @@ const OPTIONAL_RESOURCES = [
 // redirects them to /kelp_drying_map.
 const MAP_PATHS = ['/', '/map', '/drying-map', '/mobile', '/kelp_drying_map'];
 
-// Save one file. Throws unless the server returned it successfully.
-async function precache(cache, url) {
-    // CORS mode, because the status of a no-cors response from another site
-    // cannot be read. 'reload' skips the HTTP cache for our own files.
-    const ownFile = url.startsWith('/');
-    const response = await fetch(url, { cache: ownFile ? 'reload' : 'default' });
+// What a required file must look like before it is saved. A server can answer
+// "200 OK" with a maintenance page, and saving that would replace a working copy
+// or leave the map without spots. Own files are listed by path. Every required
+// file needs an entry (check_consistency.py checks this).
+const FILE_CHECKS = {
+    '/': { type: 'html', has: [/id="map"/, /all_spots_array\.js/, /<\/html>\s*$/] },
+    '/offline.html': { type: 'html', has: [/id="connection-status"/, /<\/html>\s*$/] },
+    '/all_spots_array.js': { type: 'javascript', has: [/\bhoshibaSpots\s*=\s*\[/, /"H_\d{4}_\d{4}/, /\];\s*$/] },
+    'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css': { type: 'css', has: [/\.leaflet-container/] },
+    'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js': { type: 'javascript', has: [/leaflet-container/] }
+};
+
+// Returns why this response must not be saved, or null if it is fine.
+async function findProblem(url, response, isPage) {
     if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
+        return `HTTP ${response.status}`;
+    }
+    const { origin, pathname, href } = new URL(url, BASE_URL);
+    const check = FILE_CHECKS[origin === BASE_URL ? pathname : href];
+    const type = (response.headers.get('content-type') || '').toLowerCase();
+    if (!check) {
+        return !isPage && type.includes('html') ? 'a web page came back instead of the file' : null;
+    }
+    if (!type.includes(check.type)) {
+        return `unexpected type "${type}"`;
+    }
+    const text = await response.clone().text();
+    const missing = check.has.find(pattern => !pattern.test(text));
+    return missing ? `unexpected content, ${missing} not found` : null;
+}
+
+// Save one file. Throws if the response is not the file it should be. Everything
+// that is saved goes through here, at install and during ordinary visits.
+async function save(url, response, isPage = false) {
+    const problem = await findProblem(url, response, isPage);
+    if (problem) {
+        throw new Error(problem);
     }
     // A response that went through a redirect cannot answer a page load, so
     // store a plain copy of it.
-    const saved = response.redirected
+    const copy = response.redirected
         ? new Response(await response.blob(), { status: response.status, headers: response.headers })
         : response;
-    await cache.put(url, saved);
+    const cache = await caches.open(STATIC_CACHE_NAME);
+    await cache.put(url, copy);
+}
+
+// Save a copy of a response that is also being shown. If it cannot be saved,
+// the copy from before stays.
+function saveInBackground(event, url, response, isPage) {
+    event.waitUntil(save(url, response, isPage).catch(error => {
+        console.warn('Service Worker: Not saved', url, error);
+    }));
+}
+
+async function precache(url) {
+    // CORS mode, because the status of a no-cors response from another site
+    // cannot be read. 'reload' skips the HTTP cache for our own files.
+    const ownFile = url.startsWith('/');
+    await save(url, await fetch(url, { cache: ownFile ? 'reload' : 'default' }));
 }
 
 // Waits before trying a file again: one dropped request on a weak signal should
 // not cost the whole install.
 const RETRY_DELAYS_MS = [1000, 3000];
 
-async function precacheWithRetry(cache, url) {
+async function precacheWithRetry(url) {
     for (const delay of RETRY_DELAYS_MS) {
         try {
-            return await precache(cache, url);
+            return await precache(url);
         } catch (error) {
             console.log('Service Worker: Trying again', url, error);
             await new Promise(resolve => setTimeout(resolve, delay));
         }
     }
-    return precache(cache, url);
+    return precache(url);
 }
 
 // Save every file on its own, so that one failure does not lose the others.
 async function precacheAll() {
-    const cache = await caches.open(STATIC_CACHE_NAME);
     const urls = [...REQUIRED_RESOURCES, ...OPTIONAL_RESOURCES];
-    const results = await Promise.allSettled(urls.map(url => precacheWithRetry(cache, url)));
+    const results = await Promise.allSettled(urls.map(url => precacheWithRetry(url)));
 
     const failed = urls.filter((url, i) => results[i].status === 'rejected');
     results.forEach((result, i) => {
@@ -135,12 +179,17 @@ self.addEventListener('fetch', event => {
     const { request } = event;
     const url = new URL(request.url);
     
+    // Handle page loads
+    if (request.destination === 'document') {
+        event.respondWith(handlePageRequest(event));
+        return;
+    }
+
     // Handle static resources
-    if (request.destination === 'document' || 
-        request.destination === 'script' || 
+    if (request.destination === 'script' || 
         request.destination === 'style' ||
         request.destination === 'image') {
-        event.respondWith(handleStaticRequest(request));
+        event.respondWith(handleStaticRequest(event));
         return;
     }
     
@@ -159,66 +208,53 @@ self.addEventListener('fetch', event => {
     );
 });
 
-// Handle static resource requests
-async function handleStaticRequest(request) {
-    if (request.destination === 'document') {
-        try {
-            const response = await fetch(request, { cache: 'no-store' });
-            if (response.ok) {
-                const cache = await caches.open(STATIC_CACHE_NAME);
-                cache.put(request, response.clone());
-            }
-            return response;
-        } catch (error) {
-            console.log('Service Worker: Failed to fetch document, trying cache', request.url);
-            const cachedResponse = await caches.match(request);
-            if (cachedResponse) {
-                return cachedResponse;
-            }
-            // e.g. /?spot=... or /map, which are all the same page
-            if (MAP_PATHS.includes(new URL(request.url).pathname)) {
-                const mapResponse = await caches.match('/');
-                if (mapResponse) {
-                    return mapResponse;
-                }
-            }
-            const offlineResponse = await caches.match('/offline.html');
-            if (offlineResponse) {
-                return offlineResponse;
-            }
-            throw error;
+// Handle page loads: network first, saved copy as fallback
+async function handlePageRequest(event) {
+    const { request } = event;
+    const { origin, pathname } = new URL(request.url);
+    // /map, /?spot=... and so on are all the same page, so one copy serves them.
+    const isMap = origin === BASE_URL && MAP_PATHS.includes(pathname);
+
+    let response;
+    try {
+        response = await fetch(request, { cache: 'no-store' });
+    } catch (error) {
+        console.log('Service Worker: Failed to fetch document, trying cache', request.url);
+        const saved = await caches.match(isMap ? '/' : request) || await caches.match('/offline.html');
+        if (saved) {
+            return saved;
         }
+        throw error;
     }
 
-    // Try cache first for static resources
+    if (isMap && response.status >= 500) {
+        const savedMap = await caches.match('/');
+        if (savedMap) {
+            console.warn('Service Worker: Server error, showing the saved map', response.status);
+            return savedMap;
+        }
+    }
+    if (response.ok) {
+        saveInBackground(event, isMap ? '/' : request.url, response.clone(), true);
+    }
+    return response;
+}
+
+// Handle scripts, styles and images: saved copy first
+async function handleStaticRequest(event) {
+    const { request } = event;
     const cachedResponse = await caches.match(request);
     if (cachedResponse) {
         return cachedResponse;
     }
-    
     try {
-        // Try network
         const response = await fetch(request);
-        
         if (response.ok) {
-            // Cache successful responses
-            const cache = await caches.open(STATIC_CACHE_NAME);
-            cache.put(request, response.clone());
+            saveInBackground(event, request.url, response.clone(), false);
         }
-        
         return response;
-        
     } catch (error) {
         console.log('Service Worker: Failed to fetch static resource', request.url);
-        
-        // Return offline page for document requests
-        if (request.destination === 'document') {
-            const offlineResponse = await caches.match('/offline.html');
-            if (offlineResponse) {
-                return offlineResponse;
-            }
-        }
-        
         throw error;
     }
 }

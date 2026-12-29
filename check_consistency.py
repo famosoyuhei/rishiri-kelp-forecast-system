@@ -14,9 +14,12 @@ Exit code:
 import io, sys
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 
+import ast
 import re
 import sys
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 ROOT = Path(__file__).parent
 ERRORS   = []
@@ -200,35 +203,162 @@ def check_required_static_files():
 # ============================================================
 # ルール2: オフライン用に保存するファイルの一覧
 # ============================================================
-def check_offline_files():
-    """service-worker.js の保存リストが実在し、地図画面が読み込むファイルを漏れなく含むか確認する"""
-    sw = (ROOT / "service-worker.js").read_text(encoding="utf-8")
-    html = (ROOT / "kelp_drying_map.html").read_text(encoding="utf-8")
+class OfflineListError(Exception):
+    """保存リストや配信設定を正しく読み取れなかった"""
 
-    saved = set()
-    for name in ("REQUIRED_RESOURCES", "OPTIONAL_RESOURCES"):
-        m = re.search(rf"const {name} = \[(.*?)\];", sw, re.S)
+
+# 文字列（' " `）、コメント、カンマだけを受け付ける。それ以外が混ざっていれば読み取り失敗にする
+_JS_LIST_TOKEN = re.compile(
+    r"""\s+|//[^\n]*|/\*.*?\*/|(?P<comma>,)|(?P<q>['"`])(?P<url>(?:(?!(?P=q))[^\\\n$])+)(?P=q)""", re.S)
+
+
+def _read_js_list(source, name):
+    """`const NAME = [ ... ];` の文字列を返す。読み取れない書き方が1つでもあれば例外"""
+    starts = list(re.finditer(rf"^(?:const|let|var)\s+{name}\s*=\s*\[", source, re.M))
+    if len(starts) != 1:
+        raise OfflineListError(f"service-worker.js: {name} の定義が1つに決まらない（{len(starts)}件）")
+    urls, pos, need_comma = [], starts[0].end(), False
+    while source[pos:pos + 1] != "]":
+        token = _JS_LIST_TOKEN.match(source, pos)
+        if not token or (token["url"] and need_comma) or (token["comma"] and not need_comma):
+            line = source.count("\n", 0, pos) + 1
+            raise OfflineListError(f"service-worker.js:{line}: {name} を読み取れない（文字列だけを並べる）")
+        if token["url"]:
+            urls.append(token["url"])
+            need_comma = True
+        elif token["comma"]:
+            need_comma = False
+        pos = token.end()
+    if not re.match(r"\]\s*;", source[pos:]):
+        raise OfflineListError(f"service-worker.js: {name} の終わりを読み取れない")
+    if not urls:
+        raise OfflineListError(f"service-worker.js: {name} が空")
+    return urls
+
+
+def _render_serves(start_py):
+    """Render（start.py）がそのパスでファイルを返すかを判定する関数を返す"""
+    exact, folders = {}, {}
+    for node in ast.parse(start_py).body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for deco in node.decorator_list:
+            if not (isinstance(deco, ast.Call) and ast.unparse(deco.func) == "app.route"):
+                continue
+            methods = [ast.literal_eval(k.value) for k in deco.keywords if k.arg == "methods"]
+            if methods and "GET" not in methods[0]:
+                continue
+            rule = ast.literal_eval(deco.args[0])
+            calls = {ast.unparse(c.func): c for c in ast.walk(node) if isinstance(c, ast.Call)}
+            # os.path.join(BASE_DIR, 'a', 'b') の文字列部分が、返すファイル
+            for call, found in (("send_file", exact), ("send_from_directory", folders)):
+                if call in calls:
+                    parts = [c.value for c in ast.walk(calls[call].args[0]) if isinstance(c, ast.Constant)]
+                    found[rule.split("<")[0]] = "/".join(parts)
+            if rule not in exact and "drying_map" in calls:
+                exact[rule] = "kelp_drying_map.html"
+    if "/" not in exact:
+        raise OfflineListError("start.py: 配信するファイルのルートを読み取れない")
+
+    def serves(path):
+        if path in exact:
+            return (ROOT / exact[path]).is_file()
+        # Flaskは static/ を /static/ で配信する
+        for prefix, folder in {**folders, "/static/": "static"}.items():
+            if path.startswith(prefix) and (ROOT / folder / path[len(prefix):]).is_file():
+                return True
+        return False
+    return serves
+
+
+def _pages_serves(build_script, redirects):
+    """Cloudflare Pages（public/ と _redirects）がそのパスでファイルを返すかを判定する関数を返す"""
+    files = set()
+    for name in ("TOP_LEVEL_FILES", "ICON_FILES"):
+        m = re.search(rf"^{name}=\(\n(.*?)^\)", build_script, re.S | re.M)
         if not m:
-            error(f"service-worker.js: {name} が見つかりません")
-            return
-        saved |= set(re.findall(r"'([^']+)'", m.group(1)))
+            raise OfflineListError(f"build_pages_public.sh: {name} を読み取れない")
+        files |= {"/" + f for f in m.group(1).split()}
+    rewrites = {}
+    for line in redirects.splitlines():
+        parts = line.split("#")[0].split()
+        if parts:
+            if len(parts) != 3 or "*" in line or ":" in line:
+                raise OfflineListError(f"_redirects を読み取れない行: {line}")
+            rewrites[parts[0]] = parts[1]
 
-    problems = 0
-    for url in sorted(saved):
-        if url.startswith("/") and url != "/" and not (ROOT / url.split("?")[0].lstrip("/")).is_file():
-            error(f"オフライン用の保存リストに、存在しないファイルがある: {url}")
-            problems += 1
+    def serves(path, seen=()):
+        if path in seen:
+            return False  # 転送が一周する（/dashboard と /dashboard.html）
+        seen = (*seen, path)
+        if path in rewrites:
+            return serves(rewrites[path], seen)
+        # Pagesは /x.html を /x へ転送し、/x で x.html を返す
+        if path.endswith(".html") and path in files:
+            return serves(path[:-len(".html")], seen)
+        return any(f in files and (ROOT / f.lstrip("/")).is_file() for f in (path, path + ".html"))
+    return serves
+
+
+class _PageFiles(HTMLParser):
+    """画面が読み込む <script src> と <link rel="stylesheet" href>"""
+    def __init__(self):
+        super().__init__()
+        self.urls = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "script" and attrs.get("src"):
+            self.urls.append(attrs["src"])
+        if tag == "link" and "stylesheet" in (attrs.get("rel") or "").lower().split() and attrs.get("href"):
+            self.urls.append(attrs["href"])
+
+
+def check_offline_files():
+    """service-worker.js の保存リストが両方の配信先で取得でき、地図画面が読み込むファイルを漏れなく含むか確認する"""
+    def read(path):
+        return (ROOT / path).read_text(encoding="utf-8")
+
+    sw = read("service-worker.js")
+    try:
+        required = _read_js_list(sw, "REQUIRED_RESOURCES")
+        saved = required + _read_js_list(sw, "OPTIONAL_RESOURCES")
+        hosts = {
+            "Render": _render_serves(read("start.py")),
+            "Pages": _pages_serves(read("scripts/build_pages_public.sh"), read("cloudflare/_redirects")),
+        }
+        checks = re.search(r"^const FILE_CHECKS = \{\n(.*?)^\};", sw, re.S | re.M)
+        checked = set(re.findall(r"""^\s*['"]([^'"]+)['"]:\s*\{""", checks.group(1), re.M)) if checks else set()
+        if not checked:
+            raise OfflineListError("service-worker.js: FILE_CHECKS を読み取れない")
+    except (OfflineListError, OSError, SyntaxError, ValueError) as e:
+        error(f"オフライン用の保存リストを検査できない: {e}")
+        return
+
+    before = len(ERRORS)
+    for url in saved:
+        if url.startswith("https://"):
+            continue
+        if not url.startswith("/") or url.startswith("//"):
+            error(f"オフライン用の保存リストは「/」か「https://」で始まるURLで書く: {url}")
+        path = urlsplit(urljoin("https://site/", url)).path
+        for host, serves in hosts.items():
+            if not serves(path):
+                error(f"オフライン用の保存リストに、{host}で配信されないURLがある: {url}")
+    for url in required:
+        if (url if url.startswith("https://") else url.split("?")[0]) not in checked:
+            error(f"必須ファイルの内容検査が FILE_CHECKS にない: {url}")
 
     # URLは ?v= まで一致しないと、オフラインで使われない
-    used = re.findall(r'<script[^>]*\ssrc="([^"]+)"', html)
-    used += re.findall(r'<link rel="stylesheet" href="([^"]+)"', html)
-    for url in used:
-        full = url if url.startswith(("/", "https://")) else "/" + url
-        if full not in saved:
+    page = _PageFiles()
+    page.feed(read("kelp_drying_map.html"))
+    if not page.urls:
+        error("kelp_drying_map.html が読み込むファイルを読み取れない")
+    for url in page.urls:
+        if urljoin("https://site/", url).replace("https://site", "", 1) not in saved:
             error(f"kelp_drying_map.html が読み込むのに、オフライン用の保存リストにない: {url}")
-            problems += 1
-    if not problems:
-        ok(f"オフライン用の保存リスト: {len(saved)}件（地図画面が読み込む{len(used)}件を含む）")
+    if len(ERRORS) == before:
+        ok(f"オフライン用の保存リスト: {len(saved)}件がRenderとPagesの両方で配信される（地図画面が読み込む{len(page.urls)}件を含む）")
 
 
 # ============================================================

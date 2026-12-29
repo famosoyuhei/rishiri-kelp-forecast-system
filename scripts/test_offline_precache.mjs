@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 import http from 'node:http';
 import net from 'node:net';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -40,8 +41,8 @@ const PAGES = {
 };
 
 // One browser with its own site and its own connection.
-async function open(t, site = RENDER) {
-  const env = { online: true, broken: new Set(), failOnce: new Set(), dir: root, logs: [], sockets: new Set() };
+async function open(t, site = RENDER, { fakeCdn = false } = {}) {
+  const env = { online: true, maintenance: new Set(), status: {}, broken: new Set(), failOnce: new Set(), dir: root, logs: [], sockets: new Set() };
   const server = http.createServer((req, res) => {
     const { pathname } = new URL(req.url, 'http://x');
     if (site.redirects[pathname]) {
@@ -52,16 +53,28 @@ async function open(t, site = RENDER) {
       res.writeHead(200, { 'content-type': 'text/html' });
       return res.end('<title>blank</title>');
     }
+    // An error, or a page that says "200 OK" but is not the file.
+    if (env.status[pathname] || env.maintenance.has(pathname)) {
+      res.writeHead(env.status[pathname] ?? 200, { 'content-type': 'text/html; charset=utf-8', 'access-control-allow-origin': '*' });
+      return res.end('<!DOCTYPE html><html><body><h1>Maintenance</h1></body></html>');
+    }
+    if (fakeCdn && pathname.startsWith('/leaflet@')) {
+      res.writeHead(200, { 'content-type': pathname.endsWith('.css') ? 'text/css' : 'text/javascript', 'access-control-allow-origin': '*' });
+      return res.end('.leaflet-container{}');
+    }
     const name = site.files[pathname] ?? (STATIC.includes(pathname) ? pathname.slice(1) : null);
     if (!name || env.broken.has(pathname) || env.failOnce.delete(pathname)) {
       res.writeHead(404, { 'content-type': 'text/html' });
       return res.end('<h1>Not Found</h1>');
     }
     res.writeHead(200, { 'content-type': TYPES[path.extname(name)], 'cache-control': 'no-cache' });
-    res.end(fs.readFileSync(path.join(env.dir, name)));
+    const body = fs.readFileSync(path.join(env.dir, name));
+    // The real CDN cannot be made to misbehave, so put another site in its place.
+    res.end(fakeCdn && name === 'service-worker.js' ? body.toString().replaceAll('https://unpkg.com', env.cdn) : body);
   });
   await new Promise(done => server.listen(0, '127.0.0.1', done));
   env.url = `http://localhost:${server.address().port}`;
+  env.cdn = `http://127.0.0.1:${server.address().port}`;
 
   const track = socket => {
     env.sockets.add(socket);
@@ -69,7 +82,7 @@ async function open(t, site = RENDER) {
     socket.on('close', () => env.sockets.delete(socket));
   };
   const proxy = http.createServer((req, res) => {
-    if (!env.online || !req.url.startsWith(env.url)) return req.socket.destroy();
+    if (!env.online || ![env.url, env.cdn].some(site => req.url.startsWith(site))) return req.socket.destroy();
     const url = new URL(req.url);
     req.pipe(http.request({ port: url.port, host: '127.0.0.1', method: req.method, path: url.pathname + url.search, headers: req.headers },
       r => { res.writeHead(r.statusCode, r.headers); r.pipe(res); }).on('error', () => req.socket.destroy()));
@@ -143,6 +156,16 @@ async function open(t, site = RENDER) {
   return env;
 }
 
+// The offline page, after its first check has finished.
+async function openOfflinePage(t) {
+  const env = await open(t);
+  await env.install();
+  await env.goOffline();
+  await env.look('/dashboard');
+  await env.page.waitForSelector('.status-offline', { timeout: 8000 });
+  return env;
+}
+
 const REQUIRED = 5;
 const ALL = 11;
 const cases = {
@@ -194,6 +217,69 @@ const cases = {
       eq((await env.saved()).length, ALL);
     }
   },
+  'a maintenance page is not saved as a required file, and the next visit repairs it': async (t, eq) => {
+    const env = await open(t);
+    for (const file of ['/', '/offline.html', '/all_spots_array.js']) {
+      env.maintenance.add(file);
+      eq(`${file}: ${await env.install()}`, `${file}: redundant`);
+      env.maintenance.clear();
+    }
+    eq(await env.install(), 'activated');
+    eq((await env.saved()).length, ALL);
+    await env.goOffline();
+    eq(await env.look('/'), 'map with spots');
+  },
+  'a maintenance page is not saved as Leaflet': async (t, eq) => {
+    for (const file of ['leaflet.css', 'leaflet.js', null]) {
+      const env = await open(t, RENDER, { fakeCdn: true });
+      if (file) env.maintenance.add(`/leaflet@1.9.4/dist/${file}`);
+      eq(`${file}: ${await env.install()}`, `${file}: ${file ? 'redundant' : 'activated'}`);
+    }
+  },
+  'a maintenance page during a visit does not replace the saved map': async (t, eq) => {
+    const env = await open(t);
+    await env.install();
+    env.maintenance.add('/');
+    for (const address of ['/', '/?spot=H_1631_1434']) eq(await env.look(address), 'other page');
+    await env.goOffline();
+    for (const address of ['/', '/?spot=H_1631_1434']) eq(await env.look(address), 'map with spots');
+  },
+  'a maintenance page during a visit is not saved as the list of spots': async (t, eq) => {
+    const env = await open(t);
+    await env.install();
+    await env.page.evaluate(async () => {
+      for (const name of await caches.keys()) await (await caches.open(name)).delete('/all_spots_array.js?v=20251010');
+    });
+    env.maintenance.add('/all_spots_array.js');
+    await env.look('/');
+    env.maintenance.clear();
+    eq(await env.look('/'), 'map with spots');
+    await env.goOffline();
+    eq(await env.look('/'), 'map with spots');
+  },
+  'a map saved during a visit replaces the older copy': async (t, eq) => {
+    const env = await open(t);
+    await env.install();
+    env.dir = fs.mkdtempSync(path.join(os.tmpdir(), 'offline-'));
+    t.cleanup.push(async () => fs.rmSync(env.dir, { recursive: true }));
+    fs.writeFileSync(path.join(env.dir, MAP), fs.readFileSync(path.join(root, MAP), 'utf8').replace(/<title>.*?<\/title>/, '<title>newer</title>'));
+    for (const name of ['service-worker.js', 'all_spots_array.js']) fs.copyFileSync(path.join(root, name), path.join(env.dir, name));
+    env.status['/service-worker.js'] = 503; // keep the worker that is installed
+    await env.look('/?spot=H_1631_1434');
+    await env.goOffline();
+    eq(await env.look('/'), 'map with spots');
+    eq(await env.page.title(), 'newer');
+  },
+  'a server error on the map shows the saved map': async (t, eq) => {
+    const env = await open(t);
+    await env.install();
+    for (const status of [500, 503]) {
+      for (const address of ['/', '/map', '/?spot=H_1631_1434']) {
+        env.status[address.split('?')[0]] = status;
+        eq(`${status} ${address}: ${await env.look(address)}`, `${status} ${address}: map with spots`);
+      }
+    }
+  },
   'it also works behind the redirects of Cloudflare Pages': async (t, eq) => {
     const env = await open(t, PAGES);
     eq(await env.install(), 'activated');
@@ -213,12 +299,54 @@ const cases = {
     await env.page.evaluate(() => checkConnection()); // the page does this by itself every 30 seconds
     await env.page.waitForSelector('#map', { timeout: 8000 });
   },
+  'the offline page waits until the map itself is available': async (t, eq) => {
+    const env = await openOfflinePage(t);
+    env.goOnline();
+    for (const problem of ['error', 'maintenance']) {
+      if (problem === 'error') env.status['/'] = 503;
+      else { delete env.status['/']; env.maintenance.add('/'); }
+      await env.page.evaluate(() => checkConnection());
+      await env.page.waitForTimeout(3000);
+      eq(`${problem}: ${await env.page.evaluate(() => !!document.querySelector('.offline-container'))}`, `${problem}: true`);
+      eq((await env.page.textContent('#connection-status')).includes('サーバーが一時的に'), true);
+    }
+    env.maintenance.clear();
+    await env.page.evaluate(() => checkConnection());
+    await env.page.waitForSelector('#map', { timeout: 8000 });
+  },
+  'the offline page stays if the connection drops again before it moves on': async (t, eq) => {
+    const env = await openOfflinePage(t);
+    env.goOnline();
+    await env.page.evaluate(() => checkConnection());
+    await env.page.waitForSelector('.status-online', { timeout: 8000 });
+    await env.goOffline();
+    await env.page.evaluate(() => window.dispatchEvent(new Event('offline')));
+    await env.page.waitForTimeout(3000);
+    eq(await env.page.evaluate(() => !!document.querySelector('.offline-container')), true);
+    eq((await env.page.textContent('#connection-status')).includes('オフライン'), true);
+    env.goOnline();
+    await env.page.evaluate(() => checkConnection());
+    await env.page.waitForSelector('#map', { timeout: 8000 });
+  },
+  'the offline page runs one check at a time': async (t, eq) => {
+    const env = await openOfflinePage(t);
+    env.goOnline();
+    eq(await env.page.evaluate(async () => {
+      let requests = 0;
+      const original = window.fetch;
+      window.fetch = (...args) => { requests += 1; return original(...args); };
+      for (let i = 0; i < 3; i++) checkConnection();
+      while (!document.querySelector('.status-online')) await new Promise(r => setTimeout(r, 20));
+      checkConnection();
+      return requests;
+    }), 1);
+  },
 };
 
 let failed = 0;
 const only = process.env.ONLY;
 const names = Object.keys(cases).filter(n => !only || n.includes(only));
-for (const name of names) {
+async function run(name) {
   const t = { cleanup: [] };
   try {
     await cases[name](t, (got, want) => {
@@ -232,5 +360,10 @@ for (const name of names) {
     for (const close of t.cleanup) await close();
   }
 }
+// Every case has its own browser and servers, so a few can run side by side.
+const queue = [...names];
+await Promise.all(Array.from({ length: 4 }, async () => {
+  while (queue.length) await run(queue.shift());
+}));
 console.log(`\n${names.length - failed} passed, ${failed} failed (required files: ${REQUIRED}, all: ${ALL})`);
 process.exit(failed ? 1 : 0);

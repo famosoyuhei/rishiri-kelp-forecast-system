@@ -206,11 +206,8 @@
         </div>
 
         <div class="action-buttons">
-            <a href="/" class="btn btn-primary" onclick="checkConnection()">
+            <a href="/" class="btn btn-primary">
                 🔄 接続を再試行
-            </a>
-            <a href="/dashboard.html" class="btn">
-                📊 ダッシュボード
             </a>
             <a href="javascript:history.back()" class="btn">
                 ← 戻る
@@ -220,47 +217,75 @@
 
     <script>
         let connectionCheckInterval;
-        
-        // Connection status check
-        function checkConnection() {
+        let currentCheck = null;   // the check that is running, if any
+        let redirectTimer = null;  // set once the map is about to be opened
+
+        function showStatus(online, message) {
             const statusElement = document.getElementById('connection-status');
-            const cachedInfoElement = document.getElementById('cached-info');
-            
-            statusElement.innerHTML = '<div class="spinner"></div>接続を確認中...';
-            
-            // Check online status
-            if (navigator.onLine) {
-                // Ask the server for a small file. It must be one that Render and
-                // Cloudflare Pages both serve and that is never saved for offline use.
-                fetch('/service-worker.js', {
-                    method: 'HEAD',
-                    cache: 'no-store'
-                }).then(response => {
-                    if (response.ok) {
-                        statusElement.className = 'connection-status status-online';
-                        statusElement.innerHTML = '✅ インターネット接続が復旧しました！';
-                        
-                        setTimeout(() => {
-                            window.location.href = '/';
-                        }, 2000);
-                    } else {
-                        throw new Error('Server not responding');
-                    }
-                }).catch(error => {
-                    showOfflineStatus();
-                });
-            } else {
-                showOfflineStatus();
-            }
-            
-            // Check cached data status
-            checkCachedData();
+            statusElement.className = 'connection-status ' + (online ? 'status-online' : 'status-offline');
+            statusElement.textContent = message;
         }
-        
+
+        // Asks the server for the map itself: other files can be fine while the map
+        // is not. The query keeps the service worker from answering with its saved
+        // copy, which it would do for a plain '/' when there is no connection.
+        async function findConnectionProblem(signal) {
+            let response;
+            let page;
+            try {
+                response = await fetch('/?connection-check=' + Date.now(), { cache: 'no-store', signal });
+                page = await response.text();
+            } catch (error) {
+                return '❌ オフライン - サーバーに接続できません';
+            }
+            const isMap = response.ok && page.includes('id="map"') && page.includes('all_spots_array.js');
+            return isMap ? null : '⚠️ サーバーが一時的に利用できません。しばらくしてからもう一度確認します';
+        }
+
+        async function checkConnection() {
+            checkCachedData();
+            // One check at a time, and none once the map is about to be opened.
+            if (currentCheck || redirectTimer) {
+                return;
+            }
+            if (!navigator.onLine) {
+                showOfflineStatus();
+                return;
+            }
+
+            const check = currentCheck = new AbortController();
+            const timeout = setTimeout(() => check.abort(), 20000);
+            document.getElementById('connection-status').innerHTML = '<div class="spinner"></div>接続を確認中...';
+            const problem = await findConnectionProblem(check.signal);
+            clearTimeout(timeout);
+            if (currentCheck !== check) {
+                return;  // the connection was lost in the meantime
+            }
+            currentCheck = null;
+
+            if (problem) {
+                showStatus(false, problem);
+                return;
+            }
+            showStatus(true, '✅ インターネット接続が復旧しました！');
+            redirectTimer = setTimeout(() => {
+                redirectTimer = null;
+                window.location.href = '/';
+            }, 2000);
+        }
+
+        // Forget a running check and a planned move to the map.
+        function cancelCheck() {
+            clearTimeout(redirectTimer);
+            redirectTimer = null;
+            if (currentCheck) {
+                currentCheck.abort();
+                currentCheck = null;
+            }
+        }
+
         function showOfflineStatus() {
-            const statusElement = document.getElementById('connection-status');
-            statusElement.className = 'connection-status status-offline';
-            statusElement.innerHTML = '❌ オフライン - インターネット接続がありません';
+            showStatus(false, '❌ オフライン - インターネット接続がありません');
         }
         
         function checkCachedData() {
@@ -285,6 +310,7 @@
         
         window.addEventListener('offline', function() {
             console.log('Connection lost');
+            cancelCheck();
             showOfflineStatus();
         });
         

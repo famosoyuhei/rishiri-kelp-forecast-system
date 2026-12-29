@@ -115,7 +115,7 @@ directory」設定を自動的に補うかどうかは今回の修正では再�
 - `service-worker.js`の登録は`kelp_drying_map.html:6176`の`navigator.serviceWorker.register('/service-worker.js')`
   （オプション無し＝スコープは暗黙的にルート`/`）。Pages上でも`/service-worker.js`は同じ絶対パスで配信されるため、
   スコープは変わらない。**変更不要、確認のみ**。
-- `offline.html`はSWの`handleStaticRequest()`（`service-worker.js:211,242`）がドキュメント取得に失敗した際の
+- `offline.html`はSWの`handlePageRequest()`（`service-worker.js`）がドキュメント取得に失敗した際の
   フォールバックとして`caches.match('/offline.html')`で参照する。Pagesの配信対象にも含めた。
   **訂正（2026-12-29）**: 「変更不要」としていたが、事前保存が0件だったため表示されていなかった（§1の訂正を参照）。
   現在は`REQUIRED_RESOURCES`で保存する。Pagesは`/`と`/offline.html`を転送するため、転送後の応答を写し直して保存する。
