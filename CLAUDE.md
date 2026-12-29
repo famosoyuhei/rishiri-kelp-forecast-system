@@ -385,14 +385,15 @@ grep -n "_HELP_QR\s*=" line_integration.py
 
 #### ルール2: Service Worker キャッシュバージョン更新
 
-**`kelp_drying_map.html` または `start.py` を変更したら、必ず `service-worker.js` の冒頭3行を上げること。**
+**`kelp_drying_map.html` または `start.py` を変更したら、必ず `service-worker.js` 冒頭の2つのキャッシュ名を上げること。**
 
 ```javascript
 // service-worker.js 冒頭（現在値）
 const CACHE_NAME        = 'rishiri-kelp-v2-6-1';      // ← HTMLまたはPY変更時に上げる
 const STATIC_CACHE_NAME = 'rishiri-kelp-static-v2-6-1';
-const WEATHER_CACHE_NAME = 'rishiri-kelp-weather-v2-6-1';
 ```
+
+地図画面が読み込む `<script>`・スタイルシートを追加・変更したら（`?v=` だけの変更も含む）、`REQUIRED_RESOURCES` / `OPTIONAL_RESOURCES` も同じURLに揃えること（`check_consistency.py` で検出できる。RenderとPagesの両方で配信されるURLだけを書く）。`REQUIRED_RESOURCES` のファイルには `FILE_CHECKS` に内容検査が必要で、地図・`offline.html`・干場一覧の目印（`id="map"` など）を変えたら `FILE_CHECKS` と `offline.html` の接続確認も合わせる（合わないと保存に失敗し、新しい版に更新されない）。動作確認は `node scripts/test_offline_precache.mjs`。
 
 バージョン命名規則: `v{メジャー}-{マイナー}-{パッチ}` （例: `v2-6-1` → `v2-6-2`）
 
