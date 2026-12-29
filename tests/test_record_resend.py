@@ -135,6 +135,28 @@ def test_the_answer_names_the_saved_record_as_seen(app):  # noqa: F811
     assert stored()["correction_count"] == 2
 
 
+def test_the_answer_says_whether_this_send_wrote_the_record(app):  # noqa: F811
+    assert resend(RAIN).get_json()["action"] == "added"
+    assert resend(RAIN).get_json()["action"] == "unchanged"
+    assert resend(DRY, stored()).get_json()["action"] == "updated"
+    assert send(DRY).get_json()["action"] == "updated"
+
+
+def test_only_number_columns_are_compared_as_numbers(app):  # noqa: F811
+    send({**RAIN, "collection_time": "07:30.0"})
+    assert resend(RAIN).status_code == 409
+    delete()
+    send({**RAIN, "did_dry": 1})
+    assert resend({**RAIN, "did_dry": 1}).get_json()["action"] == "unchanged"
+    assert resend(DRY, stored()).status_code == 200
+
+
+def test_a_text_that_looks_like_a_missing_number_can_be_corrected(app):  # noqa: F811
+    send({**RAIN, "collection_time": "nan"})
+    assert stored()["collection_time"] == "nan"
+    assert resend(DRY, stored()).status_code == 200
+
+
 def test_a_record_deleted_since_is_not_brought_back(app):  # noqa: F811
     send(RAIN)
     seen = stored()

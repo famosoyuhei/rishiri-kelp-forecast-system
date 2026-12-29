@@ -38,6 +38,29 @@ async function lookup(fetch, { changeDateTo } = {}) {
   return { notice: notice.style.display === 'none' ? '' : notice.innerHTML, canEnter: elements.recordStep1.style.display === 'block' };
 }
 
+// The form is opened, closed and opened again; the first answer comes last.
+async function reopened() {
+  const elements = { existingRecordNotice: { style: {} }, recordStep1: { style: {} }, recordDate: { value: '2026-08-01' } };
+  const answers = [];
+  const context = vm.createContext({
+    fetch: () => new Promise((done) => { answers.push((record) => done(new Response(JSON.stringify({ exists: true, record })))); }),
+    document: { getElementById: (id) => elements[id] },
+    console: { error() {} },
+    hoshibaSpots: [{ name: 'H_1' }],
+    currentRecordSpotIndex: 0,
+    recordState: {},
+  });
+  vm.runInContext(html.slice(start, end), context);
+  const first = context.checkExistingRecord('H_1', '2026-08-01');
+  context.recordState = {};
+  const second = context.checkExistingRecord('H_1', '2026-08-01');
+  answers[1]({ result: '完全乾燥' });
+  await second;
+  answers[0]({ result: '半乾燥' });
+  await first;
+  return { seen: context.recordState.seen.result, notice: elements.existingRecordNotice.innerHTML };
+}
+
 async function submit(fetch) {
   const from = html.indexOf('async function submitRecord(');
   const to = html.indexOf('function closeRecordForm(', from);
@@ -91,6 +114,11 @@ const cases = [
   ...[['record', found], ['error', failures['HTTP 500']]].map(([name, fetch]) => [`late ${name} for another date is ignored`, async () => {
     assert.deepEqual(await lookup(fetch, { changeDateTo: '2026-08-02' }), { notice: '', canEnter: true });
   }]),
+  ['a late answer from before the form was reopened is ignored', async () => {
+    const { seen, notice } = await reopened();
+    assert.equal(seen, '完全乾燥');
+    assert.match(notice, /完全乾燥/);
+  }],
   ['a record that was not persisted is not reported as plain success', async () => {
     const { alerts, waiting } = await submit(reply(503, '{"status":"error","message":"x","redis_persisted":false}'));
     assert.equal(alerts.length, 1);
