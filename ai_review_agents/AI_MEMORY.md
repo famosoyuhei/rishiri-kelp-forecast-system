@@ -915,6 +915,12 @@ Redis SET失敗（10MB上限超過によるもの）が一度も回復してお�
 - 再現テスト: `tests/test_records_concurrent_processes.py`（実redis-serverと別プロセス。redis-serverがなければskip）。
 - **未対応**: 記録を削除しても feedback_log の反映済みの行は残る。`feedback_log:csv` はプロセス間で比較なしの上書き（記録と予報から再反映できる）。
 
+### 2026-12-27 記録取得（GET /record）がnumpyの型で500になる不具合の修正
+
+- `did_dry`に空欄が1行もないと、pandasが列をbool型で読み、`numpy.bool_`をjsonifyできず500になっていた。整数だけの`correction_reason`でも同じ失敗が起きた。
+- `get_record()`の`_val()`でPython標準の型に直す（修正はPR #59でmainに入った。PR #54は再現テストの追加のみ）。**pandasから取り出した値をjsonifyに渡すときは型を直すこと**（空欄が混ざるデータでは再現しない）。
+- 再現テスト: `tests/test_get_record_json_types.py`
+
 ### 2026-12-28 ナウキャストのタイル取得失敗が「降水なし」と記録される不具合の修正
 
 - **症状**: タイルの取得失敗・解読失敗が 0.0mm/h になり、`nowcast:daily:*` に「観測された降水なし」として残り、夜間の照合が実測として使っていた。
