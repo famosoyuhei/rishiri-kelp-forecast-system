@@ -41,7 +41,7 @@ const PAGES = {
 
 // One browser with its own site and its own connection.
 async function open(t, site = RENDER) {
-  const env = { online: true, broken: new Set(), dir: root, logs: [], sockets: new Set() };
+  const env = { online: true, broken: new Set(), failOnce: new Set(), dir: root, logs: [], sockets: new Set() };
   const server = http.createServer((req, res) => {
     const { pathname } = new URL(req.url, 'http://x');
     if (site.redirects[pathname]) {
@@ -49,7 +49,7 @@ async function open(t, site = RENDER) {
       return res.end();
     }
     const name = site.files[pathname] ?? (STATIC.includes(pathname) ? pathname.slice(1) : null);
-    if (!name || env.broken.has(pathname)) {
+    if (!name || env.broken.has(pathname) || env.failOnce.delete(pathname)) {
       res.writeHead(404, { 'content-type': 'text/html' });
       return res.end('<h1>Not Found</h1>');
     }
@@ -73,7 +73,7 @@ async function open(t, site = RENDER) {
   proxy.on('connection', track);
   proxy.on('connect', (req, client, head) => {
     const [host, port] = req.url.split(':');
-    if (!env.online || env.broken.has(host)) return client.destroy();
+    if (!env.online || env.broken.has(host) || env.failOnce.delete(host)) return client.destroy();
     const far = upstream ? net.connect(upstream.port, upstream.hostname) : net.connect(port, host);
     track(far);
     far.on('connect', () => {
@@ -104,7 +104,6 @@ async function open(t, site = RENDER) {
   // Registers the worker from a page that does not do so itself, and returns
   // the state its installation ended in.
   env.install = async () => {
-    await page.goto(`${env.url}/favicon.svg`);
     await page.goto(`${env.url}/offline.html`);
     return page.evaluate(async () => {
       const registration = await navigator.serviceWorker.register('/service-worker.js');
@@ -174,6 +173,12 @@ const cases = {
     eq((await env.saved()).length, ALL - 2);
     await env.goOffline();
     eq(await env.look('/'), 'map with spots');
+  },
+  'a request that fails once is tried again': async (t, eq) => {
+    const env = await open(t);
+    env.failOnce.add('/all_spots_array.js').add('unpkg.com').add('/favicon.svg');
+    eq(await env.install(), 'activated');
+    eq((await env.saved()).length, ALL);
   },
   'a required file failing fails the install, and the next visit repairs it': async (t, eq) => {
     for (const broken of ['/all_spots_array.js', 'unpkg.com']) {

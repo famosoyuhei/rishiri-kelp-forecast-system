@@ -57,11 +57,27 @@ async function precache(cache, url) {
     await cache.put(url, saved);
 }
 
+// Waits before trying a file again: one dropped request on a weak signal should
+// not cost the whole install.
+const RETRY_DELAYS_MS = [1000, 3000];
+
+async function precacheWithRetry(cache, url) {
+    for (const delay of RETRY_DELAYS_MS) {
+        try {
+            return await precache(cache, url);
+        } catch (error) {
+            console.log('Service Worker: Trying again', url, error);
+            await new Promise(resolve => setTimeout(resolve, delay));
+        }
+    }
+    return precache(cache, url);
+}
+
 // Save every file on its own, so that one failure does not lose the others.
 async function precacheAll() {
     const cache = await caches.open(STATIC_CACHE_NAME);
     const urls = [...REQUIRED_RESOURCES, ...OPTIONAL_RESOURCES];
-    const results = await Promise.allSettled(urls.map(url => precache(cache, url)));
+    const results = await Promise.allSettled(urls.map(url => precacheWithRetry(cache, url)));
 
     const failed = urls.filter((url, i) => results[i].status === 'rejected');
     results.forEach((result, i) => {
