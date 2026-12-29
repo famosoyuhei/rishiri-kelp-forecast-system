@@ -48,6 +48,10 @@ async function open(t, site = RENDER) {
       res.writeHead(308, { location: site.redirects[pathname] });
       return res.end();
     }
+    if (pathname === '/blank') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end('<title>blank</title>');
+    }
     const name = site.files[pathname] ?? (STATIC.includes(pathname) ? pathname.slice(1) : null);
     if (!name || env.broken.has(pathname) || env.failOnce.delete(pathname)) {
       res.writeHead(404, { 'content-type': 'text/html' });
@@ -104,7 +108,7 @@ async function open(t, site = RENDER) {
   // Registers the worker from a page that does not do so itself, and returns
   // the state its installation ended in.
   env.install = async () => {
-    await page.goto(`${env.url}/offline.html`);
+    await page.goto(`${env.url}/blank`);
     return page.evaluate(async () => {
       const registration = await navigator.serviceWorker.register('/service-worker.js');
       const worker = registration.installing ?? registration.waiting ?? registration.active;
