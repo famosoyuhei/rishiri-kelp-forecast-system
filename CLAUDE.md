@@ -644,7 +644,7 @@ if elevation > 10: humidity -= elevation / 100 * 1.0  # 標高効果
 ### 5. PWA/オフライン機能
 
 - Service Workerによるキャッシュ管理
-- オフライン時の仮保存と自動同期
+- 乾燥記録だけは、サーバーに保存できなかったとき端末に仮保存し、アプリを開いている間に自動で送信する（干場の追加・削除などは対象外）。条件は[system_specification.md](system_specification.md)の「オフラインでの乾燥記録」。変更したら `node scripts/test_offline_record_sync.mjs` を実行
 - 接続状態のリアルタイム表示
 
 ### 6. 通知システム（v2.6.8 時点: LINEに統一）
