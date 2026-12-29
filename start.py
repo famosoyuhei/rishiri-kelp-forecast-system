@@ -2772,6 +2772,15 @@ def _load_amedas_observation_rows(date_yyyymmdd: str) -> tuple[list[dict], dict]
     return rows, summary
 
 
+def _nowcast_value(value) -> float | None:
+    """保存済みスナップショットの値を mm/h で返す。欠測・数値でない値は None（0.0にしない）。"""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def _load_nowcast_observation_rows(date_yyyymmdd: str, spot_name: str | None = None) -> tuple[list[dict], dict]:
     """Return saved JMA nowcast mesh observations for Sheets."""
     synced_at = datetime.now(tz=JST).strftime('%Y-%m-%dT%H:%M:%S+09:00')
@@ -2790,10 +2799,10 @@ def _load_nowcast_observation_rows(date_yyyymmdd: str, spot_name: str | None = N
         snapshot_times.append(time_str)
         spots = snap.get('spots') or {}
         for name in all_spots:
-            if name not in spots:
-                continue
+            precip = _nowcast_value(spots.get(name))
+            if precip is None:
+                continue  # 欠測
             meta = spot_meta.get(name, {})
-            precip = spots.get(name)
             row = {
                 'upsert_key': f'{date_yyyymmdd}|{time_str}|{name}',
                 'date': f'{date_yyyymmdd[:4]}-{date_yyyymmdd[4:6]}-{date_yyyymmdd[6:]}',
@@ -2804,7 +2813,7 @@ def _load_nowcast_observation_rows(date_yyyymmdd: str, spot_name: str | None = N
                 'district': meta.get('district'),
                 'buraku': meta.get('buraku'),
                 'precip_mmh': precip,
-                'any_rain': (precip or 0) > 0,
+                'any_rain': precip > 0,
                 'basetime': snap.get('basetime'),
                 'data_source': 'jma_hrpns_nowcast_redis',
                 'synced_at_jst': synced_at,
@@ -2839,13 +2848,8 @@ def _load_nowcast_daily_summary_rows(date_yyyymmdd: str, spot_name: str | None =
     if spot_name:
         all_spots = [name for name in all_spots if name == spot_name]
 
-    observed = {
-        name: {
-            'values': [],
-            'rain_times': [],
-        }
-        for name in all_spots
-    }
+    # 時刻ごとに1つの値にする。同じ分の記録が2件あると、件数では別の回の欠測が隠れる。
+    observed: dict[str, dict[str, float]] = {name: {} for name in all_spots}
     snapshot_times = []
 
     for snap in snapshots:
@@ -2855,15 +2859,10 @@ def _load_nowcast_daily_summary_rows(date_yyyymmdd: str, spot_name: str | None =
         snapshot_times.append(time_str)
         spots = snap.get('spots') or {}
         for name in all_spots:
-            if name not in spots:
-                continue
-            try:
-                precip = float(spots.get(name) or 0.0)
-            except (TypeError, ValueError):
-                precip = 0.0
-            observed[name]['values'].append(precip)
-            if precip > 0:
-                observed[name]['rain_times'].append(time_str)
+            precip = _nowcast_value(spots.get(name))
+            if precip is None:
+                continue  # 欠測。coverage_pct が100を下回る
+            observed[name][time_str] = max(precip, observed[name].get(time_str, 0.0))
 
     unique_times = sorted(set(snapshot_times))
     expected_snapshots = len(unique_times)
@@ -2871,12 +2870,12 @@ def _load_nowcast_daily_summary_rows(date_yyyymmdd: str, spot_name: str | None =
     missing_spots = []
     for name in all_spots:
         meta = spot_meta.get(name, {})
-        values = observed[name]['values']
-        rain_times = observed[name]['rain_times']
+        values = list(observed[name].values())
+        rain_times = sorted(t for t, v in observed[name].items() if v > 0)
         if expected_snapshots and len(values) < expected_snapshots:
             missing_spots.append(name)
         # JMA nowcast values are mm/h samples. 10-minute interval depth is mm/h / 6.
-        precip_sum_mm = round(sum(values) / 6.0, 3)
+        precip_sum_mm = round(sum(values) / 6.0, 3) if values else None
         coverage_pct = round(len(values) / expected_snapshots * 100, 1) if expected_snapshots else None
         row = {
             'upsert_key': f'{date_yyyymmdd}|{name}',
@@ -2886,9 +2885,9 @@ def _load_nowcast_daily_summary_rows(date_yyyymmdd: str, spot_name: str | None =
             'town': meta.get('town'),
             'district': meta.get('district'),
             'buraku': meta.get('buraku'),
-            'observed_rain_0416': bool(rain_times),
+            'observed_rain_0416': bool(rain_times) if values else None,  # 一度も観測がなければ不明
             'observed_precip_sum_0416_mm': precip_sum_mm,
-            'observed_precip_max_mmh': max(values) if values else 0.0,
+            'observed_precip_max_mmh': max(values) if values else None,
             'rainy_snapshot_count': len(rain_times),
             'snapshot_count': len(values),
             'coverage_pct': coverage_pct,
@@ -8704,6 +8703,8 @@ def _record_nowcast_snapshot() -> None:
     16:00 / 01:30 / 03:00 JST の各バックグラウンドスレッドから呼ばれる。
     Redis key: nowcast:daily:{YYYYMMDD}
       → [{time, basetime, any_rain, max_precip_mmh, spots:{name: mm_h}}, ...]
+      取得・解読できなかったタイルの干場は spots に入れない。全タイルが失敗した回も
+      spots を空にして保存する（保存しないと coverage_pct が100のまま残る）。
     TTL: 90日
 
     重複スナップショット防止: nowcast:snap_done:{YYYYMMDD}:{HHMM} を Redis NX で確保。
@@ -8750,6 +8751,9 @@ def _record_nowcast_snapshot() -> None:
         _obs_redis_set(key, existing)
         app.logger.info('[nowcast] snapshot saved %d spots at %s (key=%s)',
                         len(result.get('spots', {})), time_str, key)
+        if result.get('missing_spots'):
+            app.logger.warning('[nowcast] snapshot %s %s: %d spot(s) missing, saved without them',
+                               date_str, time_str, len(result['missing_spots']))
     except Exception as e:
         app.logger.error('[nowcast] snapshot error: %s', e)
 
@@ -9246,8 +9250,11 @@ def _lat_lon_to_tile_pixel(lat: float, lon: float, z: int) -> tuple[int, int, in
     return tx, ty, px, py
 
 
-def _parse_hrpns_pixel(png_bytes: bytes | None, px: int, py: int) -> float:
+def _parse_hrpns_pixel(png_bytes: bytes | None, px: int, py: int) -> float | None:
     """JMA hrpns PNGタイルのピクセル(px,py)から降水量(mm/h)を返す。
+
+    取得できなかった(None)・解読できないタイルは None を返す。0.0 は「観測された降水なし」
+    として精度検証に使われるため、失敗を0.0にしないこと。
 
     JMAタイル仕様:
     - ファイルサイズ <= 500 bytes: 全透明(降水なし) → 0.0
@@ -9255,12 +9262,14 @@ def _parse_hrpns_pixel(png_bytes: bytes | None, px: int, py: int) -> float:
     - 8-bit RGBA PNG (color_type=6): alpha=0 → 0.0、alpha>0 → 軽雨
 
     パレットはJMA実タイル(2026-05-31)から確認済み (_HRPNS_PRECIP_MID 参照)。
-    フィルタータイプ: JMAはフィルター0(None)のみ使用 (再構築不要)。
+    フィルタータイプ: JMAはフィルター0(None)のみ使用 (再構築不要)。ほかは解読不能として扱う。
     """
     import struct as _s
     import zlib   as _z
 
-    if not png_bytes or len(png_bytes) <= 500:
+    if not png_bytes or not png_bytes.startswith(b'\x89PNG\r\n\x1a\n'):
+        return None  # 取得失敗、またはPNGではない応答
+    if len(png_bytes) <= 500:
         return 0.0   # blank tile = no rain
 
     pos  = 8         # PNG シグネチャをスキップ
@@ -9290,29 +9299,33 @@ def _parse_hrpns_pixel(png_bytes: bytes | None, px: int, py: int) -> float:
     try:
         raw = _z.decompress(idat)
     except Exception:
-        return 0.0
+        return None
 
     try:
         if ct == 3 and bd == 4:
             # 4-bit indexed — 256px幅: bytes_per_row=128, row_stride=129 (filter+data)
             bpr  = (w * 4 + 7) // 8          # = 128
             base = py * (1 + bpr) + 1 + px // 2
+            if raw[py * (1 + bpr)] != 0:
+                return None
             byte = raw[base]
             idx  = (byte >> 4) & 0xF if px % 2 == 0 else byte & 0xF
             # tRNS[idx]==0 → 透明 → 降水なし
             if trns and idx < len(trns) and trns[idx] == 0:
                 return 0.0
-            return _HRPNS_PRECIP_MID[idx] if idx < len(_HRPNS_PRECIP_MID) else 0.0
+            return _HRPNS_PRECIP_MID[idx] if idx < len(_HRPNS_PRECIP_MID) else None
 
         elif ct == 6:
             # 8-bit RGBA — 空タイル(全透明)はすでに上のサイズチェックで捕捉済み
             base = py * (1 + w * 4) + 1 + px * 4
+            if raw[py * (1 + w * 4)] != 0:
+                return None
             a    = raw[base + 3]
             return 0.0 if a == 0 else 0.5   # alpha>0 は少なくとも軽雨
 
-    except (IndexError, Exception):
+    except Exception:
         pass
-    return 0.0
+    return None
 
 
 def _fetch_nowcast_precip_rishiri() -> dict | None:
@@ -9321,9 +9334,12 @@ def _fetch_nowcast_precip_rishiri() -> dict | None:
     JMA hrpnsタイルAPIを使用。z=10では利尻島全体が2枚のタイルに収まるため、
     334地点すべてを2回のHTTPリクエストで処理できる（効率的）。
 
-    キャッシュ: 5分間有効 (_NOWCAST_CACHE)。
+    キャッシュ: 5分間有効 (_NOWCAST_CACHE)。欠測を含む結果はキャッシュしない。
     返り値: {'basetime': str, 'observed_at': str, 'spots': {name: mm/h},
-             'tiles_fetched': int, 'max_precip_mmh': float, 'any_rain': bool}
+             'missing_spots': [name], 'tiles_fetched': int,
+             'max_precip_mmh': float | None, 'any_rain': bool | None}
+    取得・解読できなかったタイルの干場は spots に入れず missing_spots に入れる。
+    any_rain は、雨の地点がなく欠測があるときは None（不明）。
     """
     import urllib.request as _ur
     import csv
@@ -9359,6 +9375,8 @@ def _fetch_nowcast_precip_rishiri() -> dict | None:
         z = HRPNS_TILE_Z
         tile_bytes: dict[tuple, bytes | None] = {}
         spot_results: dict[str, float] = {}
+        missing_spots: list[str] = []
+        undecodable: dict[tuple, int] = {}
 
         for sp in spots:
             tx, ty, px, py = _lat_lon_to_tile_pixel(sp['lat'], sp['lon'], z)
@@ -9370,25 +9388,38 @@ def _fetch_nowcast_precip_rishiri() -> dict | None:
                     with _ur.urlopen(req2, timeout=8) as r2:
                         tile_bytes[key] = r2.read()
                 except Exception as tile_err:
-                    print(f'[nowcast] tile fetch error {key}: {tile_err}')
+                    app.logger.warning('[nowcast] tile fetch error %s basetime=%s: %s: %s',
+                                       key, basetime, type(tile_err).__name__, tile_err)
                     tile_bytes[key] = None
-            spot_results[sp['name']] = _parse_hrpns_pixel(tile_bytes[key], px, py)
+            precip = _parse_hrpns_pixel(tile_bytes[key], px, py)
+            if precip is None:
+                missing_spots.append(sp['name'])
+                if tile_bytes[key] is not None:
+                    undecodable[key] = undecodable.get(key, 0) + 1
+            else:
+                spot_results[sp['name']] = precip
 
-        max_precip = max(spot_results.values()) if spot_results else 0.0
+        for key, count in undecodable.items():
+            app.logger.warning('[nowcast] tile decode error %s basetime=%s: %d bytes, %d spot(s) missing',
+                               key, basetime, len(tile_bytes[key]), count)
+
+        max_precip = max(spot_results.values()) if spot_results else None
         result = {
             'basetime':       basetime,
             'observed_at':    observed,
             'spots':          spot_results,
-            'tiles_fetched':  len(tile_bytes),
-            'max_precip_mmh': round(max_precip, 1),
-            'any_rain':       max_precip > 0.0,
+            'missing_spots':  missing_spots,
+            'tiles_fetched':  sum(1 for body in tile_bytes.values() if body is not None),
+            'max_precip_mmh': round(max_precip, 1) if max_precip is not None else None,
+            'any_rain':       True if max_precip else (None if missing_spots else False),
         }
-        _NOWCAST_CACHE['data']       = result
-        _NOWCAST_CACHE['fetched_at'] = now_ts
+        if not missing_spots:  # 失敗を5分間使い回すと、次の定時記録まで欠測になる
+            _NOWCAST_CACHE['data']       = result
+            _NOWCAST_CACHE['fetched_at'] = now_ts
         return result
 
     except Exception as e:
-        print(f'[nowcast] error: {e}')
+        app.logger.error('[nowcast] fetch error: %s: %s', type(e).__name__, e)
         return None
 
 
@@ -9404,13 +9435,15 @@ def get_nowcast_precip():
     Returns:
         basetime:        観測基準時刻 (YYYYMMDDHHmmss UTC)
         observed_at:     観測時刻 (ISO8601 UTC)
-        spots:           {地点名: 降水量mm/h} — 全334地点
-        tiles_fetched:   取得タイル枚数 (通常2)
-        max_precip_mmh:  全地点中の最大降水量 (mm/h)
-        any_rain:        1地点でも降水があればtrue
+        spots:           {地点名: 降水量mm/h} — 取得できた地点のみ（欠測は0にせず省く）
+        missing_spots:   タイルを取得・解読できなかった地点名
+        tiles_fetched:   取得できたタイル枚数 (通常2)
+        max_precip_mmh:  取得できた地点中の最大降水量 (mm/h)
+        any_rain:        1地点でも降水があればtrue、降水がなく欠測があればnull
+    全地点が欠測なら503。
     """
     data = _fetch_nowcast_precip_rishiri()
-    if data is None:
+    if data is None or not data['spots']:
         return jsonify({'error': 'JMA nowcast data unavailable'}), 503
     return jsonify(data)
 
@@ -10883,7 +10916,7 @@ def _check_redis_persistence(date_str: str) -> dict:
     # 4. nowcast snapshot（当日 date_str）
     nowcast = _obs_redis_get(f'nowcast:daily:{date_str}')
     checks[f'nowcast_{date_str}'] = {
-        'ok':   isinstance(nowcast, list) and len(nowcast) > 0,
+        'ok':   isinstance(nowcast, list) and any(snap.get('spots') for snap in nowcast),
         'note': '降水ナウキャスト実測スナップショット',
     }
 
@@ -11012,7 +11045,7 @@ def _daily_data_integrity_check(target_date: str | None = None) -> dict:
             # nowcast で雨ありと判定されたスナップショット数
             any_rain_snaps = sum(1 for snap in nowcast_data if snap.get('any_rain', False))
             nowcast_vs_forecast = {
-                'nowcast_snapshots': len(nowcast_data),
+                'nowcast_snapshots': sum(1 for snap in nowcast_data if snap.get('spots')),
                 'rainy_snapshots': any_rain_snaps,
                 'forecast_spots_recorded': len(fc_keys),
                 'note': '詳細な地点別比較は feedback_log.csv に格納',
