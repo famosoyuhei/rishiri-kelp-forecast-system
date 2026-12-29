@@ -4913,6 +4913,29 @@ def _reflect_saved_records(df, own_key=None) -> None:
             _record_forecast_feedback(name, date, rows.iloc[-1]["result"])
 
 
+def _record_text(row, column) -> str:
+    """保存先（CSV・JSON・メモリ上）によって型が変わる値を、比べられる文字列にそろえる。"""
+    value = row.get(column)
+    text = "" if value is None or value != value else str(value)
+    # 数値の列だけは、読み込み方によって 1 と 1.0 の両方になる
+    return text[:-2] if column in _RECORD_NUMBER_COLUMNS and text.endswith(".0") else text
+
+
+def _record_snapshot(row) -> dict:
+    """1件の記録の全項目。同じ記録かどうかの比較と、応答に使う。"""
+    snapshot = {c: _record_text(row, c) for c in RECORD_COLUMNS}
+    snapshot["correction_count"] = snapshot["correction_count"] or "0"
+    return snapshot
+
+
+def _is_same_entry(row, data) -> bool:
+    """保存済みの記録 row が、入力 data を保存したものと同じ内容か。"""
+    fields = ["result", "stop_cause", "did_dry", "collection_time"]
+    if _correction_count(row):  # 新規の記録では、訂正理由は保存されない
+        fields.append("correction_reason")
+    return all(_record_text(row, c) == _record_text(data, c) for c in fields)
+
+
 def _correction_count(row) -> int:
     """訂正回数。この列がなかった2025年の記録はNaNになる（NaNは真なので `or 0` では防げない）。"""
     value = row.get("correction_count")
@@ -4976,7 +4999,25 @@ def add_record():
         mask = (df["name"] == name) & (df["date"] == date)
         existing = df[mask]
 
-        if len(existing) > 0:
+        # 端末の送信待ちから送られた記録には seen_record（入力したときに確認できていた記録。なければ
+        # null）が付く。いつ入力され、いつ届いたかは時刻では確かめられないため、今の記録が
+        # seen_record のままのときだけ上書きする。
+        seen = data.get("seen_record")
+        if len(existing) > 0 and "seen_record" in data and _is_same_entry(existing.iloc[0], data):
+            # 前の送信は届いていて、応答だけが失われていた。訂正として数えない。
+            # Redisへの保存はまだのことがあるので、下の保存は必ず通す。
+            action = "unchanged"
+            message = f"記録は保存済みです: {name} ({date}) - {result}"
+        elif len(existing) == 0 and seen:
+            return _record_superseded_response()  # 見ていた記録が削除された。再送で復活させない
+        elif len(existing) > 0 and "seen_record" in data and not (
+                isinstance(seen, dict) and _record_snapshot(seen) == _record_snapshot(existing.iloc[0])):
+            return jsonify({
+                "status": "error",
+                "message": "同じ干場・同じ日に、内容の違う記録がすでに保存されています。今の記録を確認してから、必要なら訂正してください。",
+                "restriction_type": "record_conflict",
+            }), 409
+        elif len(existing) > 0:
             current_count = _correction_count(existing.iloc[0])
             df.loc[mask, "result"] = result
             df.loc[mask, "stop_cause"] = stop_cause
@@ -4985,6 +5026,7 @@ def add_record():
             df.loc[mask, "recorded_at"] = now_jst
             df.loc[mask, "correction_count"] = current_count + 1
             df.loc[mask, "correction_reason"] = correction_reason
+            action = "updated"
             message = f"記録が更新されました: {name} ({date}) - {result}"
         else:
             new_row = pd.DataFrame([{
@@ -4999,6 +5041,7 @@ def add_record():
                 "correction_reason": None
             }])
             df = pd.concat([df, new_row], ignore_index=True)
+            action = "added"
             message = f"記録が追加されました: {name} ({date}) - {result}"
 
         df.to_csv(RECORD_FILE, index=False, encoding="utf-8")
@@ -5034,6 +5077,9 @@ def add_record():
             "status": "success",
             "message": message,
             "redis_persisted": True,
+            # unchanged は、同じ内容の記録がすでにあったことだけを示す（書いたのは別の人かもしれない）
+            "action": action,
+            "record": _record_snapshot(df[(df["name"] == name) & (df["date"] == date)].iloc[0]),
         })
 
     except RecordsUnavailableError as e:
@@ -5051,15 +5097,9 @@ def get_record(name, date):
         if len(existing) > 0:
             row = existing.iloc[0]
             def _val(v):
-                import math
-                if v is None:
+                if pd.isna(v):  # "nan" という文字の入力は、空欄にしない
                     return None
-                try:
-                    if math.isnan(float(v)):
-                        return None
-                except (TypeError, ValueError):
-                    pass
-                return v
+                return v.item() if hasattr(v, "item") else v  # numpyの数値はJSONにできない
             return jsonify({
                 "exists": True,
                 "record": {
