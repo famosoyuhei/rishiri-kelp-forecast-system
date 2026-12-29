@@ -4913,6 +4913,33 @@ def _reflect_saved_records(df, own_key=None) -> None:
             _record_forecast_feedback(name, date, rows.iloc[-1]["result"])
 
 
+def _record_entered_at(data, now):
+    """送信待ちから送られた記録が、端末で入力された日時。それ以外の記録では None。
+
+    端末の時計はずれていることがあるため、時刻ではなく送信時点での経過秒数を受け取る。
+    """
+    seconds = data.get("entered_seconds_ago")
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not seconds >= 0:
+        return None
+    return now - timedelta(seconds=min(seconds, 10 * 365 * 86400))
+
+
+def _is_same_record(row, data) -> bool:
+    def text(value):
+        return "" if value is None or pd.isna(value) else str(value)
+    return all(text(row.get(c)) == text(data.get(c))
+               for c in ("result", "stop_cause", "did_dry", "collection_time", "correction_reason"))
+
+
+def _changed_after(row, entered_at) -> bool:
+    recorded_at = pd.to_datetime(row.get("recorded_at"), errors="coerce")
+    if pd.isna(recorded_at):
+        return False
+    if recorded_at.tzinfo is None:
+        recorded_at = recorded_at.tz_localize(entered_at.tzinfo)
+    return recorded_at > entered_at
+
+
 def _correction_count(row) -> int:
     """訂正回数。この列がなかった2025年の記録はNaNになる（NaNは真なので `or 0` では防げない）。"""
     value = row.get("correction_count")
@@ -4970,13 +4997,21 @@ def add_record():
 
         from datetime import timezone as _tz, timedelta as _td
         jst = _tz(_td(hours=9))
-        now_jst = datetime.now(jst).strftime("%Y-%m-%dT%H:%M:%S+09:00")
+        now = datetime.now(jst)
+        now_jst = now.strftime("%Y-%m-%dT%H:%M:%S+09:00")
+        entered_at = _record_entered_at(data, now)  # 送信待ちからの再送のときだけ値がある
 
         df = _load_records_for_update()
         mask = (df["name"] == name) & (df["date"] == date)
         existing = df[mask]
 
-        if len(existing) > 0:
+        if len(existing) > 0 and entered_at and _is_same_record(existing.iloc[0], data):
+            # 前の送信は届いていて、応答だけが失われていた。訂正として数えない。
+            # Redisへの保存はまだのことがあるので、下の保存は必ず通す。
+            message = f"記録は保存済みです: {name} ({date}) - {result}"
+        elif len(existing) > 0 and entered_at and _changed_after(existing.iloc[0], entered_at):
+            return _record_superseded_response()
+        elif len(existing) > 0:
             current_count = _correction_count(existing.iloc[0])
             df.loc[mask, "result"] = result
             df.loc[mask, "stop_cause"] = stop_cause

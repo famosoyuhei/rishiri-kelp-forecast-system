@@ -924,7 +924,15 @@ Redis SET失敗（10MB上限超過によるもの）が一度も回復してお�
 - 保存リストのURLは `kelp_drying_map.html` と `?v=` まで一致させる。`check_consistency.py` がRender・Pagesの両方で配信されるかも含めて確認し、読み取れない書き方は失敗にする。
 - 航空写真（Googleのタイル）は、規約で保存が制限されているため保存しない。オフラインでは背景が出ないことがある。
 - 確認方法: `node scripts/test_offline_precache.mjs`（実ブラウザ。Playwrightがなければskip）。
-- **未対応**: オフラインで入力した記録は自動送信されない（`addPendingSyncData()` を呼ぶ箇所がない）。`docs/USER_GUIDE.md`・`system_specification.md` の「自動で保存・同期」は実装と合っていない。予報もオフラインでは見られない。
+- 予報はオフラインでは見られない。オフラインで入力した記録の送信は、次の項で対応した。
+
+### 2026-12-29 オフラインで入力した乾燥記録の自動送信
+
+- **原因**: 送信待ちに入れる `addPendingSyncData()` を、どこからも呼んでいなかった。送信側にも、失敗すると間を置かずに送り直し続ける・`redis_persisted: false` でも消す、という不具合があった。
+- **送信待ちの形**: `{ id, enteredAt, data, refused }`。この形でない項目は送らず、消さない。送るたびに `localStorage` を読み直す（配列を変数に持つと、同期中の入力を消す）。
+- **`updateConnectionStatus()` から同期を始めないこと**（無限に送り直す原因だった）。
+- **サーバー**: `entered_seconds_ago` があるときだけ、同じ内容の再送を訂正と数えず、入力より新しい記録を上書きしない（409）。端末の時計のずれに影響されないよう、時刻ではなく経過秒数で受け取る。
+- **限界**: 送信はアプリを開いている間だけ。応答が失われたあとで管理者が記録を消すと、再送で復活する。D1が有効なときに `functions/record.js` がRedisへ直接書く経路（現在OFF）は、`entered_seconds_ago` を見ない。
 
 ---
 

@@ -1,0 +1,337 @@
+// A drying record that could not be saved on the server must stay on the device
+// and be sent later: once, in the right order, and without endless retries.
+//
+//   node scripts/test_offline_record_sync.mjs
+//
+// Runs the page's own code (kelp_drying_map.html, or MAP_HTML) with a fake
+// network, fake storage and fake timers. Nothing leaves this process.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const html = readFileSync(process.env.MAP_HTML || new URL('../kelp_drying_map.html', import.meta.url), 'utf8');
+function slice(from, to) {
+  const start = html.search(from);
+  const end = html.indexOf(to, start);
+  assert.ok(start > 0 && end > start, `${from} not found`);
+  return html.slice(start, end);
+}
+// The queue with its start-up code, and the form's submit handler.
+const code = slice(/let pendingSyncData = |const PENDING_KEY = /, '// フィードバック送信機能')
+  + slice(/async function submitRecord\(/, 'function closeRecordForm(');
+
+const KEY = 'pendingSyncData';
+const MINUTE = 60 * 1000;
+const reply = (status, body) => () => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status });
+const saved = reply(200, { status: 'success', message: '記録が追加されました', redis_persisted: true });
+const notPersisted = reply(503, { status: 'error', message: '確実に保存できませんでした', redis_persisted: false });
+const badInput = reply(400, { status: 'error', message: '無効な記録結果です' });
+const changedSince = reply(409, { status: 'error', message: '別の操作で先に更新', restriction_type: 'record_conflict' });
+const noConnection = () => { throw new TypeError('Failed to fetch'); };
+const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(setImmediate); };
+
+// One opened page. Pass the storage of an earlier page to "reload" it.
+async function open({ storage = new Map(), online = true, server = saved } = {}) {
+  const page = { storage, server, online, posts: [], alerts: [], confirms: [], answer: true, closed: 0, now: Date.UTC(2026, 7, 1), full: false };
+  const timers = new Map();
+  const listeners = {};
+  const elements = {};
+  const element = id => (elements[id] ??= { style: {}, value: '', textContent: '' });
+  element('recordDate').value = '2026-08-01';
+  let timerId = 0;
+  const context = vm.createContext({
+    AbortController,
+    console: { log() {}, error() {} },
+    Date: class extends Date { constructor(...a) { super(...(a.length ? a : [page.now])); } static now() { return page.now; } },
+    navigator: { get onLine() { return page.online; } },
+    localStorage: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => { if (page.full) throw new Error('QuotaExceededError'); storage.set(key, String(value)); },
+      removeItem: key => storage.delete(key),
+    },
+    setTimeout: (run, delay = 0) => { timers.set(++timerId, { run, at: page.now + delay }); return timerId; },
+    clearTimeout: id => timers.delete(id),
+    fetch: async (url, init) => {
+      page.posts.push({ url, method: init.method, body: JSON.parse(init.body) });
+      assert.ok(page.posts.length < 200, 'endless retry');
+      const { signal } = init;
+      const answer = Promise.resolve().then(() => page.server(page.posts.at(-1)));
+      return signal ? Promise.race([answer, new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason)))]) : answer;
+    },
+    window: { addEventListener: (type, run) => { listeners[type] = run; } },
+    document: { getElementById: element, addEventListener: (type, run) => { listeners[type] = run; } },
+    alert: text => { page.alerts.push(text); assert.ok(page.alerts.length < 50, 'endless alerts'); },
+    confirm: text => { page.confirms.push(text); return page.answer; },
+    closeRecordForm: () => { page.closed++; },
+    initializeDisclaimerDialog() {}, addHoshibaMarkers() {}, scheduleJMAWarningPolling() {},
+    hoshibaSpots: [{ name: 'H_1', district: '沓形', buraku: '泉町' }, { name: 'H_2', district: '沓形', buraku: '本町' }],
+    currentRecordSpotIndex: 0,
+    recordState: {},
+  });
+  page.status = () => element('statusText').textContent;
+  page.tapStatus = () => element('connectionStatus').onclick?.();
+  page.queue = () => JSON.parse(storage.get(KEY) ?? '[]');
+  page.enter = async (result, { spot = 0, date = '2026-08-01', ...rest } = {}) => {
+    context.currentRecordSpotIndex = spot;
+    context.recordState = { result, stopCause: null, didDry: null, isCorrection: false, ...rest };
+    element('recordDate').value = date;
+    const done = context.submitRecord();
+    await settle();
+    return done;
+  };
+  page.go = async online => { page.online = online; listeners[online ? 'online' : 'offline'](); await settle(); };
+  page.wait = async ms => {
+    const end = page.now + ms;
+    for (;;) {
+      const [id, timer] = [...timers].filter(([, t]) => t.at <= end).sort((a, b) => a[1].at - b[1].at)[0] ?? [];
+      if (!timer) break;
+      page.now = Math.max(page.now, timer.at);
+      timers.delete(id);
+      timer.run();
+      await settle();
+    }
+    page.now = end;
+  };
+  vm.runInContext(code, context);
+  listeners.DOMContentLoaded();
+  await settle();
+  return page;
+}
+const offlinePage = options => open({ online: false, server: noConnection, ...options });
+const results = page => page.posts.map(post => post.body.result);
+
+const cases = {
+  'a record entered offline is kept, and the message does not claim it was saved': async () => {
+    const page = await offlinePage();
+    await page.enter('半乾燥', { stopCause: '雨が降った' });
+    assert.equal(page.queue().length, 1);
+    assert.equal(page.alerts.length, 1);
+    assert.match(page.alerts[0], /仮保存しました/);
+    assert.match(page.alerts[0], /送信待ち1件/);
+    assert.doesNotMatch(page.alerts[0], /✅|保存完了/);
+    assert.match(page.status(), /オフライン.*1件/);
+    assert.equal(page.closed, 1);
+  },
+  'it is sent with every field when the connection returns, then forgotten': async () => {
+    const page = await offlinePage();
+    await page.enter('ほぼ乾燥なし', { stopCause: '雨が降った', didDry: '干した' });
+    page.posts.length = 0;
+    page.now += 10 * MINUTE;
+    page.server = saved;
+    await page.go(true);
+    assert.equal(page.posts.length, 1);
+    const { url, method, body: { entered_seconds_ago: age, ...body } } = page.posts[0];
+    assert.deepEqual([url, method], ['/record', 'POST']);
+    assert.deepEqual(body, {
+      name: 'H_1', date: '2026-08-01', result: 'ほぼ乾燥なし', stop_cause: '雨が降った', did_dry: '干した',
+      collection_time: null, correction_reason: null,
+    });
+    assert.equal(age, 600);
+    assert.deepEqual(page.queue(), []);
+    assert.equal(page.status(), 'オンライン');
+    await page.wait(24 * 60 * MINUTE);
+    assert.equal(page.posts.length, 1);
+  },
+  'it survives a reload and is sent at start-up': async () => {
+    const before = await offlinePage();
+    await before.enter('完全乾燥');
+    const still = await offlinePage({ storage: before.storage });
+    assert.equal(still.queue().length, 1);
+    assert.equal(still.posts.length, 0, 'nothing is sent without a connection');
+    const page = await open({ storage: before.storage });
+    assert.deepEqual(results(page), ['完全乾燥']);
+    assert.deepEqual(page.queue(), []);
+  },
+  ...Object.fromEntries([
+    ['redis_persisted: false', notPersisted],
+    ['HTTP 200 with redis_persisted: false', reply(200, { status: 'success', message: 'x', redis_persisted: false })],
+    ['HTTP 200 without success', reply(200, { status: 'error', message: 'x' })],
+    ['HTTP 200 with a login page', reply(200, '<html>')],
+    ['HTTP 500', reply(500, { status: 'error', message: 'x' })],
+    ['HTTP 502 without JSON', reply(502, '<html>')],
+  ].flatMap(([name, server]) => [
+    [`${name}: a new record is kept on the device`, async () => {
+      const page = await open({ server });
+      await page.enter('完全乾燥');
+      assert.equal(page.queue().length, 1);
+      assert.match(page.alerts.join(), /仮保存しました/);
+      assert.doesNotMatch(page.alerts.join(), /✅/);
+    }],
+    [`${name}: a waiting record stays`, async () => {
+      const page = await offlinePage();
+      await page.enter('完全乾燥');
+      page.alerts.length = 0;
+      page.server = server;
+      await page.go(true);
+      assert.equal(page.queue().length, 1);
+      assert.match(page.status(), /オンライン.*送信待ち1件/);
+      assert.deepEqual(page.alerts, []);
+    }],
+  ])),
+  'no answer within 30 seconds counts as not saved': async () => {
+    const page = await open({ server: () => new Promise(() => {}) });
+    const done = page.enter('完全乾燥');
+    await settle();
+    assert.equal(page.queue().length, 0);
+    await page.wait(30 * 1000);
+    await done;
+    assert.equal(page.queue().length, 1);
+  },
+  'HTTP 4xx: not kept, the error is shown and the form stays': async () => {
+    const page = await open({ server: badInput });
+    await page.enter('完全乾燥');
+    assert.deepEqual(page.queue(), []);
+    assert.deepEqual(page.alerts, ['エラー: 無効な記録結果です']);
+    assert.equal(page.closed, 0);
+  },
+  'a record saved at once is reported as saved and not kept': async () => {
+    const page = await open();
+    await page.enter('完全乾燥');
+    assert.deepEqual([page.queue(), page.alerts, page.closed], [[], ['✅ 記録が追加されました'], 1]);
+    assert.ok(!('entered_seconds_ago' in page.posts[0].body), 'only a record from the queue says when it was entered');
+  },
+  'repeated failure is retried with growing pauses, without alerts': async () => {
+    const page = await offlinePage();
+    await page.enter('完全乾燥');
+    Object.assign(page, { server: notPersisted });
+    page.posts.length = page.alerts.length = 0;
+    await page.go(true);
+    assert.equal(page.posts.length, 1);
+    await page.wait(59 * 1000);
+    assert.equal(page.posts.length, 1);
+    await page.wait(60 * MINUTE);
+    assert.ok(page.posts.length >= 3 && page.posts.length <= 5, `${page.posts.length} tries in an hour`);
+    assert.deepEqual(page.alerts, []);
+    page.server = saved;
+    await page.wait(30 * MINUTE);
+    assert.deepEqual(page.queue(), []);
+  },
+  'start-up and the online event together send it once': async () => {
+    const before = await offlinePage();
+    await before.enter('完全乾燥');
+    let answer;
+    const page = await open({ storage: before.storage, server: () => new Promise(done => { answer = () => done(saved()); }) });
+    await page.go(true);
+    await page.go(true);
+    answer();
+    await settle();
+    assert.equal(page.posts.length, 1);
+    assert.deepEqual(page.queue(), []);
+  },
+  'a refused waiting record is not sent again, is reported once, and can be removed': async () => {
+    const page = await offlinePage();
+    await page.enter('完全乾燥');
+    await page.enter('半乾燥', { spot: 1 });
+    page.posts.length = page.alerts.length = 0;
+    page.server = post => (post.body.name === 'H_1' ? changedSince() : saved());
+    await page.go(true);
+    await page.wait(5 * 60 * MINUTE);
+    await page.go(true);
+    assert.deepEqual(page.posts.map(post => post.body.name), ['H_1', 'H_2']);
+    assert.equal(page.alerts.length, 1);
+    assert.match(page.alerts[0], /H_1[^]*別の操作で先に更新/);
+    assert.match(page.status(), /要確認1件/);
+    page.answer = false;
+    page.tapStatus();
+    assert.equal(page.queue().length, 1);
+    page.answer = true;
+    page.tapStatus();
+    assert.deepEqual(page.queue(), []);
+    assert.equal(page.status(), 'オンライン');
+  },
+  ...Object.fromEntries([
+    ['spot_busy', reply(409, { status: 'error', message: 'x', restriction_type: 'spot_busy' })],
+    ['HTTP 429', reply(429, { status: 'error', message: 'x' })],
+    ['a 403 page that is not from the app', reply(403, '<html>')],
+  ].map(([name, server]) => [`${name}: a waiting record is tried again later`, async () => {
+    const page = await offlinePage();
+    await page.enter('完全乾燥');
+    page.server = server;
+    await page.go(true);
+    assert.equal(page.queue().length, 1);
+    page.server = saved;
+    await page.wait(MINUTE);
+    assert.deepEqual(page.queue(), []);
+  }])),
+  'a second entry for the same spot and day replaces the first': async () => {
+    const page = await offlinePage();
+    await page.enter('半乾燥');
+    await page.enter('概ね乾燥', { date: '2026-08-02' });
+    await page.enter('完全乾燥');
+    page.posts.length = 0;
+    page.server = saved;
+    await page.go(true);
+    assert.deepEqual(results(page), ['概ね乾燥', '完全乾燥']);
+  },
+  'a newer record saved directly drops the older waiting one': async () => {
+    const page = await open({ server: notPersisted });
+    await page.enter('半乾燥');
+    page.server = saved;
+    await page.enter('完全乾燥');
+    await page.wait(60 * MINUTE);
+    assert.deepEqual(results(page), ['半乾燥', '完全乾燥']);
+    assert.deepEqual(page.queue(), []);
+  },
+  'an entry made while its predecessor is being sent is not lost': async () => {
+    const page = await offlinePage();
+    await page.enter('半乾燥');
+    page.posts.length = 0;
+    let answer;
+    page.server = () => new Promise(done => { answer = () => done(saved()); });
+    await page.go(true);
+    const sendFirst = answer;
+    page.server = noConnection;
+    await page.enter('完全乾燥');
+    page.server = saved;
+    sendFirst();
+    await settle();
+    assert.equal(results(page).at(-1), '完全乾燥');
+    assert.deepEqual(page.queue(), []);
+  },
+  'a record that cannot even be kept is not reported as kept': async () => {
+    const page = await offlinePage();
+    page.full = true;
+    await page.enter('完全乾燥');
+    assert.match(page.alerts.join(), /仮保存もできませんでした/);
+    assert.equal(page.closed, 0);
+  },
+  ...Object.fromEntries(['{broken', '{"a":1}', 'null', '"text"', '[null,1,{"data":null}]'].map(value => [`stored ${value} does not stop the page`, async () => {
+    const page = await open({ storage: new Map([[KEY, value]]) });
+    assert.equal(page.status(), 'オンライン');
+    assert.deepEqual([page.posts.length, page.alerts.length], [0, 0]);
+    page.server = noConnection;
+    await page.enter('完全乾燥');
+    assert.equal(page.queue().at(-1).data.result, '完全乾燥');
+    if (value === '{broken') assert.equal(page.storage.get(`${KEY}_broken`), value);
+  }])),
+  'items in another form are neither sent nor deleted': async () => {
+    const others = [
+      { endpoint: '/delete', method: 'POST', data: { name: 'H_1' }, timestamp: 'x' },
+      { endpoint: 'https://example.com/', method: 'DELETE', data: { name: 'H_1', date: '2026-08-01', result: 'x' } },
+    ];
+    const page = await open({ storage: new Map([[KEY, JSON.stringify(others)]]) });
+    assert.equal(page.posts.length, 0);
+    page.server = notPersisted;
+    await page.enter('完全乾燥');
+    page.server = saved;
+    await page.wait(MINUTE);
+    assert.deepEqual([...new Set(page.posts.map(post => post.url))], ['/record']);
+    assert.deepEqual(page.queue(), others);
+  },
+};
+
+const keepAlive = setInterval(() => {}, 1000); // so that a case that never ends reaches its time limit
+process.on('unhandledRejection', () => {}); // the case itself then fails
+let failed = 0;
+for (const [name, run] of Object.entries(cases)) {
+  try {
+    await Promise.race([run(), new Promise((_, no) => setTimeout(() => no(new Error('no result within 5 seconds')), 5000).unref())]);
+    console.log(`PASS: ${name}`);
+  } catch (err) {
+    failed += 1;
+    console.log(`FAIL: ${name}\n  ${String(err.message).split('\n')[0]}`);
+  }
+}
+clearInterval(keepAlive);
+console.log(`\n${Object.keys(cases).length - failed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);
