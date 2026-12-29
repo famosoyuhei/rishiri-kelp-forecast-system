@@ -33,7 +33,11 @@
   `/api/feedback`も、start.pyに実在しないルートへの既存の死んだ参照（Render上でも404だった）。
   `service-worker.js:17-28`の`STATIC_RESOURCES`配列中の`hoshiba_map_complete.html`・`/static/css/main.css`・
   `/static/js/main.js`もリポジトリに存在しないファイル（`ls`で確認、該当なし）で、同様に既存の死んだ参照。
-  いずれもインストール時に`.catch()`で握られており（`service-worker.js:48-50`）、動作に影響しない。
+  **訂正（2026-12-29）**: 以前ここに「`.catch()`で握られており、動作に影響しない」と書いたが誤り。`cache.addAll()`は
+  1件でも失敗すると何も保存しないため、**オフライン用の事前保存は0件だった**（ブラウザで実測。外部サイトの
+  Leafletを`no-cors`で取得していたことも、単独で同じ失敗を起こす）。エラーは`.catch()`で隠れていた。
+  現在は1件ずつ保存し、`WEATHER_ENDPOINTS`と存在しないファイルは一覧から除いた（`offline.html`の接続確認先も
+  変更）。`dashboard.html`と`kelp_drying_map.html`の死んだ参照は残っている。
 
 ### 採用した設計
 
@@ -111,12 +115,13 @@ directory」設定を自動的に補うかどうかは今回の修正では再�
 - `service-worker.js`の登録は`kelp_drying_map.html:6176`の`navigator.serviceWorker.register('/service-worker.js')`
   （オプション無し＝スコープは暗黙的にルート`/`）。Pages上でも`/service-worker.js`は同じ絶対パスで配信されるため、
   スコープは変わらない。**変更不要、確認のみ**。
-- `offline.html`はSWの`handleStaticRequest()`（`service-worker.js:211,242`）がドキュメント取得に失敗した際の
-  フォールバックとして`caches.match('/offline.html')`で参照する。`offline.html`はインストール時の
-  `STATIC_RESOURCES`（`service-worker.js:17-28`）にも含まれており、Pagesの配信対象にも含めた。**変更不要**。
+- `offline.html`はSWの`handlePageRequest()`（`service-worker.js`）がドキュメント取得に失敗した際の
+  フォールバックとして`caches.match('/offline.html')`で参照する。Pagesの配信対象にも含めた。
+  **訂正（2026-12-29）**: 「変更不要」としていたが、事前保存が0件だったため表示されていなかった（§1の訂正を参照）。
+  現在は`REQUIRED_RESOURCES`で保存する。Pagesは`/`と`/offline.html`を転送するため、転送後の応答を写し直して保存する。
 - SWの`fetch`イベントハンドラ（`service-worker.js:89-121`）は、`/api/*`・`/add`・`/delete`・`/record`系の
   リクエストを「デフォルト: network first, cache fallback」（`service-worker.js:116-120`）で処理する
-  （`WEATHER_ENDPOINTS`配列は実在しないパスのみを列挙しているため、これらの実リクエストには一切マッチしない）。
+  （実在しないパスだけを並べていた`WEATHER_ENDPOINTS`は2026-12-29に削除した）。
   この分岐は受け取ったRequestをそのまま`fetch()`に渡すだけで、エッジ上のPages Functionsプロキシが処理するため、
   オリジンがRenderかPagesかに関わらず同一に動作する。**変更不要**。
 - 上記いずれも、既存の死んだ参照（§1で列挙）を含めて**Pages移行による新規の劣化は無い**と判断した
