@@ -4182,7 +4182,7 @@
             const stored = await _updatePendingItems(items => {
                 const others = items.filter(item => _isSameDay(item, record) && !waitingIds.includes(item.id));
                 newer = others.find(item => _isAfter(item, order));
-                unclear = others.find(item => !(Number.isFinite(order) && item.order < order));
+                unclear = others.find(item => !_isAfter(item, order) && !_isBefore(item, order));
                 return newer || unclear ? items : [
                     ...items.filter(item => !_isSameDay(item, record)),
                     { id: _newPendingId(), order, seen: seen || null, data: record },
@@ -4193,6 +4193,11 @@
             if (newer) return { kept: 'newer' };
             if (unclear) return { kept: 'unclear', other: unclear };
             return { kept: stored ? 'stored' : 'failed' };
+        }
+
+        // どちらかの順番が分からなければ、前とも後ともみなさない（null < 1 は真になるため、両方を確かめる）
+        function _isBefore(item, order) {
+            return Number.isFinite(order) && Number.isFinite(item.order) && item.order < order;
         }
 
         function _isAfter(item, order) {

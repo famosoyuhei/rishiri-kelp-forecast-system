@@ -407,6 +407,27 @@ const cases = {
     for (const answer of answers) { answer(); await settle(); }
     assert.deepEqual(a.queue().map(item => item.data.result), ['半乾燥']);
   },
+  // Tab A enters first and is answered last. Each number may or may not have been stored.
+  ...Object.fromEntries([[true, true, 0], [false, true, 1], [true, false, 1], [false, false, 1]].map(([first, second, asked]) => [
+    `two tabs: the newer entry is not lost unasked (number stored: ${first}, ${second})`, async () => {
+      const fail = [];
+      const slow = () => new Promise(done => { fail.push(() => done(notPersisted())); });
+      const a = await open({ server: slow });
+      const b = await open({ storage: a.storage, server: slow });
+      a.answer = false; // keep the waiting one
+      for (const [tab, result, numbered] of [[a, '完全乾燥', first], [b, '半乾燥', second]]) {
+        tab.locked = !numbered;
+        await Promise.race([tab.enter(result), settle()]);
+        tab.locked = false;
+      }
+      fail[1]();
+      await settle();
+      assert.deepEqual(b.queue().map(item => [item.data.result, Number.isFinite(item.order)]), [['半乾燥', second]]);
+      fail[0]();
+      await settle();
+      assert.deepEqual([a.confirms.length, b.confirms.length], [asked, 0]);
+      assert.deepEqual(a.queue().map(item => item.data.result), ['半乾燥']);
+    }])),
   ...Object.fromEntries([[true, '完全乾燥', 1], [false, '半乾燥', 0]].map(([answer, kept, closed]) => [`when the order is unknown the user decides (${answer})`, async () => {
     let fail;
     const a = await open({ server: () => new Promise(done => { fail = () => done(notPersisted()); }) });
