@@ -1,0 +1,78 @@
+name: Tests
+
+# アプリのテストを毎回走らせる。本番のキーやトークンは渡さない。
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+        cache: pip
+
+    - name: Install dependencies
+      run: python -m pip install --disable-pip-version-check -r requirements.txt pytest==9.1.1
+
+    # 無いと、同時書き込みのテスト22件が失敗ではなくスキップになる
+    - name: Install redis-server
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y redis-server
+        redis-server --version
+
+    - name: pytest
+      run: python -m pytest tests -q -rs --tb=short
+
+  node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "24"
+
+    - name: scripts/test_*.mjs
+      run: |
+        failed=0
+        for f in scripts/test_*.mjs; do
+          [ "$f" = scripts/test_offline_precache.mjs ] && continue  # offline ジョブで実行
+          echo "== $f"
+          node "$f" || { echo "::error file=$f::failed"; failed=1; }
+        done
+        exit $failed
+
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "24"
+
+    - name: Install Playwright
+      run: |
+        npm install --no-save --no-package-lock playwright@1
+        npx playwright install --with-deps chromium
+
+    - name: scripts/test_offline_precache.mjs
+      run: node scripts/test_offline_precache.mjs
