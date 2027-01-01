@@ -65,7 +65,7 @@ def test_feedback_log_redis_save_sends_compressed_blob_not_raw_csv(feedback_file
         start, "_obs_redis_set",
         lambda key, data, ttl=None: calls.append((key, data, ttl)) or True,
     )
-    feedback_file.write_text(SAMPLE_FEEDBACK_CSV, encoding="utf-8")
+    feedback_file.write_text(SAMPLE_FEEDBACK_CSV, encoding="utf-8", newline="\n")
 
     ok = start._feedback_log_redis_save(str(feedback_file))
 

@@ -1901,7 +1901,8 @@ def test_handle_set_nogo_specific_date(tmp_sub_file):
     assert "2026-08-15" in sub.get("nogo_dates", [])
 
 
-def test_handle_cancel_nogo_removes_nearest(tmp_sub_file):
+def test_handle_cancel_nogo_removes_nearest(tmp_sub_file, monkeypatch):
+    monkeypatch.setattr(li, "datetime", _in_season_datetime())
     li.upsert_subscription("user", "U1", {
         "notify_enabled": True,
         "spots": ["H_1631_1434"],
@@ -2075,7 +2076,8 @@ def test_handle_show_settings_no_sub(tmp_sub_file):
     assert "見つかりません" not in result
 
 
-def test_handle_show_settings_displays_info(tmp_sub_file):
+def test_handle_show_settings_displays_info(tmp_sub_file, monkeypatch):
+    monkeypatch.setattr(li, "datetime", _in_season_datetime())
     li.upsert_subscription("user", "U1", {
         "notify_enabled": True,
         "spots": ["H_1631_1434"],
