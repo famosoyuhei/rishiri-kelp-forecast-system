@@ -5,8 +5,8 @@
 // ★ v2.6.15: JMA降水ナウキャスト(hrpns) /api/nowcast/precip エンドポイント追加
 // ★ v2.6.15: scoreColor JS→Python _score_color() に同期 (#1f9d55/#c9a500/#d64545)
 // ★ v2.6.15: 伝統風名(アイ/シモ/クダリ等)廃止 → windDisplay() 矢印+英略語に統一
-const CACHE_NAME = 'rishiri-kelp-v2-6-87';
-const STATIC_CACHE_NAME = 'rishiri-kelp-static-v2-6-87';
+const CACHE_NAME = 'rishiri-kelp-v2-6-88';
+const STATIC_CACHE_NAME = 'rishiri-kelp-static-v2-6-88';
 
 // Determine base URL based on environment
 const BASE_URL = self.location.origin;
@@ -39,6 +39,15 @@ const OPTIONAL_RESOURCES = [
 // Paths that all serve the map (see drying_map() in start.py). Cloudflare Pages
 // redirects them to /kelp_drying_map.
 const MAP_PATHS = ['/', '/map', '/drying-map', '/mobile', '/kelp_drying_map'];
+
+// The 3D map (static/js/map3d.js) needs a connection, and the page goes back to
+// the flat map without one. Nothing of it is saved here: not its tiles, which
+// would fill the storage, and not MapLibre (about 1 MB).
+const NOT_SAVED = [
+    'https://cyberjapandata.gsi.go.jp/',
+    'https://unpkg.com/maplibre-gl@',
+    `${BASE_URL}/static/js/map3d.js`
+];
 
 // What a required file must look like before it is saved. A server can answer
 // "200 OK" with a maintenance page, and saving that would replace a working copy
@@ -178,7 +187,11 @@ self.addEventListener('activate', event => {
 self.addEventListener('fetch', event => {
     const { request } = event;
     const url = new URL(request.url);
-    
+
+    if (NOT_SAVED.some(prefix => request.url.startsWith(prefix))) {
+        return; // the browser handles it as if there were no worker
+    }
+
     // Handle page loads
     if (request.destination === 'document') {
         event.respondWith(handlePageRequest(event));

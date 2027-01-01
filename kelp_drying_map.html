@@ -137,9 +137,67 @@
             box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
         }
 
-        #map {
+        #mapArea {
+            position: relative;
             flex: 1;
+            min-width: 0;
             height: 100%;
+        }
+
+        #map, #map3d {
+            width: 100%;
+            height: 100%;
+        }
+
+        /* 平面地図は隠すだけで大きさを保つ（display:none にすると縮尺の計算が狂う） */
+        #map3d {
+            position: absolute;
+            inset: 0;
+            visibility: hidden;
+        }
+        #mapArea.is-3d #map { visibility: hidden; }
+        #mapArea.is-3d #map3d { visibility: visible; }
+        #map3d .maplibregl-ctrl-bottom-left { max-width: calc(100% - 76px); }  /* チャットボタンの分をあける */
+        #map3d .maplibregl-ctrl-attrib { font-size: 10px; line-height: 1.35; }
+        #map3d .maplibregl-popup { z-index: 3; }  /* 出典表記より手前 */
+
+        .map-mode-switch {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            z-index: 900;
+            display: flex;
+            border-radius: 8px;
+            overflow: hidden;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+        }
+        .map-mode-switch button {
+            min-width: 60px;
+            min-height: 44px;
+            border: none;
+            background: white;
+            color: #2c3e50;
+            font-size: 0.95rem;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .map-mode-switch button[aria-pressed="true"] {
+            background: #4c5fd5;
+            color: white;
+        }
+        .map-mode-message {
+            position: absolute;
+            top: 62px;
+            right: 10px;
+            z-index: 900;
+            max-width: min(300px, calc(100% - 70px));
+            padding: 8px 12px;
+            border-radius: 8px;
+            background: rgba(0, 0, 0, 0.78);
+            color: white;
+            font-size: 0.85rem;
+            line-height: 1.5;
+            pointer-events: none;
         }
 
         .forecast-panel {
@@ -778,7 +836,7 @@
                 overflow: visible;
             }
 
-            #map {
+            #mapArea {
                 flex: none;
                 width: 100%;
                 height: 62vh;
@@ -1302,7 +1360,15 @@
     </div>
 
     <div class="container">
-        <div id="map"></div>
+        <div id="mapArea">
+            <div id="map"></div>
+            <div id="map3d"></div>
+            <div class="map-mode-switch" role="group" aria-label="地図の表示">
+                <button type="button" id="mapModeFlat" aria-pressed="true" onclick="closeMap3d()">平面</button>
+                <button type="button" id="mapMode3d" aria-pressed="false" onclick="openMap3d()">立体</button>
+            </div>
+            <div id="mapModeMessage" class="map-mode-message" role="status" hidden></div>
+        </div>
 
         <!-- 記録フォーム（非表示） -->
         <div id="recordFormContainer" class="record-form" style="display: none; position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 1000; max-height: 90vh; overflow-y: auto; min-width: 320px; max-width: 480px;">
@@ -1505,6 +1571,82 @@
             attribution: '© Google',
             maxZoom: 20
         }).addTo(map);
+
+        // ── 平面／立体の切り替え ──────────────────────────────────
+        // 立体地図の本体は static/js/map3d.js。「立体」を選ぶまで何も読み込まない。
+        // 立体側で何が起きても平面地図と記録の送信には影響させない。
+        const MAP3D_SCRIPT = '/static/js/map3d.js';
+        let _map3dRequest = 0;  // 読み込み中に「平面」を押したら、古い読み込みの結果を無視する
+        let _mapMessageTimer = null;
+
+        function _setMapMode(is3d, message = '', keepMessage = false) {
+            document.getElementById('mapArea').classList.toggle('is-3d', is3d);
+            document.getElementById('mapModeFlat').setAttribute('aria-pressed', String(!is3d));
+            document.getElementById('mapMode3d').setAttribute('aria-pressed', String(is3d));
+            const box = document.getElementById('mapModeMessage');
+            clearTimeout(_mapMessageTimer);
+            box.textContent = message;
+            box.hidden = !message;
+            if (message && !keepMessage) _mapMessageTimer = setTimeout(() => { box.hidden = true; }, 8000);
+        }
+
+        function _loadMap3dScript() {
+            if (window.RishiriMap3D) return Promise.resolve();
+            return new Promise((resolve, reject) => {
+                const script = document.createElement('script');
+                const fail = () => { clearTimeout(timer); script.remove(); reject(new Error('map3d.js')); };
+                const timer = setTimeout(fail, 20000);
+                script.src = MAP3D_SCRIPT;
+                script.onload = () => { clearTimeout(timer); window.RishiriMap3D ? resolve() : fail(); };
+                script.onerror = fail;
+                document.head.appendChild(script);
+            });
+        }
+
+        async function openMap3d() {
+            if (document.getElementById('mapArea').classList.contains('is-3d')) return;
+            const request = ++_map3dRequest;
+            if (!navigator.onLine) {
+                _setMapMode(false, 'オフラインのため、立体地図は表示できません。');
+                return;
+            }
+            if (addSpotMode || document.querySelector('#contourTabContent.active')) {
+                _setMapMode(false, '島内分布と干場の追加は平面地図で使います。終えてから「立体」を選んでください。');
+                return;
+            }
+            _setMapMode(false, '立体地図を読み込んでいます…', true);
+            try {
+                await _loadMap3dScript();
+                if (request !== _map3dRequest) return;
+                const shown = await window.RishiriMap3D.open(document.getElementById('map3d'), message => {
+                    if (request === _map3dRequest) _setMapMode(false, message);
+                });
+                if (shown && request === _map3dRequest) {
+                    const touch = window.matchMedia('(pointer: coarse)').matches;
+                    _setMapMode(true, touch ? '1本指で移動、2本指で拡大・回転・傾き' : 'ドラッグで移動、右ドラッグで回転・傾き、ホイールで拡大');
+                }
+            } catch (error) {
+                console.warn('立体地図を表示できません', error);
+                if (request === _map3dRequest) _setMapMode(false, '立体地図を読み込めないため、平面地図を表示しています。');
+            }
+        }
+
+        function closeMap3d(message = '') {
+            _map3dRequest++;
+            try { window.RishiriMap3D?.close(); } catch (error) { console.warn('立体地図の終了に失敗', error); }
+            _setMapMode(false, message);
+        }
+
+        // 平面地図にしかない機能を使うとき
+        function _requireFlatMap(message) {
+            if (document.getElementById('mapArea').classList.contains('is-3d')) closeMap3d(message);
+            else if (!document.getElementById('mapModeMessage').hidden) closeMap3d();
+        }
+
+        // 干場の表示・色・範囲の変更を立体地図へ伝える。開いていなければ何もしない
+        function _tellMap3d(action, ...args) {
+            try { window.RishiriMap3D?.[action](...args); } catch (error) { console.warn('立体地図の更新に失敗', error); }
+        }
 
         // 現在選択されているマーカー
         let selectedMarker = null;
@@ -1952,6 +2094,7 @@
                 marker.on('click', () => selectSpot(index));
                 spot.marker = marker;
             });
+            _tellMap3d('sync');
         }
 
         // 階層フィルタリング関数
@@ -2067,6 +2210,7 @@
 
             // 全体表示にズーム
             map.setView(RISHIRI_CENTER, 12);
+            _tellMap3d('resetView');
         }
 
         function updateDistrictOptions(selectedTown) {
@@ -2164,6 +2308,7 @@
                     markerData.visible = false;
                 }
             });
+            _tellMap3d('sync');
 
             // フィルタリングされた範囲にズーム
             if (filteredMarkers.length > 0) {
@@ -2185,6 +2330,7 @@
                 padding: [50, 50],
                 maxZoom: 16
             });
+            _tellMap3d('fit', markerData.map(data => data.spot));
         }
 
         // 全マーカーを表示
@@ -2196,6 +2342,7 @@
                 }
                 markerData.visible = true;
             });
+            _tellMap3d('sync');
         }
 
         // パンくずナビゲーション更新
@@ -2268,6 +2415,7 @@
                 fillColor: '#ff6b6b',
                 radius: 12
             });
+            _tellMap3d('sync');
 
             selectedSpot = spot;
 
@@ -4490,6 +4638,7 @@
             const instructions = document.getElementById('addSpotInstructions');
 
             if (addSpotMode) {
+                _requireFlatMap('干場の追加は平面地図で行います。');
                 btn.textContent = '❌ 追加モードを終了';
                 btn.style.background = '#dc3545';
                 instructions.style.display = 'block';
@@ -5523,6 +5672,7 @@
                     fillOpacity: 0.8,
                 });
             });
+            _tellMap3d('sync');
         }
 
         function cleanupFieldLayers() {
@@ -5572,6 +5722,7 @@
 
             // 島内分布タブに切り替えた時、自動読み込み
             if (tabName === 'contour') {
+                _requireFlatMap('島内分布は平面地図で表示します。');
                 initFieldTab();
             }
             // 季節予報タブに切り替えた時、最新データを取得
