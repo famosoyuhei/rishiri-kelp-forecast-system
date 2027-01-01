@@ -5,7 +5,7 @@
 プロジェクトルートで `claude` を起動し、以下のように依頼してください：
 
 ```bash
-cd /path/to/rishiri_konbu_weather_tool
+# このリポジトリの直下（start.py がある場所）へ移動してから
 claude
 ```
 
