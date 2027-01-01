@@ -647,6 +647,10 @@ if elevation > 10: humidity -= elevation / 100 * 1.0  # 標高効果
 - 乾燥記録だけは、サーバーに保存できなかったとき端末に仮保存し、アプリを開いている間に自動で送信する（干場の追加・削除などは対象外）。条件は[system_specification.md](system_specification.md)の「オフラインでの乾燥記録」。変更したら `node scripts/test_offline_record_sync.mjs` を実行
 - 接続状態のリアルタイム表示
 
+### 5-b. 立体地図（試作・2027年1月）
+
+「平面／立体」の切り替え。平面が既定で、立体は選ばれたときだけ `static/js/map3d.js` を読み込む。干場の状態は平面地図の `allMarkers` が正なので、**マーカーの表示・色を変える処理を足したら `_tellMap3d('sync')` も呼ぶこと**。立体用のファイルは事前保存しない。詳細は[system_specification.md](system_specification.md)の「立体地図」。変更したら `node scripts/test_map3d.mjs` を実行。
+
 ### 6. 通知システム（v2.6.8 時点: LINEに統一）
 
 > ⚠️ v2.6.5 でWeb Notifications API（アプリ内通知）は**完全廃止**。

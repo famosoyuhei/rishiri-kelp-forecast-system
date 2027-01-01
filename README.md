@@ -103,6 +103,7 @@ rishiri-kelp-forecast-system/
 ├── offline.html                オフライン対応ページ
 ├── all_spots_array.js          干場データ（334地点）
 ├── service-worker.js           PWA Service Worker
+├── static/js/map3d.js          立体地図（試作）
 ├── app_icon.png                アプリロゴ
 │
 ├── hoshiba_spots.csv           干場データベース（334地点）
