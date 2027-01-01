@@ -828,7 +828,7 @@
                 transform: rotate(180deg);
             }
 
-            /* ③ エマグラム/等値線 折りたたみ */
+            /* ③ エマグラム 折りたたみ */
             .mobile-expert-toggle {
                 display: flex;
                 align-items: center;
@@ -1458,8 +1458,6 @@
                 </div><!-- /emagramBody -->
             </div>
 
-            <!-- 旧等値線マップセクション (v2.6.1で廃止: 500hPa渦度・700hPa鉛直流はmatplotlib廃止により削除済み) -->
-
             <!-- JMAリアルタイムアメダス実測値バー（干場選択時に更新） -->
             <div id="amedasRealtimeBar" style="display:none; margin:6px 0 10px; padding:7px 12px; background:#f0f7ff; border:1px solid #b3d1f0; border-radius:8px; font-size:0.78rem; color:#1e3a5f; line-height:1.7;">
             </div>
@@ -2032,14 +2030,13 @@
             btn.setAttribute('aria-expanded', String(isOpen));
         }
 
-        // ③ スマホ専門セクション折りたたみ（エマグラム/等値線）
+        // ③ スマホ専門セクション折りたたみ（エマグラム）
         function toggleMobileExpert(bodyId, btn) {
             const body = document.getElementById(bodyId);
             if (!body) return;
             const isOpen = body.classList.toggle('open');
             const labelMap = {
                 emagramBody:  ['エマグラムを見る',    'エマグラムを閉じる'],
-                contourBody:  ['等値線マップを見る',  '等値線マップを閉じる'],
             };
             const labels = labelMap[bodyId] || ['詳細を見る', '閉じる'];
             const labelEl = btn.querySelector('[id$="ToggleLabel"]');
@@ -4874,78 +4871,6 @@
         }
 
         // ============================================================
-        // 等値線マップ表示機能
-        // ============================================================
-
-        let currentContourType = '500hpa';
-        let currentContourTime = 0;
-        let calibrationData = null;
-
-        // 予報補正情報を取得
-        async function loadCalibrationData() {
-            try {
-                const response = await fetch('/api/forecast_calibration');
-                calibrationData = await response.json();
-                updateCalibrationDisplay();
-            } catch (error) {
-                console.error('補正情報の取得に失敗:', error);
-            }
-        }
-
-        // 補正情報の表示を更新
-        function updateCalibrationDisplay() {
-            if (!calibrationData) return;
-
-            const detailsDiv = document.getElementById('calibrationDetails');
-            const weights = calibrationData.weights;
-
-            detailsDiv.innerHTML = `
-                <div style="margin-top: 8px;">
-                    <div style="margin-bottom: 5px;">
-                        <strong>500hPa 渦度:</strong>
-                        信頼度 ${(weights.vorticity_500hPa * 100).toFixed(0)}%
-                        ${weights.vorticity_500hPa < 0.5 ? '⚠️ 要注意' : '✓ 使用可'}
-                    </div>
-                    <div>
-                        <strong>700hPa 鉛直流:</strong>
-                        信頼度 ${(weights.omega_700hPa * 100).toFixed(0)}%
-                        ${weights.omega_700hPa < 0.5 ? '⚠️ 要注意' : '✓ 使用可'}
-                    </div>
-                </div>
-            `;
-        }
-
-        // 等値線マップの種類を切り替え
-        function showContourMap(type) {
-            currentContourType = type;
-
-            // ボタンのスタイルを更新
-            document.getElementById('contour500Btn').style.background = type === '500hpa' ? '#667eea' : '#e9ecef';
-            document.getElementById('contour500Btn').style.color = type === '500hpa' ? 'white' : '#333';
-            document.getElementById('contour700Btn').style.background = type === '700hpa' ? '#667eea' : '#e9ecef';
-            document.getElementById('contour700Btn').style.color = type === '700hpa' ? 'white' : '#333';
-
-            // マップ画像を更新
-            updateContourImage();
-        }
-
-        // 等値線マップ画像を更新
-        function updateContourImage() {
-            const img = document.getElementById('contourMapImage');
-            const caption = document.getElementById('contourMapCaption');
-
-            const timeStr = `t${String(currentContourTime).padStart(4, '0')}`;
-
-            if (currentContourType === '500hpa') {
-                img.src = `/api/contour/contour_500hpa_${timeStr}.png`;
-                caption.textContent = '500hPa 高度場・相対渦度';
-            } else {
-                img.src = `/api/contour/contour_700hpa_omega_${timeStr}.png`;
-                caption.textContent = '700hPa 高度場・鉛直P速度';
-            }
-        }
-
-        // ============================================================
         // エマグラム表示機能
         // ============================================================
 
@@ -5483,7 +5408,7 @@
             infoDiv.innerHTML = analysisHTML;
         }
 
-        // 干場選択時にエマグラムと等値線マップを表示
+        // 干場選択時にエマグラムを表示
         const originalSelectSpot = selectSpot;
         selectSpot = function(spotId) {
             originalSelectSpot(spotId);
@@ -5497,17 +5422,6 @@
 
             // エマグラムデータを読み込み
             loadEmagramData();
-
-            // 等値線マップセクションを表示
-            document.getElementById('contourMapSection').style.display = 'block';
-
-            // 初回ロード時
-            if (!calibrationData) {
-                loadCalibrationData();
-            }
-
-            // 最初のマップを表示
-            showContourMap('500hpa');
         };
 
         // サイドバータブ切り替え機能
@@ -6222,242 +6136,6 @@
 
         // TODO: 将来拡張 — Windy風粒子アニメーション（Canvas/WebGL）
 
-        // =========================================================
-        // 旧等値線関数（互換用・新UIからは呼ばない）
-        // =========================================================
-        function updateContourTimeOptions() {
-            const categoryEl = document.getElementById('contourCategory');
-            const timeSelect  = document.getElementById('contourTime');
-            if (!categoryEl || !timeSelect) return;  // DOM removed in new UI
-            const category = categoryEl.value;
-
-            if (!category) {
-                timeSelect.innerHTML = '<option value="">-- カテゴリーを先に選択 --</option>';
-                return;
-            }
-
-            // 地上レベルか海域レベルか高層レベルかを判定
-            const isSurface = ['temperature', 'humidity', 'pressure', 'wind', 'precipitation'].includes(category);
-            const isMarine = ['wave_height', 'wave_direction_period'].includes(category);
-            const isUpperAir = ['vorticity_500hpa', 'omega_700hpa', 'theta_e_850hpa',
-                                'jet_stream_300hpa', 'height_anomaly_200hpa'].includes(category);
-
-            let options = '';
-
-            if (isSurface || isMarine) {
-                // 地上レベル・海域レベル（漁師向け）：1時間刻み、0-168時間（7日間）
-                options += '<optgroup label="短期詳細（1時間刻み、0-48時間）">';
-                options += '<option value="0">現在</option>';
-                for (let h = 1; h <= 48; h++) {
-                    options += `<option value="${h}">${h}時間後</option>`;
-                }
-                options += '</optgroup>';
-
-                options += '<optgroup label="週間予報（1時間刻み、49-168時間）">';
-                for (let h = 49; h <= 168; h++) {
-                    const days = Math.floor(h / 24);
-                    const hours = h % 24;
-                    options += `<option value="${h}">${h}時間後 (${days}日${hours}時間後)</option>`;
-                }
-                options += '</optgroup>';
-            } else if (isUpperAir) {
-                // 高層レベル（専門家向け）：3時間刻み、0-384時間（16日間）
-                options += '<optgroup label="短期予報（3時間刻み、0-72時間）">';
-                options += '<option value="0">現在</option>';
-                for (let h = 3; h <= 72; h += 3) {
-                    options += `<option value="${h}">${h}時間後</option>`;
-                }
-                options += '</optgroup>';
-
-                options += '<optgroup label="週間予報（3時間刻み、75-168時間）">';
-                for (let h = 75; h <= 168; h += 3) {
-                    const days = Math.floor(h / 24);
-                    options += `<option value="${h}">${h}時間後 (${days}日目)</option>`;
-                }
-                options += '</optgroup>';
-
-                options += '<optgroup label="長期傾向（3時間刻み、171-384時間・参考）">';
-                for (let h = 171; h <= 384; h += 3) {
-                    const days = Math.floor(h / 24);
-                    options += `<option value="${h}">${h}時間後 (${days}日目・参考)</option>`;
-                }
-                options += '</optgroup>';
-            }
-
-            timeSelect.innerHTML = options;
-        }
-
-        // 等値線解析マップを読み込み（互換用 — 新UIからは呼ばない）
-        async function loadContourAnalysis() {
-            // v2.6.1: /api/analysis/contours は廃止（HTTP 410）。
-            // contourCategory/contourTime DOM要素も削除済みのため、この関数は呼ばれない。
-            // 島内分布タブの loadFieldScore() / loadFieldWind() 等を使用してください。
-            const categoryEl = document.getElementById('contourCategory');
-            const timeEl = document.getElementById('contourTime');
-            if (!categoryEl || !timeEl) return;  // DOM removed in v2.6.1
-
-            const displayDiv = document.getElementById('contourMapDisplay');
-            const imageDiv = document.getElementById('contourMapImage');
-            if (displayDiv) displayDiv.style.display = 'block';
-            if (imageDiv) {
-                imageDiv.textContent = '';
-                const msg = document.createElement('p');
-                msg.style.color = '#e67e22';
-                msg.textContent = 'この機能は廃止されました。「島内分布」タブをご利用ください。';
-                imageDiv.appendChild(msg);
-            }
-            // 旧APIへのリクエストは送らない（HTTP 410 を回避）
-
-            try {
-                // v2.6.1 以降: この try ブロックは実行されない（上の return で抜ける）
-                const response = await fetch(`/api/analysis/field?type=score&day=0&hour=10`);
-                const data = await response.json();
-
-                if (data.status === 'deprecated') {
-                    // M-5: matplotlib廃止カテゴリーは 410 が返る → 誘導メッセージを表示
-                    imageDiv.innerHTML = `
-                        <div style="background:#fff8e1;padding:20px;border-radius:8px;text-align:center;border:1px solid #f0c040;">
-                            <p style="font-size:1rem;color:#7a6000;margin:0 0 8px;">このカテゴリーの等値線図は廃止されました。</p>
-                            <p style="font-size:0.85rem;color:#999;margin:0;">「島内分布」タブの <strong>スコア/風速/湿度/気温/日射</strong> 分布図をご利用ください。</p>
-                        </div>`;
-                } else if (data.status === 'success') {
-                    // 画像表示
-                    if (data.visualization_url) {
-                        imageDiv.innerHTML = `
-                            <img src="${data.visualization_url}"
-                                 alt="${data.map_type}解析図"
-                                 style="max-width: 100%; border-radius: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.1);">
-                        `;
-                    } else if (data.contour_data) {
-                        // データのみの場合はテキスト表示
-                        imageDiv.innerHTML = `
-                            <div style="background: white; padding: 15px; border-radius: 8px; text-align: left; max-height: 300px; overflow-y: auto;">
-                                <pre style="margin: 0; font-size: 0.75rem;">${JSON.stringify(data.contour_data, null, 2)}</pre>
-                            </div>
-                        `;
-                    } else if (data.parameter) {
-                        // APIからパラメータ情報が返された場合
-                        let valueDisplay = '';
-                        if (data.value !== undefined && data.value !== null) {
-                            valueDisplay = `<p style="font-size: 1.2rem; color: #667eea; margin: 10px 0;"><strong>${data.value} ${data.unit || ''}</strong></p>`;
-                        } else if (data.wind_speed !== undefined || data.wind_direction !== undefined) {
-                            valueDisplay = `<p style="font-size: 1.2rem; color: #667eea; margin: 10px 0;"><strong>風速: ${data.wind_speed || '--'} ${data.unit || 'm/s'} / 風向: ${data.wind_direction || '--'}°</strong></p>`;
-                        } else if (data.wave_height !== undefined) {
-                            valueDisplay = `<p style="font-size: 1.2rem; color: #667eea; margin: 10px 0;"><strong>${data.wave_height || '--'} ${data.unit || 'm'}</strong></p>`;
-                            if (data.work_safety) {
-                                valueDisplay += `<p style="margin: 10px 0; padding: 10px; background: ${data.work_safety.includes('危険') ? '#fee' : data.work_safety.includes('注意') ? '#ffe' : '#efe'}; border-radius: 5px;"><strong>作業安全度:</strong> ${data.work_safety}</p>`;
-                            }
-                        } else if (data.temperature_500hpa !== undefined) {
-                            valueDisplay = `<p style="font-size: 1.2rem; color: #667eea; margin: 10px 0;"><strong>500hPa気温: ${data.temperature_500hpa}°C</strong></p>`;
-                        } else if (data.temperature_700hpa !== undefined) {
-                            valueDisplay = `<p style="font-size: 1.2rem; color: #667eea; margin: 10px 0;"><strong>700hPa気温: ${data.temperature_700hpa}°C</strong></p>`;
-                        } else if (data.equivalent_potential_temperature !== undefined) {
-                            valueDisplay = `<p style="font-size: 1.2rem; color: #667eea; margin: 10px 0;"><strong>相当温位: ${data.equivalent_potential_temperature} K</strong></p>`;
-                        }
-
-                        imageDiv.innerHTML = `
-                            <div style="background: white; padding: 20px; border-radius: 8px; text-align: center;">
-                                <p style="font-size: 0.9rem; color: #666; margin-bottom: 5px;">${data.parameter}</p>
-                                ${valueDisplay}
-                                ${data.message ? `<p style="font-size: 0.85rem; color: #666; margin-top: 10px;">${_esc(data.message)}</p>` : ''}
-                            </div>
-                        `;
-                    } else {
-                        imageDiv.innerHTML = '<p style="color: #dc3545;">解析データが見つかりませんでした</p>';
-                    }
-
-                    // メタデータ表示
-                    const categoryInfo = {
-                        'temperature': { name: '等温線（気温分布）', level: '地上', interval: '1時間刻み' },
-                        'humidity': { name: '等湿線（湿度分布）', level: '地上', interval: '1時間刻み' },
-                        'pressure': { name: '等圧線（気圧分布）', level: '地上', interval: '1時間刻み' },
-                        'wind': { name: '風向・風速場', level: '地上', interval: '1時間刻み' },
-                        'precipitation': { name: '降水量分布', level: '地上', interval: '1時間刻み' },
-                        'wave_height': { name: '有義波高分布', level: '海面', interval: '1時間刻み' },
-                        'wave_direction_period': { name: '波向・波周期場', level: '海面', interval: '1時間刻み' },
-                        'vorticity_500hpa': { name: '渦度場', level: '500hPa', interval: '3時間刻み' },
-                        'omega_700hpa': { name: '鉛直流', level: '700hPa', interval: '3時間刻み' },
-                        'theta_e_850hpa': { name: '相当温位（湿舌検出）', level: '850hPa', interval: '3時間刻み' },
-                        'jet_stream_300hpa': { name: 'ジェット気流', level: '300hPa', interval: '3時間刻み' },
-                        'height_anomaly_200hpa': { name: '高度偏差（ブロッキング検出）', level: '200hPa', interval: '3時間刻み' }
-                    };
-
-                    const info = categoryInfo[category] || { name: category, level: '不明', interval: '不明' };
-                    const timeOffsetNum = parseInt(timeOffset);
-                    const timeLabel = timeOffsetNum === 0 || timeOffset === 'current' ? '現在' : `${timeOffset}時間後`;
-                    const days = Math.floor(timeOffsetNum / 24);
-                    const hours = timeOffsetNum % 24;
-
-                    // 予報精度の評価
-                    let accuracyNote = '';
-                    if (timeOffsetNum <= 72) {
-                        accuracyNote = '<span style="color: #28a745;">●</span> 高精度（短期予報）';
-                    } else if (timeOffsetNum <= 168) {
-                        accuracyNote = '<span style="color: #ffc107;">●</span> 中精度（週間予報）';
-                    } else {
-                        accuracyNote = '<span style="color: #dc3545;">●</span> 参考程度（長期傾向）';
-                    }
-
-                    metadataDiv.innerHTML = `
-                        <div><strong>解析カテゴリー:</strong> ${info.name}</div>
-                        <div><strong>気圧面:</strong> ${info.level}</div>
-                        <div><strong>時間分解能:</strong> ${info.interval}</div>
-                        <div><strong>解析時刻:</strong> ${timeLabel} ${days > 0 ? `(${days}日${hours}時間後)` : ''} (JST)</div>
-                        <div><strong>予報精度:</strong> ${accuracyNote}</div>
-                        <div><strong>対象エリア:</strong> 利尻島全域</div>
-                        ${data.grid_resolution ? `<div><strong>格子解像度:</strong> ${data.grid_resolution}</div>` : ''}
-                        ${data.interpolation_method ? `<div><strong>補間手法:</strong> ${data.interpolation_method}</div>` : ''}
-                        ${data.data_source ? `<div><strong>データソース:</strong> ${data.data_source}</div>` : ''}
-                        ${data.parameter ? `<div><strong>パラメータ:</strong> ${data.parameter} (${data.unit || ''})</div>` : ''}
-                        ${data.equivalent_potential_temperature ? `<div><strong>相当温位値:</strong> ${data.equivalent_potential_temperature.toFixed(1)} K</div>` : ''}
-                        ${data.jet_intensity ? `<div><strong>ジェット強度:</strong> ${data.jet_intensity}</div>` : ''}
-                        ${data.wind_speed_ms ? `<div><strong>風速:</strong> ${data.wind_speed_ms.toFixed(1)} m/s</div>` : ''}
-                        ${data.height_anomaly !== undefined && data.height_anomaly !== null ? `<div><strong>高度偏差:</strong> ${data.height_anomaly > 0 ? '+' : ''}${data.height_anomaly.toFixed(0)} m</div>` : ''}
-                        ${data.anomaly_category ? `<div><strong>偏差評価:</strong> ${data.anomaly_category}</div>` : ''}
-                        ${data.wave_height !== undefined && data.wave_height !== null ? `<div><strong>有義波高:</strong> ${data.wave_height.toFixed(2)} m</div>` : ''}
-                        ${data.work_safety ? `<div><strong>作業安全度:</strong> ${data.work_safety}</div>` : ''}
-                        ${data.wave_period ? `<div><strong>波周期:</strong> ${data.wave_period.toFixed(1)} 秒</div>` : ''}
-                        ${data.wave_direction ? `<div><strong>波向:</strong> ${data.wave_direction.toFixed(0)}°</div>` : ''}
-                        ${data.swell_condition ? `<div><strong>うねり状態:</strong> ${data.swell_condition}</div>` : ''}
-                        ${data.message ? `<div style="margin-top: 10px; padding: 8px; background: #e7f3ff; border-radius: 5px; color: #004085; font-size: 0.75rem;">💡 ${data.message}</div>` : ''}
-                        ${timeOffsetNum > 168 ? `
-                            <div style="margin-top: 10px; padding: 8px; background: #f8d7da; border-radius: 5px; color: #721c24; font-size: 0.75rem;">
-                                ⚠️ 8日目以降の予報は精度が低下します。長期的な気圧配置パターンの傾向把握にご利用ください。
-                            </div>
-                        ` : ''}
-                    `;
-                } else {
-                    const p = document.createElement('p');
-                    p.style.color = '#dc3545';
-                    p.textContent = 'エラー: ' + (data.message || '解析図の読み込みに失敗しました');
-                    imageDiv.textContent = '';
-                    imageDiv.appendChild(p);
-                }
-            } catch (error) {
-                console.error('等値線解析エラー:', error);
-                const p = document.createElement('p');
-                p.style.color = '#dc3545';
-                p.textContent = 'エラー: ' + error.message;
-                imageDiv.textContent = '';
-                imageDiv.appendChild(p);
-            }
-        }
-
-        // カテゴリーや時刻が変更されたときに自動更新（オプション）
-        function updateContourDisplay() {
-            const category = document.getElementById('contourCategory').value;
-            const time = document.getElementById('contourTime').value;
-
-            if (category && time) {
-                // 自動読み込みは行わず、ボタンクリックを促す
-                const displayDiv = document.getElementById('contourMapDisplay');
-                if (displayDiv.style.display === 'block') {
-                    // 既に表示されている場合は自動更新
-                    loadContourAnalysis();
-                }
-            }
-        }
-
         // グローバル関数として公開（popup内で使用するため）
         window.selectSpot = selectSpot;
         window.submitFeedback = submitFeedback;
@@ -6467,8 +6145,6 @@
         window.submitRecord = submitRecord;
         window.closeRecordForm = closeRecordForm;
         window.switchSidebarTab = switchSidebarTab;
-        window.loadContourAnalysis = loadContourAnalysis;
-        window.updateContourDisplay = updateContourDisplay;
         window.initFieldTab = initFieldTab;
         window.selectFieldDay = selectFieldDay;
         window.selectFieldHour = selectFieldHour;
