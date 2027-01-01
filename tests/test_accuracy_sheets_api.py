@@ -1,4 +1,5 @@
 import pandas as pd
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
 
@@ -6,8 +7,19 @@ import json
 TMP_DIR = Path(__file__).parent / "_tmp_accuracy_sheets"
 
 
+def _fix_today(monkeypatch, start):
+    """今日を2026-06-20に固定する。2026-06-10の行が days=90 の範囲から外れないように。"""
+    class _FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 6, 20, 12, 0, 0, tzinfo=timezone(timedelta(hours=9)))
+    monkeypatch.setattr(start, "datetime", _FakeDatetime)
+
+
 def test_accuracy_sheets_rows_include_upsert_key(monkeypatch):
     import start
+
+    _fix_today(monkeypatch, start)
 
     feedback_file = TMP_DIR / "feedback_log_rows.csv"
     spots_file = TMP_DIR / "hoshiba_spots_rows.csv"
@@ -64,6 +76,8 @@ def test_accuracy_sheets_rows_include_upsert_key(monkeypatch):
 
 def test_accuracy_sheets_summary_includes_summary_keys(monkeypatch):
     import start
+
+    _fix_today(monkeypatch, start)
 
     feedback_file = TMP_DIR / "feedback_log_summary.csv"
     spots_file = TMP_DIR / "hoshiba_spots_summary.csv"
@@ -154,6 +168,8 @@ def test_accuracy_sheets_summary_includes_summary_keys(monkeypatch):
 def test_accuracy_reliability_reports_recent_completeness(monkeypatch):
     import start
 
+    _fix_today(monkeypatch, start)
+
     feedback_file = TMP_DIR / "feedback_log_reliability.csv"
     spots_file = TMP_DIR / "hoshiba_spots_reliability.csv"
 
@@ -221,6 +237,8 @@ def test_accuracy_reliability_reports_recent_completeness(monkeypatch):
 
 def test_deleted_spot_keeps_snapshot_metadata(monkeypatch):
     import start
+
+    _fix_today(monkeypatch, start)
 
     feedback_file = TMP_DIR / "feedback_log_deleted.csv"
     spots_file = TMP_DIR / "hoshiba_spots_deleted.csv"

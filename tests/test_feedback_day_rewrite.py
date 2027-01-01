@@ -142,7 +142,7 @@ def test_concurrent_record_and_compare_lose_nothing(env):
 
 def test_redis_blob_round_trip(env, monkeypatch):
     text = "date,spot_name\n" + "2026-07-14,干場\n" * 5000
-    env.write_text(text, encoding="utf-8")
+    env.write_text(text, encoding="utf-8", newline="\n")
     sent = []
     monkeypatch.setattr(start, "_obs_redis_set", lambda key, data, ttl=0: sent.append(data) or True)
     assert start._feedback_log_redis_save(str(env))

@@ -131,6 +131,8 @@ def test_spot_on_a_failed_tile_is_missing_not_dry(jma):
     _tile(0, bit_depth=2),                                 # 対応していない形式
     _tile(0, row_filter=2),                                # 対応していないフィルター
     _tile(12),                                             # パレットにない色
+], ids=[  # 中身を名前にすると長すぎて、Windowsの環境変数の上限を超える
+    "truncated", "not_png", "small_not_png", "empty", "bit_depth", "row_filter", "unknown_color",
 ])
 def test_undecodable_tile_is_missing_not_dry(jma, body):
     jma.tiles[EAST_TILE] = body

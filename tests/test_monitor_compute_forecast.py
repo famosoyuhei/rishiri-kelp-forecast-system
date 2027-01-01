@@ -327,6 +327,12 @@ def test_main_sends_alert_when_secret_present(monkeypatch):
 
 def test_main_healthy_run_sends_nothing_even_with_secret_present(monkeypatch):
     now = datetime(2026, 12, 13, 6, 0, 0, tzinfo=timezone.utc)
+
+    class _FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+    monkeypatch.setattr(m, "datetime", _FakeDatetime)  # main() reads the real clock
     recent = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
     runs = [_run(run_id=100, conclusion="success", updated_at=recent)]
     jobs_by_run = {100: [{"id": 9001, "name": "compute"}]}
