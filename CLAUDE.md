@@ -32,7 +32,7 @@
 | 予報精度検証・AMeDAS 分析 | `research-archive` | `C:\Users\ichry\.codex-worktrees\rishiri_konbu_weather_tool\research-archive` |
 | Google Sheets 連携（`rishiri_sheets_sync.py` + GitHub Actions。n8nは置き換え済み） | `accuracy-analysis` | `C:\Users\ichry\.codex-worktrees\rishiri_konbu_weather_tool\accuracy-analysis` |
 | LP・チラシ・QR コード・ユーザー案内 | `marketing` | `C:\Users\ichry\.codex-worktrees\rishiri_konbu_weather_tool\marketing` |
-| 上記を横断する変更 | デスクトップ完全 WT | `C:\Users\ichry\Desktop\rishiri_konbu_weather_tool` |
+| 上記を横断する変更 | デスクトップ完全 WT | AIチームフォルダ内の `06_開発部\干場アプリ\アプリ本体`（2027-01-01に移動・統合。旧 `Desktop\rishiri_konbu_weather_tool` は再作成しない） |
 
 各ワークツリーの詳細ルール・チェックリストは **`README_WORKTREE.md`**（各ワークツリー直下）を参照してください。
 
