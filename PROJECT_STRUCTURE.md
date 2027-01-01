@@ -19,6 +19,7 @@ rishiri-kelp-forecast-system/
 │
 ├── all_spots_array.js               干場データ（334地点、4ファイル同期対象）
 ├── service-worker.js                PWA Service Worker
+├── static/js/map3d.js               立体地図（試作。「立体」を選んだときだけ読み込む）
 ├── app_icon.png                     アプリロゴ
 │
 ├── hoshiba_spots.csv                干場データベース（334地点、4ファイル同期対象）

@@ -40,6 +40,15 @@ const OPTIONAL_RESOURCES = [
 // redirects them to /kelp_drying_map.
 const MAP_PATHS = ['/', '/map', '/drying-map', '/mobile', '/kelp_drying_map'];
 
+// The 3D map (static/js/map3d.js) needs a connection, and the page goes back to
+// the flat map without one. Nothing of it is saved here: not its tiles, which
+// would fill the storage, and not MapLibre (about 1 MB).
+const NOT_SAVED = [
+    'https://cyberjapandata.gsi.go.jp/',
+    'https://unpkg.com/maplibre-gl@',
+    `${BASE_URL}/static/js/map3d.js`
+];
+
 // What a required file must look like before it is saved. A server can answer
 // "200 OK" with a maintenance page, and saving that would replace a working copy
 // or leave the map without spots. Own files are listed by path. Every required
@@ -178,7 +187,11 @@ self.addEventListener('activate', event => {
 self.addEventListener('fetch', event => {
     const { request } = event;
     const url = new URL(request.url);
-    
+
+    if (NOT_SAVED.some(prefix => request.url.startsWith(prefix))) {
+        return; // the browser handles it as if there were no worker
+    }
+
     // Handle page loads
     if (request.destination === 'document') {
         event.respondWith(handlePageRequest(event));

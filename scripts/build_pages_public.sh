@@ -24,7 +24,7 @@ PUBLIC_DIR="$ROOT_DIR/public"
 cd "$ROOT_DIR"
 
 rm -rf "$PUBLIC_DIR"
-mkdir -p "$PUBLIC_DIR/static/icons"
+mkdir -p "$PUBLIC_DIR/static/icons" "$PUBLIC_DIR/static/js"
 
 # Top-level static files start.py serves as-is (docs/cloudflare_delivery_migration_design.md §1.3).
 TOP_LEVEL_FILES=(
@@ -61,6 +61,14 @@ for f in "${ICON_FILES[@]}"; do
   fi
   cp "$f" "$PUBLIC_DIR/$f"
 done
+
+# The 3D map, loaded only when the user picks it (Flask serves static/ itself).
+MAP3D_FILE=static/js/map3d.js
+if [[ ! -f "$MAP3D_FILE" ]]; then
+  echo "build_pages_public.sh: expected file '$MAP3D_FILE' is missing from repo root" >&2
+  exit 1
+fi
+cp "$MAP3D_FILE" "$PUBLIC_DIR/$MAP3D_FILE"
 
 # Clean-URL rewrites (/, /map, /dashboard, ... -> the files above).
 cp "$ROOT_DIR/cloudflare/_redirects" "$PUBLIC_DIR/_redirects"

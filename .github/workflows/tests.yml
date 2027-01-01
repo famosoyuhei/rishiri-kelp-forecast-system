@@ -54,6 +54,7 @@ jobs:
         failed=0
         for f in scripts/test_*.mjs; do
           [ "$f" = scripts/test_offline_precache.mjs ] && continue  # offline ジョブで実行
+          [ "$f" = scripts/test_map3d.mjs ] && continue  # offline ジョブで実行
           echo "== $f"
           node "$f" || { echo "::error file=$f::failed"; failed=1; }
         done
@@ -76,3 +77,7 @@ jobs:
 
     - name: scripts/test_offline_precache.mjs
       run: node scripts/test_offline_precache.mjs
+
+    - name: scripts/test_map3d.mjs
+      if: ${{ !cancelled() }}
+      run: node scripts/test_map3d.mjs
