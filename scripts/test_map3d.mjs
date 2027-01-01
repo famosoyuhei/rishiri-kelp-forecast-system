@@ -108,11 +108,7 @@ async function open(t, { worker = false, before } = {}) {
   await context.route(TILES, answerTile);
   const page = env.page = await context.newPage();
   page.on('request', r => env.requests.push(r.url()));
-  page.on('pageerror', e => {
-    // Every click on a spot ends in this error, with or without the 3D map:
-    // selectSpot() looks for #contourMapSection, which the page no longer has.
-    if (e.message !== "Cannot read properties of null (reading 'style')") env.errors.push(e.message);
-  });
+  page.on('pageerror', e => env.errors.push(e.message));
   page.on('dialog', d => { env.alerts.push(d.message()); d.accept().catch(() => {}); });
   if (before) await before(context, page, env);
   await page.goto(env.url);

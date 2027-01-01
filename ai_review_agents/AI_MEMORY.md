@@ -966,7 +966,7 @@ Redis SET失敗（10MB上限超過によるもの）が一度も回復してお�
 - 地理院タイルは、データのない沖合で404を返す（CORSヘッダーつき）。404は正常、通信エラーと5xxだけを失敗に数える。
 - MapLibreはv6ではなくv5を使う。v6はES Modules専用でワーカーが別ファイルになり、`<script integrity>` の1ファイルで読めない。
 - 平面地図は `visibility: hidden` で隠す。`display: none` にすると大きさが0になり、絞り込みの `fitBounds` が狂う。
-- **既存の不具合（未対応）**: 干場を選ぶたびに `selectSpot()` の途中で例外が出る。画面から消えた `contourMapSection` を参照しているため。その後の `loadCalibrationData()` と `showContourMap()` は実行されていない。
+- **干場を選ぶたびに出た例外（`contourMapSection` の参照）は解決済み**（2027-01-02、PR #63）。`test_map3d.mjs` でこのエラーを無視していた箇所も外した。
 - 未確認: iPhone・Androidの実機（動作の軽さ、指での操作）。
 
 ### 2027-01-01 作業フォルダの移動と、気象研究週報の自動評価（T-028）
