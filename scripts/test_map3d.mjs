@@ -104,6 +104,12 @@ async function open(t, { worker = false, before } = {}) {
   const context = await browser.newContext({ viewport: { width: 1000, height: 800 }, serviceWorkers: worker ? 'allow' : 'block' });
   t.cleanup.push(async () => { await context.close(); server.close(); });
   await context.addInitScript(() => localStorage.setItem('hoshibaDisclaimerAccepted', 'true'));
+  // The message above the map hides itself after 8 seconds. On a busy machine
+  // that can happen before it is read here, so it stays in these tests.
+  await context.addInitScript(() => {
+    const original = window.setTimeout;
+    window.setTimeout = (run, delay, ...rest) => (delay === 8000 ? 0 : original.call(window, run, delay, ...rest));
+  });
   await context.route('**://mt1.google.com/**', route => route.abort());
   await context.route(TILES, answerTile);
   const page = env.page = await context.newPage();
