@@ -104,15 +104,17 @@ async function open(t, { worker = false, before } = {}) {
   const context = await browser.newContext({ viewport: { width: 1000, height: 800 }, serviceWorkers: worker ? 'allow' : 'block' });
   t.cleanup.push(async () => { await context.close(); server.close(); });
   await context.addInitScript(() => localStorage.setItem('hoshibaDisclaimerAccepted', 'true'));
+  // The message above the map hides itself after 8 seconds. On a busy machine
+  // that can happen before it is read here, so it stays in these tests.
+  await context.addInitScript(() => {
+    const original = window.setTimeout;
+    window.setTimeout = (run, delay, ...rest) => (delay === 8000 ? 0 : original.call(window, run, delay, ...rest));
+  });
   await context.route('**://mt1.google.com/**', route => route.abort());
   await context.route(TILES, answerTile);
   const page = env.page = await context.newPage();
   page.on('request', r => env.requests.push(r.url()));
-  page.on('pageerror', e => {
-    // Every click on a spot ends in this error, with or without the 3D map:
-    // selectSpot() looks for #contourMapSection, which the page no longer has.
-    if (e.message !== "Cannot read properties of null (reading 'style')") env.errors.push(e.message);
-  });
+  page.on('pageerror', e => env.errors.push(e.message));
   page.on('dialog', d => { env.alerts.push(d.message()); d.accept().catch(() => {}); });
   if (before) await before(context, page, env);
   await page.goto(env.url);

@@ -119,6 +119,13 @@
 
 ## 💬 セッションログ（新しい順）
 
+### 2027-01-02（干場を選ぶたびに例外が出る不具合の修正・旧等値線マップの残骸を削除）
+
+- **原因**: v2.6.1で `#contourMapSection` をHTMLから消したのに、`selectSpot()` を包む処理が参照し続けていた。旧等値線マップのJS（`showContourMap()`・`loadCalibrationData()`・`loadContourAnalysis()` など）はすべて廃止済みと確認して削除した。
+- **影響**: 例外は呼び出し元も止めていた。ポップアップの「LINE通知登録」を押しても、登録欄へのスクロールと呼び名欄へのフォーカスが動いていなかった（修正後は動く）。
+- **要素をHTMLから消すときは、その `id` をJSでも検索すること。** 干場選択まわりは `node scripts/test_select_spot_elements.mjs` で検出できる。
+- **未対応**: `start.py` の `/api/forecast_calibration` は画面から呼ばれなくなった（APIは残した）。
+
 ### 2026-12-23（LINE登録が全員分消える経路の修正・干場削除の確認強化）
 
 - `line_subscriptions` は全員分が1つの値。読み取り失敗を「登録者なし」とみなして書き戻すと全員の登録が消えていた。
@@ -959,7 +966,7 @@ Redis SET失敗（10MB上限超過によるもの）が一度も回復してお�
 - 地理院タイルは、データのない沖合で404を返す（CORSヘッダーつき）。404は正常、通信エラーと5xxだけを失敗に数える。
 - MapLibreはv6ではなくv5を使う。v6はES Modules専用でワーカーが別ファイルになり、`<script integrity>` の1ファイルで読めない。
 - 平面地図は `visibility: hidden` で隠す。`display: none` にすると大きさが0になり、絞り込みの `fitBounds` が狂う。
-- **既存の不具合（未対応）**: 干場を選ぶたびに `selectSpot()` の途中で例外が出る。画面から消えた `contourMapSection` を参照しているため。その後の `loadCalibrationData()` と `showContourMap()` は実行されていない。
+- **干場を選ぶたびに出た例外（`contourMapSection` の参照）は解決済み**（2027-01-02、PR #63）。`test_map3d.mjs` でこのエラーを無視していた箇所も外した。
 - 未確認: iPhone・Androidの実機（動作の軽さ、指での操作）。
 
 ### 2027-01-01 作業フォルダの移動と、気象研究週報の自動評価（T-028）
